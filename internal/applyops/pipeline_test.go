@@ -3,7 +3,9 @@ package applyops
 import (
 	"errors"
 	"os"
+	"strings"
 	"testing"
+	"time"
 	"xray-proxya/internal/config"
 )
 
@@ -233,6 +235,96 @@ func TestPipelineRollbackRestoresGatewayStagingAndTunMarker(t *testing.T) {
 	}
 	if config.GatewayTunDisabled() {
 		t.Fatal("expected gateway.tun.disabled marker to be restored to false")
+	}
+}
+
+func TestStaticValidationStep_MLDSA65Guards(t *testing.T) {
+	step := &StaticValidationStep{}
+
+	// 1. Rejects Skin + ML-DSA-65 combination during apply
+	skinCtx := &ApplyContext{
+		StagingCfg: &config.UserConfig{
+			Role: config.RoleServer,
+			UUID: "11111111-2222-3333-4444-555555555555",
+			Presets: []config.ModeInfo{
+				{
+					Mode:       config.ModeVLESSVision,
+					Enabled:    true,
+					Port:       443,
+					SNI:        "skin.example.com",
+					Dest:       "127.0.0.1:9443",
+					Skin:       "seafile",
+					SkinDomain: "skin.example.com",
+					Settings: config.Settings{
+						MLDSA65Seed:   "seed",
+						MLDSA65Verify: "verify",
+					},
+				},
+			},
+		},
+	}
+	if err := step.Run(skinCtx); err == nil || !strings.Contains(err.Error(), "cannot enable both Web camouflage skin") {
+		t.Fatalf("expected Skin+ML-DSA-65 rejection during apply, got: %v", err)
+	}
+
+	// 2. Enforces ML-DSA-65 cert chain size validator when m.HasMLDSA65() is enabled
+	origNormal := validateRealityTargetFunc
+	origMLDSA := validateRealityTargetForMLDSA65Func
+	t.Cleanup(func() {
+		validateRealityTargetFunc = origNormal
+		validateRealityTargetForMLDSA65Func = origMLDSA
+	})
+
+	mldsaCalled := false
+	validateRealityTargetFunc = func(target string, timeout time.Duration) (time.Duration, error) {
+		t.Errorf("unexpected call to normal validateRealityTargetFunc when ML-DSA-65 is enabled")
+		return 0, nil
+	}
+	validateRealityTargetForMLDSA65Func = func(target string, timeout time.Duration) (time.Duration, error) {
+		mldsaCalled = true
+		return 0, errors.New("target www.cloudflare.com TLS certificate chain is 1200 bytes (minimum 3500 bytes required for REALITY ML-DSA-65)")
+	}
+
+	smallCertCtx := &ApplyContext{
+		ActiveCfg: &config.UserConfig{
+			Role: config.RoleServer,
+			Presets: []config.ModeInfo{
+				{
+					Mode:    config.ModeVLESSVision,
+					Enabled: true,
+					Port:    443,
+					SNI:     "www.cloudflare.com",
+					Dest:    "www.cloudflare.com:443",
+				},
+			},
+		},
+		StagingCfg: &config.UserConfig{
+			Role: config.RoleServer,
+			UUID: "11111111-2222-3333-4444-555555555555",
+			Presets: []config.ModeInfo{
+				{
+					Mode:    config.ModeVLESSVision,
+					Enabled: true,
+					Port:    443,
+					SNI:     "www.cloudflare.com",
+					Dest:    "www.cloudflare.com:443",
+					Settings: config.Settings{
+						PrivateKey:    "priv",
+						PublicKey:     "pub",
+						ShortID:       "1234abcd",
+						MLDSA65Seed:   "seed",
+						MLDSA65Verify: "verify",
+					},
+				},
+			},
+		},
+	}
+	err := step.Run(smallCertCtx)
+	if !mldsaCalled {
+		t.Fatalf("expected validateRealityTargetForMLDSA65Func to be called when ML-DSA-65 is newly enabled")
+	}
+	if err == nil || !strings.Contains(err.Error(), "minimum 3500 bytes required") {
+		t.Fatalf("expected small cert chain error during apply, got: %v", err)
 	}
 }
 

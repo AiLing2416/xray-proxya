@@ -238,3 +238,64 @@ func TestRegenerateMarkedModesHysteria2WithManagedCert(t *testing.T) {
 		t.Errorf("Password was not rotated: %q", h.Settings.Password)
 	}
 }
+
+func TestRegenerateMarkedModesRotatesMLDSA65WhenEnabled(t *testing.T) {
+	origGen := generateMLDSA65Func
+	t.Cleanup(func() { generateMLDSA65Func = origGen })
+
+	calls := 0
+	generateMLDSA65Func = func() (string, string, error) {
+		calls++
+		if calls == 1 {
+			return "new-vision-seed", "new-vision-verify", nil
+		}
+		return "new-reality-seed", "new-reality-verify", nil
+	}
+
+	cfg := &config.UserConfig{
+		Role: config.RoleServer,
+		Presets: []config.ModeInfo{
+			{
+				Mode:      config.ModeVLESSVision,
+				Enabled:   true,
+				SNI:       "vision.example.com",
+				Dest:      "vision.example.com:443",
+				RegenFlag: true,
+				Settings: config.Settings{
+					PrivateKey:    "old-priv",
+					PublicKey:     "old-pub",
+					ShortID:       "old-id",
+					MLDSA65Seed:   "old-vision-seed",
+					MLDSA65Verify: "old-vision-verify",
+				},
+			},
+			{
+				Mode:      config.ModeVLESSReality,
+				Enabled:   true,
+				SNI:       "reality.example.com",
+				Dest:      "reality.example.com:443",
+				Path:      "/old",
+				RegenFlag: true,
+				Settings: config.Settings{
+					PrivateKey: "old-priv2",
+					PublicKey:  "old-pub2",
+					ShortID:    "old-id2",
+				},
+			},
+		},
+	}
+
+	if err := RegenerateMarkedModes(cfg); err != nil {
+		t.Fatalf("RegenerateMarkedModes failed: %v", err)
+	}
+
+	if calls != 1 {
+		t.Fatalf("expected generateMLDSA65Func called once (only for enabled preset), got %d", calls)
+	}
+	if cfg.Presets[0].Settings.MLDSA65Seed != "new-vision-seed" || cfg.Presets[0].Settings.MLDSA65Verify != "new-vision-verify" {
+		t.Errorf("Vision ML-DSA-65 keys were not rotated: %+v", cfg.Presets[0].Settings)
+	}
+	if cfg.Presets[1].Settings.MLDSA65Seed != "" || cfg.Presets[1].Settings.MLDSA65Verify != "" {
+		t.Errorf("Reality without ML-DSA-65 should remain empty, got: %+v", cfg.Presets[1].Settings)
+	}
+}

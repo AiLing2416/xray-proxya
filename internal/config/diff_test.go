@@ -334,4 +334,60 @@ func TestDiffUserConfigNormalizedMatchingAndOrdering(t *testing.T) {
 	}
 }
 
+func TestDiffUserConfigMLDSA65(t *testing.T) {
+	longVerify := strings.Repeat("A", 2603)
+	active := &UserConfig{
+		Role: RoleServer,
+		Presets: []ModeInfo{
+			{Mode: ModeVLESSVision, Enabled: true, Port: 443},
+		},
+	}
+	stagingOn := &UserConfig{
+		Role: RoleServer,
+		Presets: []ModeInfo{
+			{
+				Mode:    ModeVLESSVision,
+				Enabled: true,
+				Port:    443,
+				Settings: Settings{
+					MLDSA65Seed:   "seed-1",
+					MLDSA65Verify: longVerify,
+				},
+			},
+		},
+	}
+
+	diffsOn := strings.Join(DiffUserConfig(active, stagingOn), "\n")
+	if !strings.Contains(diffsOn, "ML-DSA-65 OFF -> ON") {
+		t.Errorf("expected ML-DSA-65 OFF -> ON in diff, got:\n%s", diffsOn)
+	}
+	if strings.Contains(diffsOn, longVerify) {
+		t.Errorf("diff must not dump the 2603-char verify key")
+	}
+
+	stagingRotated := &UserConfig{
+		Role: RoleServer,
+		Presets: []ModeInfo{
+			{
+				Mode:    ModeVLESSVision,
+				Enabled: true,
+				Port:    443,
+				Settings: Settings{
+					MLDSA65Seed:   "seed-2",
+					MLDSA65Verify: strings.Repeat("B", 2603),
+				},
+			},
+		},
+	}
+	diffsRotated := strings.Join(DiffUserConfig(stagingOn, stagingRotated), "\n")
+	if !strings.Contains(diffsRotated, "ML-DSA-65 keys rotated") {
+		t.Errorf("expected ML-DSA-65 keys rotated in diff, got:\n%s", diffsRotated)
+	}
+
+	diffsOff := strings.Join(DiffUserConfig(stagingOn, active), "\n")
+	if !strings.Contains(diffsOff, "ML-DSA-65 ON -> OFF") {
+		t.Errorf("expected ML-DSA-65 ON -> OFF in diff, got:\n%s", diffsOff)
+	}
+}
+
 

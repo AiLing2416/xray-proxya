@@ -75,6 +75,21 @@ func DiffUserConfig(active, staging *UserConfig) []string {
 		if act.Skin != stg.Skin {
 			slotChanges = append(slotChanges, fmt.Sprintf("Skin %q -> %q", act.Skin, stg.Skin))
 		}
+		actMLDSA := act.HasMLDSA65()
+		stgMLDSA := stg.HasMLDSA65()
+		if actMLDSA != stgMLDSA {
+			statusAct := "OFF"
+			if actMLDSA {
+				statusAct = "ON"
+			}
+			statusStg := "OFF"
+			if stgMLDSA {
+				statusStg = "ON"
+			}
+			slotChanges = append(slotChanges, fmt.Sprintf("ML-DSA-65 %s -> %s", statusAct, statusStg))
+		} else if stgMLDSA && (act.Settings.MLDSA65Seed != stg.Settings.MLDSA65Seed || act.Settings.MLDSA65Verify != stg.Settings.MLDSA65Verify) {
+			slotChanges = append(slotChanges, "ML-DSA-65 keys rotated")
+		}
 		if len(slotChanges) > 0 {
 			presetDiffs = append(presetDiffs, fmt.Sprintf("  ~ Slot %d (%s): %s", i+1, stg.Mode, strings.Join(slotChanges, ", ")))
 		}

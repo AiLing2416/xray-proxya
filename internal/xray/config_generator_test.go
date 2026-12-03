@@ -2159,3 +2159,100 @@ func TestGenerateXrayJSON_NormalizesLocalDoHAndBootstrapsCustomDomainDoH(t *test
 		}
 	})
 }
+
+func TestGenerateXrayJSON_RealityMLDSA65Seed(t *testing.T) {
+	cfg := &config.UserConfig{
+		Role:       config.RoleServer,
+		UUID:       "11111111-2222-3333-4444-555555555555",
+		APIInbound: 10085,
+		TestInbound: 10086,
+		Presets: []config.ModeInfo{
+			{
+				Mode:    config.ModeVLESSVision,
+				Enabled: true,
+				Port:    443,
+				SNI:     "pkg.go.dev",
+				Dest:    "pkg.go.dev:443",
+				Settings: config.Settings{
+					PrivateKey:    "priv-vision",
+					PublicKey:     "pub-vision",
+					ShortID:       "1234abcd",
+					MLDSA65Seed:   "vision-mldsa65-seed",
+					MLDSA65Verify: "vision-mldsa65-verify",
+				},
+			},
+			{
+				Mode:    config.ModeVLESSReality,
+				Enabled: true,
+				Port:    8443,
+				SNI:     "pkg.go.dev",
+				Dest:    "pkg.go.dev:443",
+				Path:    "/xhttp",
+				Settings: config.Settings{
+					PrivateKey: "priv-reality",
+					PublicKey:  "pub-reality",
+					ShortID:    "5678ef01",
+				},
+			},
+		},
+	}
+
+	parsed := generateAndDecodeXrayConfig(t, cfg, "")
+	inbounds := parsed["inbounds"].([]interface{})
+	foundVision := false
+	foundReality := false
+	for _, raw := range inbounds {
+		in := raw.(map[string]interface{})
+		tag, _ := in["tag"].(string)
+		switch tag {
+		case string(config.ModeVLESSVision):
+			foundVision = true
+			rs := in["streamSettings"].(map[string]interface{})["realitySettings"].(map[string]interface{})
+			if got, _ := rs["mldsa65Seed"].(string); got != "vision-mldsa65-seed" {
+				t.Errorf("Vision mldsa65Seed = %q, want vision-mldsa65-seed", got)
+			}
+		case string(config.ModeVLESSReality):
+			foundReality = true
+			rs := in["streamSettings"].(map[string]interface{})["realitySettings"].(map[string]interface{})
+			if _, exists := rs["mldsa65Seed"]; exists {
+				t.Errorf("Reality without MLDSA65Seed should not emit mldsa65Seed, got %v", rs["mldsa65Seed"])
+			}
+		}
+	}
+	if !foundVision || !foundReality {
+		t.Fatalf("expected both vision (%v) and reality (%v) inbounds", foundVision, foundReality)
+	}
+}
+
+func TestGenerateXrayJSON_RejectsSkinWithMLDSA65(t *testing.T) {
+	for _, mode := range []config.PresetMode{config.ModeVLESSVision, config.ModeVLESSReality} {
+		cfg := &config.UserConfig{
+			Role:        config.RoleServer,
+			UUID:        "11111111-2222-3333-4444-555555555555",
+			APIInbound:  10085,
+			TestInbound: 10086,
+			Presets: []config.ModeInfo{
+				{
+					Mode:       mode,
+					Enabled:    true,
+					Port:       443,
+					SNI:        "skin.example.com",
+					Dest:       "127.0.0.1:9443",
+					Skin:       "seafile",
+					SkinDomain: "skin.example.com",
+					Settings: config.Settings{
+						PrivateKey:    "priv",
+						PublicKey:     "pub",
+						ShortID:       "1234abcd",
+						MLDSA65Seed:   "seed",
+						MLDSA65Verify: "verify",
+					},
+				},
+			},
+		}
+		_, err := GenerateXrayJSON(cfg, nil, "")
+		if err == nil || !strings.Contains(err.Error(), "cannot enable both Web camouflage skin") {
+			t.Errorf("mode %s: expected Skin+ML-DSA-65 mutual exclusion error, got: %v", mode, err)
+		}
+	}
+}

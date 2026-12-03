@@ -44,6 +44,7 @@ type NodeSpec struct {
 	RawLink              string `json:"raw_link"`                         // Original raw link
 	PinnedPeerCertSha256 string `json:"pinned_peer_cert_sha256,omitempty"` // Hex SHA256 for TLS cert pinning (pinSHA256 / pcs)
 	VerifyPeerCertByName string `json:"verify_peer_cert_by_name,omitempty"` // Cert name verification override (vcn)
+	MLDSA65Verify        string `json:"mldsa65_verify,omitempty"`           // Reality ML-DSA-65 verify key (pqv)
 	ObfsType             string `json:"obfs_type,omitempty"`               // e.g. "salamander"
 	ObfsPassword         string `json:"obfs_password,omitempty"`           // Salamander obfs password
 	Insecure             bool   `json:"insecure,omitempty"`                // allowInsecure (insecure=1)
@@ -126,6 +127,9 @@ func (n *NodeSpec) TransportSummary() string {
 	}
 	if n.PinnedPeerCertSha256 != "" {
 		parts = append(parts, "pin=sha256")
+	}
+	if n.MLDSA65Verify != "" {
+		parts = append(parts, "mldsa65")
 	}
 	if len(parts) == 0 {
 		return "-"

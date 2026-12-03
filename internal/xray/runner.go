@@ -412,6 +412,37 @@ func GenerateMLKEM() (string, string, error) {
 	return encryption, decryption, nil
 }
 
+func GenerateMLDSA65() (string, string, error) {
+	bin := GetXrayBinaryPath()
+	if _, err := os.Stat(bin); os.IsNotExist(err) {
+		if err := DownloadXray(); err != nil {
+			return "", "", err
+		}
+		bin = GetXrayBinaryPath()
+	}
+	out, err := exec.Command(bin, "mldsa65").Output()
+	if err != nil {
+		return "", "", err
+	}
+	return parseMLDSA65Output(string(out))
+}
+
+func parseMLDSA65Output(output string) (string, string, error) {
+	var seed, verify string
+	for _, line := range strings.Split(output, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "Seed:") {
+			seed = strings.TrimSpace(strings.TrimPrefix(line, "Seed:"))
+		} else if strings.HasPrefix(line, "Verify:") {
+			verify = strings.TrimSpace(strings.TrimPrefix(line, "Verify:"))
+		}
+	}
+	if seed == "" || verify == "" {
+		return "", "", fmt.Errorf("failed to parse xray mldsa65 output")
+	}
+	return seed, verify, nil
+}
+
 func GetRandomPath() string { return "/" + uuid.New().String()[:8] }
 func GetRandomShortID() string {
 	b := make([]byte, 4)

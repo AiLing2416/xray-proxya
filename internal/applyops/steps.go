@@ -14,6 +14,11 @@ import (
 	"xray-proxya/internal/xray"
 )
 
+var (
+	validateRealityTargetFunc           = config.ValidateRealityTarget
+	validateRealityTargetForMLDSA65Func = config.ValidateRealityTargetForMLDSA65
+)
+
 // StaticValidationStep validates configuration syntax, REALITY target reachability, and certificates.
 type StaticValidationStep struct{}
 
@@ -38,6 +43,9 @@ func (s *StaticValidationStep) Run(ctx *ApplyContext) error {
 			continue
 		}
 		if m.Mode == config.ModeVLESSVision || m.Mode == config.ModeVLESSReality {
+			if m.Skin != "" && (m.Settings.MLDSA65Seed != "" || m.Settings.MLDSA65Verify != "") {
+				return fmt.Errorf("REALITY preset %s cannot enable both Web camouflage skin (%s) and ML-DSA-65: Skin's ACME ECDSA certificate chain (~1.5 KB) is too small for Xray REALITY ML-DSA-65 (~%d+ bytes required)", m.Mode, m.Skin, config.MinMLDSA65CertChainBytes)
+			}
 			isLocalDest := strings.HasPrefix(m.Dest, "127.0.0.1:") || strings.HasPrefix(m.Dest, "localhost:")
 			if m.Skin != "" && isLocalDest {
 				cert := cfg.FindCert(m.SNI)
@@ -60,11 +68,17 @@ func (s *StaticValidationStep) Run(ctx *ApplyContext) error {
 						}
 					}
 				}
-				needsOnlineValidation := activeM == nil || !activeM.Enabled || activeM.SNI != m.SNI || activeM.Dest != m.Dest
+				needsOnlineValidation := activeM == nil || !activeM.Enabled || activeM.SNI != m.SNI || activeM.Dest != m.Dest || (m.HasMLDSA65() && !activeM.HasMLDSA65())
 				if needsOnlineValidation {
 					ctx.AppendLine(ui.Notice(fmt.Sprintf("Validating REALITY target for preset %s: %s (%s)...", m.Mode, m.SNI, m.Dest)))
-					if _, err := config.ValidateRealityTarget(m.Dest, 5*time.Second); err != nil {
-						return fmt.Errorf("REALITY target %s (%s) validation failed during apply: %w", m.SNI, m.Dest, err)
+					if m.HasMLDSA65() {
+						if _, err := validateRealityTargetForMLDSA65Func(m.Dest, 5*time.Second); err != nil {
+							return fmt.Errorf("REALITY target %s (%s) ML-DSA-65 validation failed during apply: %w", m.SNI, m.Dest, err)
+						}
+					} else {
+						if _, err := validateRealityTargetFunc(m.Dest, 5*time.Second); err != nil {
+							return fmt.Errorf("REALITY target %s (%s) validation failed during apply: %w", m.SNI, m.Dest, err)
+						}
 					}
 					ctx.AppendLine(ui.Success(fmt.Sprintf("REALITY target validated for preset %s.", m.Mode)))
 				}

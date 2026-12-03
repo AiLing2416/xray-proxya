@@ -155,8 +155,12 @@ func generateAllLinks(cfg *config.UserConfig, ip string, userUUID string, suffix
 				fp = "chrome"
 			}
 			ps := fmt.Sprintf("VLess-XHTTP-Reality-%d%s", mode.Port, psSuffix)
-			link = fmt.Sprintf("vless://%s@%s:%d?security=reality&encryption=none&pbk=%s&fp=%s&type=xhttp&serviceName=&path=%s&sni=%s&sid=%s&spx=%%2F#%s",
-				userUUID, formattedIP, mode.Port, mode.Settings.PublicKey, url.QueryEscape(fp), url.QueryEscape(mode.Path), url.QueryEscape(mode.SNI), mode.Settings.ShortID, url.PathEscape(ps))
+			pqvParam := ""
+			if mode.Settings.MLDSA65Verify != "" {
+				pqvParam = "&pqv=" + url.QueryEscape(mode.Settings.MLDSA65Verify)
+			}
+			link = fmt.Sprintf("vless://%s@%s:%d?security=reality&encryption=none&pbk=%s&fp=%s&type=xhttp&serviceName=&path=%s&sni=%s&sid=%s&spx=%%2F%s#%s",
+				userUUID, formattedIP, mode.Port, mode.Settings.PublicKey, url.QueryEscape(fp), url.QueryEscape(mode.Path), url.QueryEscape(mode.SNI), mode.Settings.ShortID, pqvParam, url.PathEscape(ps))
 
 		case config.ModeVLESSVision:
 			fp := mode.Fingerprint
@@ -164,8 +168,12 @@ func generateAllLinks(cfg *config.UserConfig, ip string, userUUID string, suffix
 				fp = "chrome"
 			}
 			ps := fmt.Sprintf("VLess-Vision-Reality-%d%s", mode.Port, psSuffix)
-			link = fmt.Sprintf("vless://%s@%s:%d?security=reality&encryption=none&pbk=%s&fp=%s&type=tcp&flow=xtls-rprx-vision&sni=%s&sid=%s#%s",
-				userUUID, formattedIP, mode.Port, mode.Settings.PublicKey, url.QueryEscape(fp), url.QueryEscape(mode.SNI), mode.Settings.ShortID, url.PathEscape(ps))
+			pqvParam := ""
+			if mode.Settings.MLDSA65Verify != "" {
+				pqvParam = "&pqv=" + url.QueryEscape(mode.Settings.MLDSA65Verify)
+			}
+			link = fmt.Sprintf("vless://%s@%s:%d?security=reality&encryption=none&pbk=%s&fp=%s&type=tcp&flow=xtls-rprx-vision&sni=%s&sid=%s%s#%s",
+				userUUID, formattedIP, mode.Port, mode.Settings.PublicKey, url.QueryEscape(fp), url.QueryEscape(mode.SNI), mode.Settings.ShortID, pqvParam, url.PathEscape(ps))
 
 		case config.ModeVLESSXHTTP:
 			ps := fmt.Sprintf("VLess-XHTTP-KEM768-%d%s", mode.Port, psSuffix)

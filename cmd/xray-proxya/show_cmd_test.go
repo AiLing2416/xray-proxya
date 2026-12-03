@@ -642,4 +642,122 @@ func TestShowCmd_GuestEndpointRespectedWithoutFlag(t *testing.T) {
 	}
 }
 
+func TestShowCmd_QRCodeGracefulDegradation(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XRAY_PROXYA_CONFIG_DIR", dir)
+
+	longVerify := strings.Repeat("Z", 2603)
+	cfg := &config.UserConfig{
+		Role: config.RoleServer,
+		UUID: "test-uuid-show-pq",
+		Presets: []config.ModeInfo{
+			{
+				Mode:        config.ModeVLESSVision,
+				Enabled:     true,
+				Port:        443,
+				SNI:         "pkg.go.dev",
+				Dest:        "pkg.go.dev:443",
+				Fingerprint: "chrome",
+				Settings: config.Settings{
+					PublicKey:     "pub-vision",
+					ShortID:       "1234abcd",
+					MLDSA65Seed:   "seed-vision",
+					MLDSA65Verify: longVerify,
+				},
+			},
+			{
+				Mode:        config.ModeVLESSReality,
+				Enabled:     true,
+				Port:        8443,
+				SNI:         "pkg.go.dev",
+				Dest:        "pkg.go.dev:443",
+				Path:        "/xhttp",
+				Fingerprint: "firefox",
+				Settings: config.Settings{
+					PublicKey: "pub-reality",
+					ShortID:   "5678ef01",
+				},
+			},
+			{
+				Mode:    config.ModeVLESSXHTTP,
+				Enabled: true,
+				Port:    2053,
+				Path:    "/kem",
+				Settings: config.Settings{
+					Password: "mlkem768x25519plus.native.0rtt." + strings.Repeat("K", 1600),
+				},
+			},
+		},
+	}
+	if err := cfg.SaveEx(false); err != nil {
+		t.Fatalf("SaveEx error: %v", err)
+	}
+
+	origV4 := getPublicIPv4Func
+	origV6 := getPublicIPv6Func
+	origLocal := getLocalIPFunc
+	defer func() {
+		getPublicIPv4Func = origV4
+		getPublicIPv6Func = origV6
+		getLocalIPFunc = origLocal
+		showIPv4 = true
+		showIPv6 = false
+		showAll = false
+		showGuest = ""
+		showRelay = ""
+		showOutbound = ""
+		showQRCode = false
+		showQRInvert = false
+		showEndpoint = "default"
+		showCmd.Flags().Lookup("qrcode").Changed = false
+		showCmd.Flags().Lookup("endpoint").Changed = false
+	}()
+
+	getPublicIPv4Func = func() string { return "198.51.100.1" }
+	showIPv4 = true
+	showIPv6 = false
+	showAll = false
+	showGuest = ""
+	showRelay = ""
+	showOutbound = ""
+	showQRCode = true
+	showQRInvert = false
+	showEndpoint = "default"
+
+	origStdout := os.Stdout
+	r, w, _ := os.Pipe()
+	os.Stdout = w
+	err := showCmd.RunE(showCmd, []string{})
+	_ = w.Close()
+	os.Stdout = origStdout
+	if err != nil {
+		t.Fatalf("showCmd.RunE failed: %v", err)
+	}
+
+	var buf bytes.Buffer
+	_, _ = io.Copy(&buf, r)
+	_ = r.Close()
+	out := buf.String()
+
+	if !strings.Contains(out, "&pqv="+longVerify+"#") {
+		t.Errorf("expected full pqv link in show -q output")
+	}
+	wantNotice := "(QR code omitted: link too long for terminal QR; copy the link directly or use 'xray-proxya sub show -q' instead)"
+	if !strings.Contains(out, wantNotice) {
+		t.Errorf("expected graceful QR omission notice in output, got:\n%s", out)
+	}
+	if !strings.Contains(out, "vless://test-uuid-show-pq@198.51.100.1:8443?") {
+		t.Errorf("expected short Reality link in output")
+	}
+	if !strings.Contains(out, "vless://test-uuid-show-pq@198.51.100.1:2053?") {
+		t.Errorf("expected ~1700-byte ML-KEM-768 link in output")
+	}
+	if strings.Count(out, wantNotice) != 1 {
+		t.Errorf("expected exactly 1 QR omission notice (only for pqv link, not ML-KEM-768 or short Reality), got %d", strings.Count(out, wantNotice))
+	}
+	if !strings.Contains(out, "█") {
+		t.Errorf("expected QR code blocks to still render for the short and ML-KEM-768 links")
+	}
+}
+
 

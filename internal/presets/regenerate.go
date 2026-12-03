@@ -6,6 +6,8 @@ import (
 	"xray-proxya/pkg/utils"
 )
 
+var generateMLDSA65Func = xray.GenerateMLDSA65
+
 // RegenerateMarkedModes refreshes secrets, paths, and fingerprints for any preset with RegenFlag set.
 // It mutates cfg in place and clears RegenFlag after regeneration succeeds.
 // For REALITY presets (ModeVLESSVision and ModeVLESSReality), existing SNI and Dest are preserved.
@@ -26,6 +28,14 @@ func RegenerateMarkedModes(cfg *config.UserConfig) error {
 			if err != nil {
 				return err
 			}
+			if mode.Settings.MLDSA65Seed != "" || mode.Settings.MLDSA65Verify != "" {
+				seed, verify, err := generateMLDSA65Func()
+				if err != nil {
+					return err
+				}
+				mode.Settings.MLDSA65Seed = seed
+				mode.Settings.MLDSA65Verify = verify
+			}
 			mode.Settings.PrivateKey = pk
 			mode.Settings.PublicKey = pub
 			mode.Settings.ShortID = xray.GetRandomShortID()
@@ -39,6 +49,14 @@ func RegenerateMarkedModes(cfg *config.UserConfig) error {
 			fp, err := config.GetRandomRealityFingerprint()
 			if err != nil {
 				return err
+			}
+			if mode.Settings.MLDSA65Seed != "" || mode.Settings.MLDSA65Verify != "" {
+				seed, verify, err := generateMLDSA65Func()
+				if err != nil {
+					return err
+				}
+				mode.Settings.MLDSA65Seed = seed
+				mode.Settings.MLDSA65Verify = verify
 			}
 			mode.Path = xray.GetRandomPath()
 			mode.Settings.PrivateKey = pk

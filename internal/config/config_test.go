@@ -1724,3 +1724,100 @@ func TestCommitStagingPreservesTunEnabled(t *testing.T) {
 		t.Fatalf("expected TUNEnabled true, got false")
 	}
 }
+
+func TestBackfillDefaultsMLDSA65(t *testing.T) {
+	cfg := &UserConfig{
+		Role: RoleServer,
+		Presets: []ModeInfo{
+			{
+				Mode:    ModeVLESSVision,
+				Enabled: true,
+				Port:    443,
+				SNI:     "pkg.go.dev",
+				Dest:    "pkg.go.dev:443",
+				Settings: Settings{
+					MLDSA65Seed:   "vision-seed",
+					MLDSA65Verify: "vision-verify",
+				},
+			},
+			{
+				Mode:    ModeVLESSReality,
+				Enabled: true,
+				Port:    8443,
+				SNI:     "pkg.go.dev",
+				Dest:    "pkg.go.dev:443",
+				Settings: Settings{
+					MLDSA65Seed:   "reality-seed",
+					MLDSA65Verify: "reality-verify",
+				},
+			},
+			{
+				Mode:    ModeHysteria2,
+				Enabled: false,
+				Port:    443,
+				Settings: Settings{
+					MLDSA65Seed:   "bad-seed",
+					MLDSA65Verify: "bad-verify",
+				},
+			},
+			{
+				Mode:    ModeVLESSXHTTP,
+				Enabled: false,
+				Port:    2053,
+				Settings: Settings{
+					MLDSA65Seed: "bad-seed-2",
+				},
+			},
+		},
+	}
+
+	changes := cfg.BackfillDefaults()
+	joined := strings.Join(changes, "\n")
+	if !strings.Contains(joined, "cleared unsupported mldsa65 settings for preset hysteria2") {
+		t.Errorf("expected hysteria2 mldsa65 cleared change, got: %s", joined)
+	}
+	if !strings.Contains(joined, "cleared unsupported mldsa65 settings for preset vless-xhttp-kem768") {
+		t.Errorf("expected vless-xhttp-kem768 mldsa65 cleared change, got: %s", joined)
+	}
+
+	for _, p := range cfg.Presets {
+		switch p.Mode {
+		case ModeVLESSVision:
+			if p.Settings.MLDSA65Seed != "vision-seed" || p.Settings.MLDSA65Verify != "vision-verify" {
+				t.Errorf("ModeVLESSVision mldsa65 unexpectedly altered: %+v", p.Settings)
+			}
+		case ModeVLESSReality:
+			if p.Settings.MLDSA65Seed != "reality-seed" || p.Settings.MLDSA65Verify != "reality-verify" {
+				t.Errorf("ModeVLESSReality mldsa65 unexpectedly altered: %+v", p.Settings)
+			}
+		default:
+			if p.Settings.MLDSA65Seed != "" || p.Settings.MLDSA65Verify != "" {
+				t.Errorf("non-REALITY preset %s still has mldsa65 fields: %+v", p.Mode, p.Settings)
+			}
+		}
+	}
+
+	// Partial/incomplete ML-DSA-65 keypair on a REALITY preset should be cleared
+	partialCfg := &UserConfig{
+		Role: RoleServer,
+		Presets: []ModeInfo{
+			{
+				Mode:    ModeVLESSVision,
+				Enabled: true,
+				Port:    443,
+				SNI:     "pkg.go.dev",
+				Dest:    "pkg.go.dev:443",
+				Settings: Settings{
+					MLDSA65Seed: "only-seed-no-verify",
+				},
+			},
+		},
+	}
+	partialChanges := strings.Join(partialCfg.BackfillDefaults(), "\n")
+	if !strings.Contains(partialChanges, "cleared incomplete mldsa65 keypair for preset vless-vision-reality-tcp") {
+		t.Errorf("expected incomplete keypair cleared, got: %s", partialChanges)
+	}
+	if partialCfg.Presets[0].Settings.MLDSA65Seed != "" || partialCfg.Presets[0].Settings.MLDSA65Verify != "" {
+		t.Errorf("expected partial mldsa65 fields cleared, got %+v", partialCfg.Presets[0].Settings)
+	}
+}

@@ -146,6 +146,7 @@ func parseVLESS(link string) (*NodeSpec, error) {
 			return nil, fmt.Errorf("invalid reality link: missing 'pbk' parameter")
 		}
 		spec.PublicKey = pbk
+		spec.MLDSA65Verify = strings.TrimSpace(query.Get("pqv"))
 		spec.SNI = query.Get("sni")
 		spec.ShortID = query.Get("sid")
 		spec.Fingerprint = query.Get("fp")

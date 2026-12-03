@@ -108,3 +108,24 @@ func TestGenerateX25519Clamped(t *testing.T) {
 		}
 	}
 }
+
+func TestParseMLDSA65Output(t *testing.T) {
+	raw := "Seed: test-seed-43-chars\nVerify: test-verify-2603-chars\n"
+	seed, verify, err := parseMLDSA65Output(raw)
+	if err != nil {
+		t.Fatalf("parseMLDSA65Output failed: %v", err)
+	}
+	if seed != "test-seed-43-chars" {
+		t.Errorf("seed = %q, want test-seed-43-chars", seed)
+	}
+	if verify != "test-verify-2603-chars" {
+		t.Errorf("verify = %q, want test-verify-2603-chars", verify)
+	}
+
+	if _, _, err := parseMLDSA65Output("Seed: only-seed\n"); err == nil {
+		t.Fatalf("expected error when Verify line is missing")
+	}
+	if _, _, err := parseMLDSA65Output("garbage output"); err == nil {
+		t.Fatalf("expected error on invalid output")
+	}
+}

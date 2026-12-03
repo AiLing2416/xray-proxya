@@ -1365,12 +1365,19 @@ func (m *ModeInfo) UnmarshalJSON(data []byte) error {
 }
 
 type Settings struct {
-	PrivateKey string `json:"privateKey,omitempty"`
-	PublicKey  string `json:"publicKey,omitempty"`
-	CertPEM    string `json:"certPem,omitempty"`
-	ShortID    string `json:"shortId,omitempty"`
-	Password   string `json:"password,omitempty"`
-	Cipher     string `json:"cipher,omitempty"`
+	PrivateKey    string `json:"privateKey,omitempty"`
+	PublicKey     string `json:"publicKey,omitempty"`
+	MLDSA65Seed   string `json:"mldsa65Seed,omitempty"`
+	MLDSA65Verify string `json:"mldsa65Verify,omitempty"`
+	CertPEM       string `json:"certPem,omitempty"`
+	ShortID       string `json:"shortId,omitempty"`
+	Password      string `json:"password,omitempty"`
+	Cipher        string `json:"cipher,omitempty"`
+}
+
+// HasMLDSA65 reports whether a preset has both ML-DSA-65 seed and verify keys configured.
+func (m *ModeInfo) HasMLDSA65() bool {
+	return m != nil && m.Settings.MLDSA65Seed != "" && m.Settings.MLDSA65Verify != ""
 }
 
 // GenerateSelfSignedCert generates an ECDSA P-256 self-signed certificate and private key for domain,
@@ -2035,6 +2042,15 @@ func (cfg *UserConfig) BackfillDefaults() []string {
 			m.Skin = ""
 			m.SkinDomain = ""
 			changes = append(changes, "cleared unsupported skin for preset "+string(m.Mode))
+		}
+		if (m.Settings.MLDSA65Seed != "" || m.Settings.MLDSA65Verify != "") && m.Mode != ModeVLESSVision && m.Mode != ModeVLESSReality {
+			m.Settings.MLDSA65Seed = ""
+			m.Settings.MLDSA65Verify = ""
+			changes = append(changes, "cleared unsupported mldsa65 settings for preset "+string(m.Mode))
+		} else if (m.Settings.MLDSA65Seed != "") != (m.Settings.MLDSA65Verify != "") {
+			m.Settings.MLDSA65Seed = ""
+			m.Settings.MLDSA65Verify = ""
+			changes = append(changes, "cleared incomplete mldsa65 keypair for preset "+string(m.Mode))
 		}
 		if m.Skin != "" {
 			if cfg.SkinPort <= 0 || cfg.SkinPort >= 65536 {

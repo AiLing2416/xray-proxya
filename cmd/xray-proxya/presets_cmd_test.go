@@ -769,3 +769,354 @@ func TestPresetsSkinInSlimBuild(t *testing.T) {
 		t.Fatalf("expected slim error from presets set --skin, got: %v", err)
 	}
 }
+
+func TestPresetsSetMLDSA65(t *testing.T) {
+	setupTestConfigDir(t)
+
+	cfg := &config.UserConfig{
+		Role: config.RoleServer,
+		Presets: []config.ModeInfo{
+			{Mode: config.ModeVLESSVision, Enabled: true, Port: 443, SNI: "pkg.go.dev", Dest: "pkg.go.dev:443"},
+			{Mode: config.ModeVLESSReality, Enabled: false, Port: 8443, SNI: "pkg.go.dev", Dest: "pkg.go.dev:443"},
+			{Mode: config.ModeVLESSXHTTP, Enabled: false, Port: 2053},
+			{Mode: config.ModeVMessWS, Enabled: false, Port: 8080},
+			{Mode: config.ModeShadowsocksTCP, Enabled: false, Port: 8388},
+			{Mode: config.ModeHysteria2, Enabled: false, Port: 443},
+		},
+	}
+	if err := cfg.SaveEx(true); err != nil {
+		t.Fatalf("SaveEx failed: %v", err)
+	}
+
+	origGen := generateMLDSA65Func
+	origMLDSACheck := checkTargetAvailabilityForMLDSA65
+	t.Cleanup(func() {
+		generateMLDSA65Func = origGen
+		checkTargetAvailabilityForMLDSA65 = origMLDSACheck
+		presetMLDSA65 = ""
+		presetsSetCmd.Flags().VisitAll(func(f *pflag.Flag) {
+			_ = f.Value.Set(f.DefValue)
+			f.Changed = false
+		})
+	})
+
+	checkTargetAvailabilityForMLDSA65 = func(target string) error { return nil }
+
+	genCalls := 0
+	mockVerify := strings.Repeat("Q", 2603)
+	generateMLDSA65Func = func() (string, string, error) {
+		genCalls++
+		return fmt.Sprintf("mock-seed-%d", genCalls), mockVerify, nil
+	}
+
+	resetFlags := func() {
+		presetMLDSA65 = ""
+		presetsSetCmd.Flags().VisitAll(func(f *pflag.Flag) {
+			_ = f.Value.Set(f.DefValue)
+			f.Changed = false
+		})
+	}
+
+	// 1. Enable on REALITY Vision preset via space-separated "--mldsa65 true" -> generates keypair
+	resetFlags()
+	if err := presetsSetCmd.ParseFlags([]string{"--mldsa65", "true"}); err != nil {
+		t.Fatalf("ParseFlags error: %v", err)
+	}
+	if err := presetsSetCmd.RunE(presetsSetCmd, []string{"1"}); err != nil {
+		t.Fatalf("presets set 1 --mldsa65 true failed: %v", err)
+	}
+	if genCalls != 1 {
+		t.Fatalf("expected 1 key generation call, got %d", genCalls)
+	}
+	loaded, err := config.LoadConfigEx(true)
+	if err != nil {
+		t.Fatalf("LoadConfigEx failed: %v", err)
+	}
+	if loaded.Presets[0].Settings.MLDSA65Seed != "mock-seed-1" || loaded.Presets[0].Settings.MLDSA65Verify != mockVerify {
+		t.Fatalf("expected ML-DSA-65 keys saved on slot 1, got seed=%q verifyLen=%d",
+			loaded.Presets[0].Settings.MLDSA65Seed, len(loaded.Presets[0].Settings.MLDSA65Verify))
+	}
+
+	// 2. Re-enabling keeps existing keypair (no extra generation)
+	resetFlags()
+	if err := presetsSetCmd.ParseFlags([]string{"--mldsa65=true"}); err != nil {
+		t.Fatalf("ParseFlags error: %v", err)
+	}
+	if err := presetsSetCmd.RunE(presetsSetCmd, []string{"1"}); err != nil {
+		t.Fatalf("second presets set 1 --mldsa65=true failed: %v", err)
+	}
+	if genCalls != 1 {
+		t.Fatalf("expected existing keypair preserved without regenerating, got genCalls=%d", genCalls)
+	}
+
+	// 3. presets list shows ML-DSA-65 status without dumping the 2603-char verify key
+	origStdout := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe failed: %v", err)
+	}
+	os.Stdout = w
+	listErr := presetsListCmd.RunE(presetsListCmd, nil)
+	_ = w.Close()
+	os.Stdout = origStdout
+	if listErr != nil {
+		t.Fatalf("presets list failed: %v", listErr)
+	}
+	buf := make([]byte, 16384)
+	n, _ := r.Read(buf)
+	_ = r.Close()
+	listOut := string(buf[:n])
+	if !strings.Contains(listOut, "ML-DSA-65") {
+		t.Errorf("expected presets list to contain ML-DSA-65 column, got:\n%s", listOut)
+	}
+	if strings.Contains(listOut, mockVerify) {
+		t.Errorf("presets list must not dump the 2603-char verify key")
+	}
+
+	// 4. Disable on REALITY Vision preset via mode name & "--mldsa65 false" -> clears both fields
+	resetFlags()
+	if err := presetsSetCmd.ParseFlags([]string{"--mldsa65", "false"}); err != nil {
+		t.Fatalf("ParseFlags error: %v", err)
+	}
+	if err := presetsSetCmd.RunE(presetsSetCmd, []string{"vless-vision-reality-tcp"}); err != nil {
+		t.Fatalf("presets set vless-vision-reality-tcp --mldsa65 false failed: %v", err)
+	}
+	loaded, _ = config.LoadConfigEx(true)
+	if loaded.Presets[0].Settings.MLDSA65Seed != "" || loaded.Presets[0].Settings.MLDSA65Verify != "" {
+		t.Fatalf("expected ML-DSA-65 keys cleared on slot 1, got %+v", loaded.Presets[0].Settings)
+	}
+
+	// 5. Reject non-REALITY presets (by slot ID and by mode name) and verify staging is unchanged
+	genCallsBeforeReject := genCalls
+	for _, target := range []string{"3", "4", "5", "6", "hysteria2"} {
+		resetFlags()
+		if err := presetsSetCmd.ParseFlags([]string{"--mldsa65", "true"}); err != nil {
+			t.Fatalf("ParseFlags error: %v", err)
+		}
+		if err := presetsSetCmd.RunE(presetsSetCmd, []string{target}); err == nil || !strings.Contains(err.Error(), "does not support REALITY ML-DSA-65") {
+			t.Errorf("target %s: expected unsupported ML-DSA-65 error, got: %v", target, err)
+		}
+	}
+	if genCalls != genCallsBeforeReject {
+		t.Errorf("expected no keypair generation on rejected non-REALITY presets, got genCalls=%d (was %d)", genCalls, genCallsBeforeReject)
+	}
+	loadedAfterReject, err := config.LoadConfigEx(true)
+	if err != nil {
+		t.Fatalf("LoadConfigEx after reject failed: %v", err)
+	}
+	for i := 2; i < len(loadedAfterReject.Presets); i++ {
+		if loadedAfterReject.Presets[i].Settings.MLDSA65Seed != "" || loadedAfterReject.Presets[i].Settings.MLDSA65Verify != "" {
+			t.Errorf("non-REALITY slot %d (%s) was unexpectedly modified in staging", i+1, loadedAfterReject.Presets[i].Mode)
+		}
+	}
+
+	// 6. Reject invalid --mldsa65 value
+	resetFlags()
+	if err := presetsSetCmd.ParseFlags([]string{"--mldsa65", "maybe"}); err != nil {
+		t.Fatalf("ParseFlags error: %v", err)
+	}
+	if err := presetsSetCmd.RunE(presetsSetCmd, []string{"1"}); err == nil || !strings.Contains(err.Error(), "Invalid --mldsa65 value") {
+		t.Errorf("expected invalid --mldsa65 value error, got: %v", err)
+	}
+}
+
+func TestPresetsSetMLDSA65SkinMutualExclusion(t *testing.T) {
+	setupTestConfigDir(t)
+
+	cfg := &config.UserConfig{
+		Role: config.RoleServer,
+		Certs: []config.ManagedCert{
+			{Domain: "sea.example.com", CertPath: "/tmp/c.pem", KeyPath: "/tmp/k.pem", ExpiresAt: time.Now().Add(24 * time.Hour)},
+		},
+		Presets: []config.ModeInfo{
+			{
+				Mode:       config.ModeVLESSVision,
+				Enabled:    true,
+				Port:       443,
+				SNI:        "sea.example.com",
+				Dest:       "127.0.0.1:9443",
+				Skin:       "seafile",
+				SkinDomain: "sea.example.com",
+			},
+		},
+	}
+	if err := cfg.SaveEx(true); err != nil {
+		t.Fatalf("SaveEx failed: %v", err)
+	}
+
+	origGen := generateMLDSA65Func
+	origMLDSACheck := checkTargetAvailabilityForMLDSA65
+	t.Cleanup(func() {
+		generateMLDSA65Func = origGen
+		checkTargetAvailabilityForMLDSA65 = origMLDSACheck
+		presetMLDSA65 = ""
+		presetSkin = ""
+		presetSkinDomain = ""
+		presetsSetCmd.Flags().VisitAll(func(f *pflag.Flag) {
+			_ = f.Value.Set(f.DefValue)
+			f.Changed = false
+		})
+	})
+
+	genCalls := 0
+	generateMLDSA65Func = func() (string, string, error) {
+		genCalls++
+		return "mock-seed", strings.Repeat("V", 2603), nil
+	}
+	checkedTarget := ""
+	checkTargetAvailabilityForMLDSA65 = func(target string) error {
+		checkedTarget = target
+		return nil
+	}
+
+	resetFlags := func() {
+		presetMLDSA65 = ""
+		presetSkin = ""
+		presetSkinDomain = ""
+		presetsSetCmd.Flags().VisitAll(func(f *pflag.Flag) {
+			_ = f.Value.Set(f.DefValue)
+			f.Changed = false
+		})
+	}
+
+	// 1. Preset has Skin enabled -> enabling --mldsa65 true is rejected
+	resetFlags()
+	if err := presetsSetCmd.ParseFlags([]string{"--mldsa65", "true"}); err != nil {
+		t.Fatalf("ParseFlags error: %v", err)
+	}
+	if err := presetsSetCmd.RunE(presetsSetCmd, []string{"1"}); err == nil || !strings.Contains(err.Error(), "Cannot enable both Web camouflage skin") {
+		t.Fatalf("expected Skin+ML-DSA-65 rejection, got: %v", err)
+	}
+	if genCalls != 0 {
+		t.Fatalf("expected no keygen on rejected Skin+ML-DSA-65, got %d", genCalls)
+	}
+
+	// 2. Simultaneous switch: --skin off --mldsa65 true -> allowed
+	resetFlags()
+	if err := presetsSetCmd.ParseFlags([]string{"--skin", "off", "--mldsa65", "true"}); err != nil {
+		t.Fatalf("ParseFlags error: %v", err)
+	}
+	if err := presetsSetCmd.RunE(presetsSetCmd, []string{"1"}); err != nil {
+		t.Fatalf("expected --skin off --mldsa65 true to succeed, got: %v", err)
+	}
+	if checkedTarget != "sea.example.com:443" {
+		t.Errorf("expected ML-DSA-65 validation on restored dest sea.example.com:443, got %q", checkedTarget)
+	}
+	loaded, _ := config.LoadConfigEx(true)
+	if loaded.Presets[0].Skin != "" || !loaded.Presets[0].HasMLDSA65() {
+		t.Fatalf("expected skin cleared and ML-DSA-65 enabled, got skin=%q hasMLDSA65=%v", loaded.Presets[0].Skin, loaded.Presets[0].HasMLDSA65())
+	}
+
+	// 3. Preset now has ML-DSA-65 enabled -> enabling --skin seafile is rejected
+	resetFlags()
+	if err := presetsSetCmd.ParseFlags([]string{"--skin", "seafile", "--skin-domain", "sea.example.com"}); err != nil {
+		t.Fatalf("ParseFlags error: %v", err)
+	}
+	if err := presetsSetCmd.RunE(presetsSetCmd, []string{"1"}); err == nil || !strings.Contains(err.Error(), "Cannot enable both Web camouflage skin") {
+		t.Fatalf("expected ML-DSA-65+Skin rejection, got: %v", err)
+	}
+
+	// 4. Simultaneous switch: --mldsa65 false --skin seafile --skin-domain sea.example.com -> allowed
+	resetFlags()
+	if err := presetsSetCmd.ParseFlags([]string{"--mldsa65", "false", "--skin", "seafile", "--skin-domain", "sea.example.com"}); err != nil {
+		t.Fatalf("ParseFlags error: %v", err)
+	}
+	if err := presetsSetCmd.RunE(presetsSetCmd, []string{"1"}); err != nil {
+		t.Fatalf("expected --mldsa65 false --skin seafile to succeed, got: %v", err)
+	}
+	loaded, _ = config.LoadConfigEx(true)
+	if loaded.Presets[0].Skin != "seafile" || loaded.Presets[0].HasMLDSA65() {
+		t.Fatalf("expected skin=seafile and ML-DSA-65 disabled, got skin=%q hasMLDSA65=%v", loaded.Presets[0].Skin, loaded.Presets[0].HasMLDSA65())
+	}
+}
+
+func TestPresetsSetMLDSA65TargetCertSizeGuard(t *testing.T) {
+	setupTestConfigDir(t)
+
+	cfg := &config.UserConfig{
+		Role: config.RoleServer,
+		Presets: []config.ModeInfo{
+			{
+				Mode:    config.ModeVLESSVision,
+				Enabled: true,
+				Port:    443,
+				SNI:     "small.example.com",
+				Dest:    "small.example.com:443",
+			},
+		},
+	}
+	if err := cfg.SaveEx(true); err != nil {
+		t.Fatalf("SaveEx failed: %v", err)
+	}
+
+	origGen := generateMLDSA65Func
+	origMLDSACheck := checkTargetAvailabilityForMLDSA65
+	t.Cleanup(func() {
+		generateMLDSA65Func = origGen
+		checkTargetAvailabilityForMLDSA65 = origMLDSACheck
+		presetMLDSA65 = ""
+		presetSNI = ""
+		presetsSetCmd.Flags().VisitAll(func(f *pflag.Flag) {
+			_ = f.Value.Set(f.DefValue)
+			f.Changed = false
+		})
+	})
+
+	genCalls := 0
+	generateMLDSA65Func = func() (string, string, error) {
+		genCalls++
+		return "mock-seed", strings.Repeat("V", 2603), nil
+	}
+	checkTargetAvailabilityForMLDSA65 = func(target string) error {
+		if strings.HasPrefix(target, "small.example.com") {
+			return fmt.Errorf("target small.example.com TLS certificate chain is 1200 bytes (minimum 3500 bytes required for REALITY ML-DSA-65)")
+		}
+		return nil
+	}
+
+	resetFlags := func() {
+		presetMLDSA65 = ""
+		presetSNI = ""
+		presetsSetCmd.Flags().VisitAll(func(f *pflag.Flag) {
+			_ = f.Value.Set(f.DefValue)
+			f.Changed = false
+		})
+	}
+
+	// 1. Small-cert target rejected when enabling --mldsa65 true
+	resetFlags()
+	if err := presetsSetCmd.ParseFlags([]string{"--mldsa65", "true"}); err != nil {
+		t.Fatalf("ParseFlags error: %v", err)
+	}
+	if err := presetsSetCmd.RunE(presetsSetCmd, []string{"1"}); err == nil || !strings.Contains(err.Error(), "minimum 3500 bytes required") {
+		t.Fatalf("expected small-cert rejection, got: %v", err)
+	}
+	if genCalls != 0 {
+		t.Fatalf("expected no keygen on failed cert size check, got %d", genCalls)
+	}
+
+	// 2. Large-cert target accepted with --sni large.example.com --mldsa65 true
+	resetFlags()
+	if err := presetsSetCmd.ParseFlags([]string{"--sni", "large.example.com", "--mldsa65", "true"}); err != nil {
+		t.Fatalf("ParseFlags error: %v", err)
+	}
+	if err := presetsSetCmd.RunE(presetsSetCmd, []string{"1"}); err != nil {
+		t.Fatalf("expected large-cert target to succeed, got: %v", err)
+	}
+	if genCalls != 1 {
+		t.Fatalf("expected 1 keygen call, got %d", genCalls)
+	}
+
+	// 3. Changing --sni to a small-cert target while ML-DSA-65 is already enabled is rejected
+	resetFlags()
+	if err := presetsSetCmd.ParseFlags([]string{"--sni", "small.example.com"}); err != nil {
+		t.Fatalf("ParseFlags error: %v", err)
+	}
+	if err := presetsSetCmd.RunE(presetsSetCmd, []string{"1"}); err == nil || !strings.Contains(err.Error(), "minimum 3500 bytes required") {
+		t.Fatalf("expected small-cert rejection when changing SNI with ML-DSA-65 enabled, got: %v", err)
+	}
+	loaded, _ := config.LoadConfigEx(true)
+	if loaded.Presets[0].SNI != "large.example.com" {
+		t.Errorf("expected SNI unchanged (large.example.com), got %q", loaded.Presets[0].SNI)
+	}
+}

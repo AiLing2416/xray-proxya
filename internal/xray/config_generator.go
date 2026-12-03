@@ -561,6 +561,9 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 		}
 		switch m.Mode {
 		case config.ModeVLESSVision:
+			if m.Skin != "" && (m.Settings.MLDSA65Seed != "" || m.Settings.MLDSA65Verify != "") {
+				return nil, fmt.Errorf("preset %s cannot enable both Web camouflage skin (%s) and REALITY ML-DSA-65: Skin's ACME ECDSA certificate chain (~1.5 KB) is too small for Xray REALITY ML-DSA-65 (~%d+ bytes required)", m.Mode, m.Skin, config.MinMLDSA65CertChainBytes)
+			}
 			normSNI, normDest, err := config.ValidateRealitySNIAndDest(m.SNI, m.Dest)
 			if err != nil {
 				return nil, fmt.Errorf("invalid REALITY configuration for preset %s: %w", m.Mode, err)
@@ -575,8 +578,21 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 			}
 			in["settings"] = map[string]interface{}{"clients": visionClients, "decryption": "none"}
 			serverNames := []string{normSNI}
-			in["streamSettings"] = map[string]interface{}{"network": "tcp", "security": "reality", "realitySettings": map[string]interface{}{"dest": dest, "serverNames": serverNames, "privateKey": m.Settings.PrivateKey, "shortIds": []string{m.Settings.ShortID}, "minClientVer": config.ResolveMinClientVersion(&m)}}
+			realitySettings := map[string]interface{}{
+				"dest":         dest,
+				"serverNames":  serverNames,
+				"privateKey":   m.Settings.PrivateKey,
+				"shortIds":     []string{m.Settings.ShortID},
+				"minClientVer": config.ResolveMinClientVersion(&m),
+			}
+			if m.Settings.MLDSA65Seed != "" {
+				realitySettings["mldsa65Seed"] = m.Settings.MLDSA65Seed
+			}
+			in["streamSettings"] = map[string]interface{}{"network": "tcp", "security": "reality", "realitySettings": realitySettings}
 		case config.ModeVLESSReality:
+			if m.Skin != "" && (m.Settings.MLDSA65Seed != "" || m.Settings.MLDSA65Verify != "") {
+				return nil, fmt.Errorf("preset %s cannot enable both Web camouflage skin (%s) and REALITY ML-DSA-65: Skin's ACME ECDSA certificate chain (~1.5 KB) is too small for Xray REALITY ML-DSA-65 (~%d+ bytes required)", m.Mode, m.Skin, config.MinMLDSA65CertChainBytes)
+			}
 			normSNI, normDest, err := config.ValidateRealitySNIAndDest(m.SNI, m.Dest)
 			if err != nil {
 				return nil, fmt.Errorf("invalid REALITY configuration for preset %s: %w", m.Mode, err)
@@ -585,7 +601,17 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 			in["protocol"] = "vless"
 			in["settings"] = map[string]interface{}{"clients": clients, "decryption": "none"}
 			serverNames := []string{normSNI}
-			in["streamSettings"] = map[string]interface{}{"network": "xhttp", "security": "reality", "xhttpSettings": map[string]interface{}{"path": m.Path}, "realitySettings": map[string]interface{}{"dest": dest, "serverNames": serverNames, "privateKey": m.Settings.PrivateKey, "shortIds": []string{m.Settings.ShortID}, "minClientVer": config.ResolveMinClientVersion(&m)}}
+			realitySettings := map[string]interface{}{
+				"dest":         dest,
+				"serverNames":  serverNames,
+				"privateKey":   m.Settings.PrivateKey,
+				"shortIds":     []string{m.Settings.ShortID},
+				"minClientVer": config.ResolveMinClientVersion(&m),
+			}
+			if m.Settings.MLDSA65Seed != "" {
+				realitySettings["mldsa65Seed"] = m.Settings.MLDSA65Seed
+			}
+			in["streamSettings"] = map[string]interface{}{"network": "xhttp", "security": "reality", "xhttpSettings": map[string]interface{}{"path": m.Path}, "realitySettings": realitySettings}
 		case config.ModeVLESSXHTTP:
 			in["protocol"] = "vless"
 			decryption := "none"

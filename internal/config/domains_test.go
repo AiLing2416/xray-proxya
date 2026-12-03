@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"fmt"
 	"math/big"
 	"net"
 	"net/http"
@@ -949,6 +950,95 @@ func TestValidateRealityLiveTargets(t *testing.T) {
 			}
 			t.Logf("✅ Invalid target %s correctly rejected: %v", tc.target, err)
 		})
+	}
+}
+
+func TestValidateRealityTargetForMLDSA65_CertChainSize(t *testing.T) {
+	testHost := "mldsa.target.local"
+	smallCert, smallPool := generateTestCert(t, testHost)
+
+	// Build a large cert chain (>= 3500 bytes DER) using DNSNames padding on a valid self-signed cert
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey failed: %v", err)
+	}
+	var sanNames []string
+	sanNames = append(sanNames, testHost)
+	for i := 0; i < 160; i++ {
+		sanNames = append(sanNames, fmt.Sprintf("pad-%03d.mldsa-padding-domain.example.com", i))
+	}
+	tmpl := x509.Certificate{
+		SerialNumber:          big.NewInt(2),
+		Subject:               pkix.Name{CommonName: testHost},
+		DNSNames:              sanNames,
+		NotBefore:             time.Now().Add(-1 * time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+	}
+	largeDER, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("CreateCertificate failed: %v", err)
+	}
+	if len(largeDER) < MinMLDSA65CertChainBytes {
+		t.Fatalf("expected largeDER >= %d bytes, got %d", MinMLDSA65CertChainBytes, len(largeDER))
+	}
+	largeParsed, err := x509.ParseCertificate(largeDER)
+	if err != nil {
+		t.Fatalf("ParseCertificate failed: %v", err)
+	}
+	largePool := x509.NewCertPool()
+	largePool.AddCert(largeParsed)
+	largeCert := tls.Certificate{
+		Certificate: [][]byte{largeDER},
+		PrivateKey:  priv,
+	}
+
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("OK"))
+	})
+
+	// 1. Small cert chain passes normal validation but fails ML-DSA-65 validation
+	smallLn, smallCleanup := startMockServer(t, &tls.Config{
+		Certificates: []tls.Certificate{smallCert},
+		MinVersion:   tls.VersionTLS13,
+		NextProtos:   []string{"h2"},
+	}, okHandler)
+	defer smallCleanup()
+
+	smallOpts := targetValidatorOptions{
+		dialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "tcp", smallLn.Addr().String())
+		},
+		rootCAs: smallPool,
+	}
+	if _, err := validateSkinTargetInternal(testHost+":443", 3*time.Second, smallOpts); err != nil {
+		t.Fatalf("small cert should pass normal REALITY validation, got: %v", err)
+	}
+	smallOpts.minCertChainBytes = MinMLDSA65CertChainBytes
+	if _, err := validateSkinTargetInternal(testHost+":443", 3*time.Second, smallOpts); err == nil || !strings.Contains(err.Error(), "minimum 3500 bytes required for REALITY ML-DSA-65") {
+		t.Fatalf("small cert should fail ML-DSA-65 validation with size error, got: %v", err)
+	}
+
+	// 2. Large cert chain (>= 3500 bytes) passes ML-DSA-65 validation
+	largeLn, largeCleanup := startMockServer(t, &tls.Config{
+		Certificates: []tls.Certificate{largeCert},
+		MinVersion:   tls.VersionTLS13,
+		NextProtos:   []string{"h2"},
+	}, okHandler)
+	defer largeCleanup()
+
+	largeOpts := targetValidatorOptions{
+		dialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "tcp", largeLn.Addr().String())
+		},
+		rootCAs:           largePool,
+		minCertChainBytes: MinMLDSA65CertChainBytes,
+	}
+	if _, err := validateSkinTargetInternal(testHost+":443", 3*time.Second, largeOpts); err != nil {
+		t.Fatalf("large cert should pass ML-DSA-65 validation, got: %v", err)
 	}
 }
 

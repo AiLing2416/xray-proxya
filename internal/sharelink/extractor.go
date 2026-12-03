@@ -89,6 +89,7 @@ func FromOutbound(outbound map[string]interface{}) *NodeSpec {
 		if reality, ok := stream["realitySettings"].(map[string]interface{}); ok {
 			spec.SNI = stringValue(reality["serverName"])
 			spec.PublicKey = stringValue(reality["publicKey"])
+			spec.MLDSA65Verify = stringValue(reality["mldsa65Verify"])
 			spec.ShortID = stringValue(reality["shortId"])
 			spec.Fingerprint = stringValue(reality["fingerprint"])
 			spec.SpiderX = stringValue(reality["spiderX"])

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -253,10 +254,14 @@ func runShow(cmd *cobra.Command, args []string) error {
 		for _, link := range links {
 			fmt.Println(link)
 			if showQRCode {
-				fmt.Println()
 				if qr, err := qrcode.RenderTerminal(link, showQRInvert); err == nil {
+					fmt.Println()
 					fmt.Print(qr)
 					fmt.Println()
+				} else if errors.Is(err, qrcode.ErrContentTooLong) {
+					fmt.Println("(QR code omitted: link too long for terminal QR; copy the link directly or use 'xray-proxya sub show -q' instead)")
+				} else {
+					fmt.Printf("(QR code omitted: %v)\n", err)
 				}
 			}
 		}

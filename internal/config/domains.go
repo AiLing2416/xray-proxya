@@ -344,10 +344,15 @@ func generateRandomProbePath() string {
 	return "/" + hexStr[:8] + "/" + hexStr[8:]
 }
 
+// MinMLDSA65CertChainBytes is the minimum total DER certificate chain size (in bytes)
+// required by Xray REALITY when ML-DSA-65 post-quantum signature verification is enabled.
+const MinMLDSA65CertChainBytes = 3500
+
 type targetValidatorOptions struct {
-	dialContext func(ctx context.Context, network, addr string) (net.Conn, error)
-	rootCAs     *x509.CertPool
-	onRootRead  func()
+	dialContext       func(ctx context.Context, network, addr string) (net.Conn, error)
+	rootCAs           *x509.CertPool
+	onRootRead        func()
+	minCertChainBytes int
 }
 
 var defaultTargetValidatorOpts = targetValidatorOptions{}
@@ -363,6 +368,14 @@ var defaultTargetValidatorOpts = targetValidatorOptions{}
 // Returns measured handshake RTT on success.
 func ValidateRealityTarget(target string, timeout time.Duration) (time.Duration, error) {
 	return validateSkinTargetInternal(target, timeout, defaultTargetValidatorOpts)
+}
+
+// ValidateRealityTargetForMLDSA65 performs ValidateRealityTarget qualification plus
+// verifying that the peer TLS certificate chain total DER length is at least MinMLDSA65CertChainBytes.
+func ValidateRealityTargetForMLDSA65(target string, timeout time.Duration) (time.Duration, error) {
+	opts := defaultTargetValidatorOpts
+	opts.minCertChainBytes = MinMLDSA65CertChainBytes
+	return validateSkinTargetInternal(target, timeout, opts)
 }
 
 // ValidateSkinTarget is a backward-compatible alias for ValidateRealityTarget.
@@ -423,6 +436,15 @@ func validateSkinTargetInternal(target string, timeout time.Duration, opts targe
 	}
 	if err := state.PeerCertificates[0].VerifyHostname(host); err != nil {
 		return 0, fmt.Errorf("certificate does not match %s: %w", host, err)
+	}
+	if opts.minCertChainBytes > 0 {
+		totalBytes := 0
+		for _, cert := range state.PeerCertificates {
+			totalBytes += len(cert.Raw)
+		}
+		if totalBytes < opts.minCertChainBytes {
+			return 0, fmt.Errorf("target %s TLS certificate chain is %d bytes (minimum %d bytes required for REALITY ML-DSA-65); choose a target with a larger certificate chain", host, totalBytes, opts.minCertChainBytes)
+		}
 	}
 
 	t := &http2.Transport{}
@@ -529,6 +551,14 @@ func validateSkinTargetInternal(target string, timeout time.Duration, opts targe
 // BenchmarkDomains probes candidate domains concurrently and returns the fastest valid candidate.
 func BenchmarkDomains(domains []string, timeout time.Duration) (string, time.Duration, error) {
 	return benchmarkDomainsInternal(domains, timeout, defaultTargetValidatorOpts)
+}
+
+// BenchmarkDomainsForMLDSA65 probes candidate domains concurrently and returns the fastest
+// valid candidate whose TLS certificate chain meets MinMLDSA65CertChainBytes.
+func BenchmarkDomainsForMLDSA65(domains []string, timeout time.Duration) (string, time.Duration, error) {
+	opts := defaultTargetValidatorOpts
+	opts.minCertChainBytes = MinMLDSA65CertChainBytes
+	return benchmarkDomainsInternal(domains, timeout, opts)
 }
 
 func benchmarkDomainsInternal(domains []string, timeout time.Duration, opts targetValidatorOptions) (string, time.Duration, error) {

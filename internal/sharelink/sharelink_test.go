@@ -425,5 +425,37 @@ func TestFromOutbound_WireGuard(t *testing.T) {
 	}
 }
 
+func TestParseAndBuildVLESSRealityMLDSA65(t *testing.T) {
+	verifyKey := strings.Repeat("M", 2603)
+	link := "vless://11111111-2222-3333-4444-555555555555@203.0.113.1:443?security=reality&encryption=none&pbk=test-pbk&fp=chrome&type=tcp&flow=xtls-rprx-vision&sni=pkg.go.dev&sid=1234abcd&pqv=" + verifyKey + "#PQNode"
+
+	spec, err := Parse(link)
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+	if spec.MLDSA65Verify != verifyKey {
+		t.Fatalf("MLDSA65Verify mismatch: got len %d, want %d", len(spec.MLDSA65Verify), len(verifyKey))
+	}
+	summary := spec.TransportSummary()
+	if !strings.Contains(summary, "mldsa65") {
+		t.Errorf("expected TransportSummary to mention mldsa65, got %q", summary)
+	}
+	if strings.Contains(summary, verifyKey) {
+		t.Errorf("TransportSummary must not dump the full verify key")
+	}
+
+	out := spec.ToOutbound()
+	stream := out["streamSettings"].(map[string]interface{})
+	rs := stream["realitySettings"].(map[string]interface{})
+	if got, _ := rs["mldsa65Verify"].(string); got != verifyKey {
+		t.Fatalf("outbound realitySettings.mldsa65Verify mismatch: got len %d, want %d", len(got), len(verifyKey))
+	}
+
+	extracted := FromOutbound(out)
+	if extracted.MLDSA65Verify != verifyKey {
+		t.Fatalf("FromOutbound MLDSA65Verify mismatch: got len %d, want %d", len(extracted.MLDSA65Verify), len(verifyKey))
+	}
+}
+
 
 

@@ -69,6 +69,9 @@ func (n *NodeSpec) ToOutbound() map[string]interface{} {
 			if n.SpiderX != "" {
 				realitySettings["spiderX"] = n.SpiderX
 			}
+			if n.MLDSA65Verify != "" {
+				realitySettings["mldsa65Verify"] = n.MLDSA65Verify
+			}
 			stream["realitySettings"] = realitySettings
 		} else if n.Security == "tls" || n.Security == "xtls" {
 			tlsSettings := map[string]interface{}{

@@ -318,3 +318,48 @@ func TestGenerateHysteria2Links(t *testing.T) {
 	}
 }
 
+func TestGenerateLinks_RealityMLDSA65Verify(t *testing.T) {
+	verifyKey := strings.Repeat("V", 2603)
+	cfg := &config.UserConfig{
+		UUID: "11111111-2222-3333-4444-555555555555",
+		Presets: []config.ModeInfo{
+			{
+				Mode:        config.ModeVLESSVision,
+				Enabled:     true,
+				Port:        443,
+				SNI:         "pkg.go.dev",
+				Fingerprint: "chrome",
+				Settings: config.Settings{
+					PublicKey:     "pub-vision",
+					ShortID:       "1234abcd",
+					MLDSA65Seed:   "seed-vision",
+					MLDSA65Verify: verifyKey,
+				},
+			},
+			{
+				Mode:        config.ModeVLESSReality,
+				Enabled:     true,
+				Port:        8443,
+				SNI:         "pkg.go.dev",
+				Path:        "/xhttp",
+				Fingerprint: "firefox",
+				Settings: config.Settings{
+					PublicKey: "pub-reality",
+					ShortID:   "5678ef01",
+				},
+			},
+		},
+	}
+
+	links := GenerateLinks(cfg, "203.0.113.1")
+	if len(links) != 2 {
+		t.Fatalf("expected 2 links, got %d", len(links))
+	}
+	if !strings.Contains(links[0], "&pqv="+verifyKey+"#") {
+		t.Errorf("expected Vision link to include pqv=%s, got len=%d", verifyKey[:16]+"...", len(links[0]))
+	}
+	if strings.Contains(links[1], "pqv=") {
+		t.Errorf("expected Reality link without MLDSA65Verify not to include pqv, got %q", links[1])
+	}
+}
+

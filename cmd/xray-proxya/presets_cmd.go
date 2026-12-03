@@ -11,6 +11,7 @@ import (
 	"xray-proxya/internal/buildinfo"
 	"xray-proxya/internal/config"
 	"xray-proxya/internal/ui"
+	"xray-proxya/internal/xray"
 
 	"github.com/spf13/cobra"
 )
@@ -30,10 +31,13 @@ var (
 	presetSNI         string
 	presetDest        string
 	presetMinVer      string
+	presetMLDSA65     string
 	presetSkin        string
 	presetSkinDomain  string
 	presetSkinPort    int
 )
+
+var generateMLDSA65Func = xray.GenerateMLDSA65
 
 var promptConfirmFunc = func(prompt string) bool {
 	fmt.Print(prompt)
@@ -68,11 +72,27 @@ var checkTargetAvailability = func(target string) error {
 	return err
 }
 
+var checkTargetAvailabilityForMLDSA65 = func(target string) error {
+	_, err := config.ValidateRealityTargetForMLDSA65(target, 5*time.Second)
+	return err
+}
+
+func validateTargetAvailability(target string, requireMLDSA65 bool) error {
+	if requireMLDSA65 {
+		return checkTargetAvailabilityForMLDSA65(target)
+	}
+	return checkTargetAvailability(target)
+}
+
 func validateManualTarget(sni, target string) error {
+	return validateManualTargetWithMLDSA65(sni, target, false)
+}
+
+func validateManualTargetWithMLDSA65(sni, target string, requireMLDSA65 bool) error {
 	if target == "" {
 		target = net.JoinHostPort(strings.TrimSuffix(strings.ToLower(strings.TrimSpace(sni)), "."), "443")
 	}
-	return checkTargetAvailability(target)
+	return validateTargetAvailability(target, requireMLDSA65)
 }
 
 var presetsListCmd = &cobra.Command{
@@ -87,10 +107,11 @@ var presetsListCmd = &cobra.Command{
 		}
 
 		colorEnabled := ui.IsColorEnabled()
-		t := ui.NewTable("ID", "TECHNICAL COMBINATION", "STATUS", "PORT", "SNI", "SKIN", "MIN VER", "DEST / PATH")
+		t := ui.NewTable("ID", "TECHNICAL COMBINATION", "STATUS", "PORT", "SNI", "SKIN", "MIN VER", "ML-DSA-65", "DEST / PATH")
 		t.SetAlignment(0, ui.AlignRight)
 		t.SetAlignment(2, ui.AlignCenter)
 		t.SetAlignment(3, ui.AlignRight)
+		t.SetAlignment(7, ui.AlignCenter)
 
 		for i, mode := range cfg.Presets {
 			status := ui.Gray("OFF", colorEnabled)
@@ -110,8 +131,14 @@ var presetsListCmd = &cobra.Command{
 				}
 			}
 			minVer := "-"
+			mldsa65 := "-"
 			if supportsReality(mode.Mode) {
 				minVer = config.ResolveMinClientVersion(&mode)
+				if mode.HasMLDSA65() {
+					mldsa65 = ui.Green("ON", colorEnabled)
+				} else {
+					mldsa65 = ui.Gray("OFF", colorEnabled)
+				}
 			}
 			destOrPath := "-"
 			if mode.Dest != "" {
@@ -119,7 +146,7 @@ var presetsListCmd = &cobra.Command{
 			} else if mode.Path != "" {
 				destOrPath = mode.Path
 			}
-			t.AddRow(fmt.Sprintf("%d", i+1), string(mode.Mode), status, fmt.Sprintf("%d", mode.Port), sni, skin, minVer, destOrPath)
+			t.AddRow(fmt.Sprintf("%d", i+1), string(mode.Mode), status, fmt.Sprintf("%d", mode.Port), sni, skin, minVer, mldsa65, destOrPath)
 		}
 
 		fmt.Println()
@@ -186,6 +213,7 @@ REALITY target selection highlights:
   - Candidate targets must pass strict TLS 1.3, X25519, HTTP/2, certificate, and non-redirect validation.
   - Select candidate targets from safe cloud vendor pools (AWS, GCP, Oracle) via --sni-aws, etc.
   - Supports manual domain selection with mandatory online validation via --sni.
+  - Supports optional post-quantum ML-DSA-65 signature verification via --mldsa65=true / --mldsa65=false.
 
 Web camouflage skin highlights:
   - Set authentic login replicas with realistic credential rejection: --skin <type>
@@ -197,6 +225,12 @@ Web camouflage skin highlights:
 
   # Manually set arbitrary REALITY domain with validation
   xray-proxya presets set 1 --sni pkg.go.dev
+
+  # Enable ML-DSA-65 post-quantum verification for REALITY
+  xray-proxya presets set 1 --mldsa65 true
+
+  # Disable ML-DSA-65 post-quantum verification
+  xray-proxya presets set 1 --mldsa65 false
 
   # Configure Seafile login skin with managed certificate
   xray-proxya presets set 1 --skin seafile --skin-domain sea.ailing.dev
@@ -213,19 +247,30 @@ func runPresetsSet(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("Cannot specify both --on and --off")
 	}
 
-	id, err := strconv.Atoi(args[0])
-	if err != nil {
-		return fmt.Errorf("Invalid ID: %s", args[0])
-	}
 	cfg, err := config.LoadConfigEx(true)
 	if err != nil || cfg == nil {
 		return fmt.Errorf("Failed to load staging config: %v", err)
 	}
-	if id < 1 || id > len(cfg.Presets) {
-		return fmt.Errorf("Invalid ID: %d", id)
+
+	idx := -1
+	if id, err := strconv.Atoi(args[0]); err == nil {
+		if id < 1 || id > len(cfg.Presets) {
+			return fmt.Errorf("Invalid ID: %d", id)
+		}
+		idx = id - 1
+	} else {
+		target := strings.ToLower(strings.TrimSpace(args[0]))
+		for i, p := range cfg.Presets {
+			if strings.ToLower(string(p.Mode)) == target {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			return fmt.Errorf("Invalid ID: %s", args[0])
+		}
 	}
 
-	idx := id - 1
 	m := &cfg.Presets[idx]
 
 	selectors := 0
@@ -253,6 +298,43 @@ func runPresetsSet(cmd *cobra.Command, args []string) error {
 	if hasRealityReq && !supportsSNI(m.Mode) {
 		return fmt.Errorf("Mode [%s] does not support REALITY target/SNI configuration (requires VLESS Reality or Vision).", m.Mode)
 	}
+
+	// Pre-validate --mldsa65 and mutual exclusion with --skin before mutating staging or probing targets.
+	mldsa65Changed := cmd.Flags().Changed("mldsa65")
+	effectiveMLDSA65 := m.HasMLDSA65()
+	if mldsa65Changed {
+		if !supportsReality(m.Mode) {
+			return fmt.Errorf("Mode [%s] does not support REALITY ML-DSA-65 configuration (requires VLESS Reality or Vision).", m.Mode)
+		}
+		rawVal := strings.ToLower(strings.TrimSpace(presetMLDSA65))
+		switch rawVal {
+		case "on":
+			effectiveMLDSA65 = true
+		case "off":
+			effectiveMLDSA65 = false
+		default:
+			parsed, parseErr := strconv.ParseBool(rawVal)
+			if parseErr != nil {
+				return fmt.Errorf("Invalid --mldsa65 value %q: expected true or false", presetMLDSA65)
+			}
+			effectiveMLDSA65 = parsed
+		}
+	}
+
+	effectiveSkin := m.Skin
+	if cmd.Flags().Changed("skin") && presetSkin != "" {
+		st := strings.ToLower(strings.TrimSpace(presetSkin))
+		if st == "off" || st == "none" {
+			effectiveSkin = ""
+		} else {
+			effectiveSkin = st
+		}
+	}
+	if effectiveSkin != "" && effectiveMLDSA65 {
+		return fmt.Errorf("Cannot enable both Web camouflage skin (%s) and REALITY ML-DSA-65 on preset [%s]: Skin's ACME ECDSA certificate chain (~1.5 KB) is too small for Xray REALITY ML-DSA-65 (~%d+ bytes required). Disable one first (e.g. '--skin off --mldsa65 true' or '--mldsa65 false --skin %s').",
+			effectiveSkin, m.Mode, config.MinMLDSA65CertChainBytes, effectiveSkin)
+	}
+	targetValidatedForMLDSA65 := false
 
 	if presetOff {
 		m.Enabled = false
@@ -306,8 +388,11 @@ func runPresetsSet(cmd *cobra.Command, args []string) error {
 		}
 
 		fmt.Printf("→ Validating manual REALITY target %s (%s)...\n", normHost, dest)
-		if err := validateManualTarget(normHost, dest); err != nil {
+		if err := validateManualTargetWithMLDSA65(normHost, dest, effectiveMLDSA65); err != nil {
 			return fmt.Errorf("Target %s failed qualification: %v", dest, err)
+		}
+		if effectiveMLDSA65 {
+			targetValidatedForMLDSA65 = true
 		}
 		m.SNI = normHost
 		m.Dest = dest
@@ -337,9 +422,18 @@ func runPresetsSet(cmd *cobra.Command, args []string) error {
 			return fmt.Errorf("Error obtaining [%s] domain pool: %v", vendor, err)
 		}
 		fmt.Printf("→ Probing and benchmarking [%s] candidate pool (%d domains)...\n", vendor, len(domains))
-		bestDomain, rtt, err := config.BenchmarkDomains(domains, 5*time.Second)
+		var bestDomain string
+		var rtt time.Duration
+		if effectiveMLDSA65 {
+			bestDomain, rtt, err = config.BenchmarkDomainsForMLDSA65(domains, 5*time.Second)
+		} else {
+			bestDomain, rtt, err = config.BenchmarkDomains(domains, 5*time.Second)
+		}
 		if err != nil {
 			return fmt.Errorf("Error benchmarking [%s] domains: %v", vendor, err)
+		}
+		if effectiveMLDSA65 {
+			targetValidatedForMLDSA65 = true
 		}
 		m.SNI = bestDomain
 		m.Dest = net.JoinHostPort(bestDomain, "443")
@@ -376,8 +470,11 @@ func runPresetsSet(cmd *cobra.Command, args []string) error {
 		}
 
 		fmt.Printf("→ Validating REALITY destination %s...\n", normDest)
-		if err := checkTargetAvailability(normDest); err != nil {
+		if err := validateTargetAvailability(normDest, effectiveMLDSA65); err != nil {
 			return fmt.Errorf("Target %s failed qualification: %v", normDest, err)
+		}
+		if effectiveMLDSA65 {
+			targetValidatedForMLDSA65 = true
 		}
 		m.Dest = normDest
 		fmt.Printf("• Validated REALITY destination: %s\n", normDest)
@@ -391,8 +488,11 @@ func runPresetsSet(cmd *cobra.Command, args []string) error {
 			target = net.JoinHostPort(m.SNI, "443")
 		}
 		fmt.Printf("→ Validating current REALITY target %s (%s)...\n", m.SNI, target)
-		if err := checkTargetAvailability(target); err != nil {
+		if err := validateTargetAvailability(target, effectiveMLDSA65); err != nil {
 			return fmt.Errorf("Current REALITY target %s failed qualification: %v", target, err)
+		}
+		if effectiveMLDSA65 {
+			targetValidatedForMLDSA65 = true
 		}
 		m.Dest = target
 		fmt.Printf("• Validated current REALITY target: %s (%s)\n", m.SNI, target)
@@ -533,6 +633,35 @@ func runPresetsSet(cmd *cobra.Command, args []string) error {
 		m.MinClientVer = normVer
 	}
 
+	if mldsa65Changed {
+		if effectiveMLDSA65 {
+			if !targetValidatedForMLDSA65 {
+				target := m.Dest
+				if target == "" && m.SNI != "" {
+					target = net.JoinHostPort(m.SNI, "443")
+				}
+				if target == "" {
+					return fmt.Errorf("Current preset has no REALITY target/SNI configured. Please specify --sni before enabling --mldsa65.")
+				}
+				fmt.Printf("→ Validating REALITY target %s for ML-DSA-65 compatibility...\n", target)
+				if err := checkTargetAvailabilityForMLDSA65(target); err != nil {
+					return fmt.Errorf("Target %s is not compatible with REALITY ML-DSA-65: %v", target, err)
+				}
+			}
+			if !m.HasMLDSA65() {
+				seed, verify, err := generateMLDSA65Func()
+				if err != nil {
+					return fmt.Errorf("Failed to generate ML-DSA-65 keypair: %v", err)
+				}
+				m.Settings.MLDSA65Seed = seed
+				m.Settings.MLDSA65Verify = verify
+			}
+		} else {
+			m.Settings.MLDSA65Seed = ""
+			m.Settings.MLDSA65Verify = ""
+		}
+	}
+
 	if err := cfg.SaveEx(true); err != nil {
 		return fmt.Errorf("Failed to save staging config: %w", err)
 	}
@@ -542,7 +671,11 @@ func runPresetsSet(cmd *cobra.Command, args []string) error {
 	}
 	extraInfo := ""
 	if supportsReality(m.Mode) {
-		extraInfo = fmt.Sprintf(", MinVer: %s", config.ResolveMinClientVersion(m))
+		mldsaStatus := "OFF"
+		if m.HasMLDSA65() {
+			mldsaStatus = "ON"
+		}
+		extraInfo = fmt.Sprintf(", MinVer: %s, ML-DSA-65: %s", config.ResolveMinClientVersion(m), mldsaStatus)
 	}
 	skinInfo := ""
 	if m.Skin != "" {
@@ -607,6 +740,7 @@ func init() {
 
 	presetsSetCmd.Flags().StringVar(&presetDest, "dest", "", "Set REALITY destination host:port (host must match SNI)")
 	presetsSetCmd.Flags().StringVar(&presetMinVer, "min-ver", "", "Set minimum Xray client version required for REALITY (e.g. 26.3.27, or 0.0.0 to disable)")
+	presetsSetCmd.Flags().StringVar(&presetMLDSA65, "mldsa65", "", "Enable or disable ML-DSA-65 post-quantum signature verification for REALITY presets (true/false)")
 
 	presetsSetCmd.ValidArgsFunction = func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) != 0 {
@@ -650,6 +784,13 @@ func init() {
 			"26.11.9\tLatest strict mode (All clients on latest core)",
 			"0.0.0\tDisable check (Sing-Box/Clash compatible)",
 			"1.8.0\tLegacy compatibility",
+		}, cobra.ShellCompDirectiveNoFileComp
+	})
+
+	presetsSetCmd.RegisterFlagCompletionFunc("mldsa65", func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+		return []string{
+			"true\tEnable ML-DSA-65 post-quantum signature verification",
+			"false\tDisable ML-DSA-65 post-quantum signature verification",
 		}, cobra.ShellCompDirectiveNoFileComp
 	})
 

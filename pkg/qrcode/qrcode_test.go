@@ -2,6 +2,7 @@ package qrcode
 
 import (
 	"bytes"
+	"errors"
 	"strings"
 	"testing"
 )
@@ -70,5 +71,27 @@ func TestPrintTerminal(t *testing.T) {
 	}
 	if buf.Len() == 0 {
 		t.Fatal("PrintTerminal produced empty buffer")
+	}
+}
+
+func TestRenderTerminal_ContentTooLong(t *testing.T) {
+	// ~1700-byte ML-KEM-768 link must still render normally
+	mlkemLink := "vless://uuid@10.0.82.20:2053?security=none&encryption=mlkem768x25519plus.native.0rtt." + strings.Repeat("K", 1600) + "&type=xhttp&path=%2Fabc#KEM"
+	qr, err := RenderTerminal(mlkemLink, false)
+	if err != nil {
+		t.Fatalf("expected ~1700-byte ML-KEM link to render QR, got error: %v", err)
+	}
+	if !strings.Contains(qr, "█") {
+		t.Fatalf("expected QR blocks for ~1700-byte ML-KEM link")
+	}
+
+	// ~2800-byte REALITY pqv link must return ErrContentTooLong
+	longLink := "vless://uuid@10.0.82.20:443?security=reality&pbk=abc&pqv=" + strings.Repeat("A", 2603) + "#PQ"
+	_, err = RenderTerminal(longLink, false)
+	if err == nil {
+		t.Fatal("expected error for oversized content, got nil")
+	}
+	if !errors.Is(err, ErrContentTooLong) {
+		t.Fatalf("expected ErrContentTooLong, got: %v", err)
 	}
 }
