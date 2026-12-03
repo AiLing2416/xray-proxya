@@ -45,15 +45,12 @@ var (
 	getLocalIPFunc    = utils.GetLocalIP
 )
 
-func resolveEndpointAddrs(cfg *config.UserConfig, name string) ([]string, error) {
+func resolveEndpointAddrsForConsumer(cfg *config.UserConfig, spec string, consumer string) ([]string, error) {
 	if cfg == nil || cfg.Endpoints == nil {
-		return nil, fmt.Errorf("endpoint '%s' not found", name)
+		return nil, fmt.Errorf("endpoint '%s' not found", spec)
 	}
-	ep, ok := cfg.Endpoints[name]
-	if !ok {
-		return endpoint.Resolve(cfg, name)
-	}
-	if ep.Type == config.EndpointTypeAuto {
+	ep, ok := cfg.Endpoints[spec]
+	if ok && ep.Type == config.EndpointTypeAuto {
 		var ip string
 		if strings.EqualFold(ep.Family, "v6") {
 			ip = getPublicIPv6Func()
@@ -64,11 +61,23 @@ func resolveEndpointAddrs(cfg *config.UserConfig, name string) ([]string, error)
 			}
 		}
 		if ip == "" {
-			return nil, fmt.Errorf("failed to detect public IP for auto endpoint '%s'", name)
+			return nil, fmt.Errorf("failed to detect public IP for auto endpoint '%s'", spec)
 		}
 		return []string{ip}, nil
 	}
-	return endpoint.Resolve(cfg, name)
+	targets, err := endpoint.ResolveTargets(cfg, spec, consumer, false)
+	if err != nil {
+		return nil, err
+	}
+	addrs := make([]string, 0, len(targets))
+	for _, t := range targets {
+		addrs = append(addrs, t.Address)
+	}
+	return addrs, nil
+}
+
+func resolveEndpointAddrs(cfg *config.UserConfig, name string) ([]string, error) {
+	return resolveEndpointAddrsForConsumer(cfg, name, "")
 }
 
 func resolveShowIPs(cmd *cobra.Command, optionalCfg ...*config.UserConfig) []string {
@@ -197,10 +206,10 @@ func runShow(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("Configuration not found. Please run 'init' first.")
 	}
 
-	ips := resolveShowIPs(cmd, cfg)
-	if len(ips) == 0 {
-		return fmt.Errorf("Could not determine any IP address. Use -e to specify an endpoint.")
-	}
+	endpointChanged := cmd != nil && cmd.Flags().Changed("endpoint")
+	ipv4Changed := cmd != nil && cmd.Flags().Changed("ipv4")
+	ipv6Changed := cmd != nil && cmd.Flags().Changed("ipv6")
+	explicitAddressOverride := endpointChanged || ipv4Changed || ipv6Changed
 
 	targetRelay := showRelay
 	if targetRelay == "" {
@@ -208,6 +217,25 @@ func runShow(cmd *cobra.Command, args []string) error {
 	}
 
 	showDirect := !showAll && targetRelay == "" && showGuest == ""
+
+	resolveGuestIPs := func(g config.GuestConfig, fallback []string) ([]string, error) {
+		if explicitAddressOverride {
+			return fallback, nil
+		}
+		epSpec := strings.TrimSpace(g.Endpoint)
+		if epSpec == "" || epSpec == "default" {
+			return fallback, nil
+		}
+		return resolveEndpointAddrsForConsumer(cfg, epSpec, "guest:"+g.Alias)
+	}
+
+	var ips []string
+	if showAll || showDirect || targetRelay != "" || explicitAddressOverride {
+		ips = resolveShowIPs(cmd, cfg)
+		if len(ips) == 0 {
+			return fmt.Errorf("Could not determine any IP address. Use -e to specify an endpoint.")
+		}
+	}
 
 	first := true
 	printGroup := func(target string, addr string, links []string) {
@@ -234,55 +262,73 @@ func runShow(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	for _, ip := range ips {
-		if showAll || showDirect {
+	if showAll || showDirect {
+		for _, ip := range ips {
 			links := xray.GenerateLinks(cfg, ip)
 			printGroup("Admin", ip, links)
 		}
+	}
 
-		if showAll || showGuest != "" {
-			if showGuest != "" {
-				var target *config.GuestConfig
-				for _, g := range cfg.Guests {
-					if strings.EqualFold(g.Alias, showGuest) {
-						target = &g
-						break
-					}
+	if showAll || showGuest != "" {
+		if showGuest != "" {
+			var target *config.GuestConfig
+			for i := range cfg.Guests {
+				if strings.EqualFold(cfg.Guests[i].Alias, showGuest) {
+					target = &cfg.Guests[i]
+					break
 				}
-				if target != nil {
-					links := xray.GenerateGuestLinks(cfg, ip, target.UUID, target.Alias)
-					printGroup("Guest "+target.Alias, ip, links)
-				} else {
-					return fmt.Errorf("Guest '%s' not found.", showGuest)
+			}
+			if target == nil {
+				return fmt.Errorf("Guest '%s' not found.", showGuest)
+			}
+			fallbackIPs := ips
+			if len(fallbackIPs) == 0 && (strings.TrimSpace(target.Endpoint) == "" || strings.TrimSpace(target.Endpoint) == "default") {
+				fallbackIPs = resolveShowIPs(cmd, cfg)
+			}
+			guestIPs, gErr := resolveGuestIPs(*target, fallbackIPs)
+			if gErr != nil || len(guestIPs) == 0 {
+				return fmt.Errorf("Could not determine any IP address. Use -e to specify an endpoint.")
+			}
+			for _, gip := range guestIPs {
+				links := xray.GenerateGuestLinks(cfg, gip, target.UUID, target.Alias)
+				printGroup("Guest "+target.Alias, gip, links)
+			}
+		} else if len(cfg.Guests) > 0 {
+			for _, g := range cfg.Guests {
+				guestIPs, gErr := resolveGuestIPs(g, ips)
+				if gErr != nil || len(guestIPs) == 0 {
+					guestIPs = ips
 				}
-			} else if len(cfg.Guests) > 0 {
-				for _, g := range cfg.Guests {
-					links := xray.GenerateGuestLinks(cfg, ip, g.UUID, g.Alias)
-					printGroup("Guest "+g.Alias, ip, links)
+				for _, gip := range guestIPs {
+					links := xray.GenerateGuestLinks(cfg, gip, g.UUID, g.Alias)
+					printGroup("Guest "+g.Alias, gip, links)
 				}
 			}
 		}
+	}
 
-		if showAll || targetRelay != "" {
-			if targetRelay != "" {
-				var target *config.CustomOutbound
-				for _, o := range cfg.CustomOutbounds {
-					if o.Alias == targetRelay {
-						target = &o
-						break
-					}
+	if showAll || targetRelay != "" {
+		if targetRelay != "" {
+			var target *config.CustomOutbound
+			for i := range cfg.CustomOutbounds {
+				if cfg.CustomOutbounds[i].Alias == targetRelay {
+					target = &cfg.CustomOutbounds[i]
+					break
 				}
-				if target != nil {
-					links := xray.GenerateRelayLinks(cfg, ip, *target)
-					printGroup("Relay "+target.Alias, ip, links)
-				} else {
-					return fmt.Errorf("Relay '%s' not found.", targetRelay)
+			}
+			if target == nil {
+				return fmt.Errorf("Relay '%s' not found.", targetRelay)
+			}
+			for _, ip := range ips {
+				links := xray.GenerateRelayLinks(cfg, ip, *target)
+				printGroup("Relay "+target.Alias, ip, links)
+			}
+		} else if len(cfg.CustomOutbounds) > 0 {
+			for _, co := range cfg.CustomOutbounds {
+				if !co.Enabled {
+					continue
 				}
-			} else if len(cfg.CustomOutbounds) > 0 {
-				for _, co := range cfg.CustomOutbounds {
-					if !co.Enabled {
-						continue
-					}
+				for _, ip := range ips {
 					links := xray.GenerateRelayLinks(cfg, ip, co)
 					printGroup("Relay "+co.Alias, ip, links)
 				}

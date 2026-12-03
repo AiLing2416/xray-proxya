@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 	"xray-proxya/internal/config"
+	"xray-proxya/pkg/utils"
 )
 
 func TestFormatGuestSubRemark(t *testing.T) {
@@ -111,6 +112,128 @@ func TestResolveSubAndNodeAddresses(t *testing.T) {
 	}
 	if got, want := ResolveNodeAddress(cfg2), "admin-node.example.com"; got != want {
 		t.Fatalf("ResolveNodeAddress = %q, want %q", got, want)
+	}
+}
+
+func TestResolveSubAddress_DefaultEndpointFallback(t *testing.T) {
+	restore := utils.SetSmartIPForTest("198.51.100.10", "2001:db8::10")
+	defer restore()
+
+	// 1. Single static default endpoint
+	cfgSingle := &config.UserConfig{
+		Endpoints: map[string]config.EndpointConfig{
+			"default": {Type: config.EndpointTypeStatic, Host: "node.example.com"},
+		},
+	}
+	if got, want := ResolveSubAddress(cfgSingle), "node.example.com"; got != want {
+		t.Fatalf("ResolveSubAddress(single static) = %q, want %q", got, want)
+	}
+
+	// 2. Multi-target static default endpoint -> takes first
+	cfgMulti := &config.UserConfig{
+		Endpoints: map[string]config.EndpointConfig{
+			"default": {Type: config.EndpointTypeStatic, Host: "first.example.com, second.example.com"},
+		},
+	}
+	if got, want := ResolveSubAddress(cfgMulti), "first.example.com"; got != want {
+		t.Fatalf("ResolveSubAddress(multi static) = %q, want %q", got, want)
+	}
+
+	// 3. Auto v6 default endpoint -> resolves IPv6
+	cfgAutoV6 := &config.UserConfig{
+		Endpoints: map[string]config.EndpointConfig{
+			"default": {Type: config.EndpointTypeAuto, Family: "v6"},
+		},
+	}
+	if got, want := ResolveSubAddress(cfgAutoV6), "2001:db8::10"; got != want {
+		t.Fatalf("ResolveSubAddress(auto v6) = %q, want %q", got, want)
+	}
+
+	// 4. dynamic-v6 default endpoint -> skipped, falls back to SmartIP(v4)
+	cfgDynV6 := &config.UserConfig{
+		Endpoints: map[string]config.EndpointConfig{
+			"default": {Type: config.EndpointTypeDynamicV6, Subnet: "2001:db8::/64", Interface: "eth0"},
+		},
+	}
+	if got, want := ResolveSubAddress(cfgDynV6), "198.51.100.10"; got != want {
+		t.Fatalf("ResolveSubAddress(dynamic-v6) = %q, want %q", got, want)
+	}
+
+	// 5. Explicit GateURL still takes precedence over default endpoint
+	cfgGateURL := &config.UserConfig{
+		GateURL: "https://sub.example.com",
+		Endpoints: map[string]config.EndpointConfig{
+			"default": {Type: config.EndpointTypeStatic, Host: "node.example.com"},
+		},
+	}
+	if got, want := ResolveSubAddress(cfgGateURL), "https://sub.example.com"; got != want {
+		t.Fatalf("ResolveSubAddress(gate_url) = %q, want %q", got, want)
+	}
+
+	// 6. ResolveSubAddressWithDefaultIP uses cached IP for auto(v4) / dynamic-v6 without blocking
+	if got, want := ResolveSubAddressWithDefaultIP(cfgDynV6, "203.0.113.55"), "203.0.113.55"; got != want {
+		t.Fatalf("ResolveSubAddressWithDefaultIP(dynamic-v6, cached) = %q, want %q", got, want)
+	}
+	if got, want := ResolveSubAddressWithDefaultIP(cfgMulti, "203.0.113.55"), "first.example.com"; got != want {
+		t.Fatalf("ResolveSubAddressWithDefaultIP(multi static, cached) = %q, want %q", got, want)
+	}
+}
+
+func TestServer_Handler_GuestWithRelayAndEmptyEndpointUsesDefault(t *testing.T) {
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+
+	cfg := &config.UserConfig{
+		Role: config.RoleServer,
+		UUID: "server-uuid-relay-guest",
+		Endpoints: map[string]config.EndpointConfig{
+			"default": {Type: config.EndpointTypeStatic, Host: "edge.example.com"},
+		},
+		AdminSub: config.AdminSubConfig{
+			Token:      "admin-tok",
+			Port:       8443,
+			TargetType: "direct",
+		},
+		Presets: []config.ModeInfo{{
+			Mode:    config.ModeVLESSVision,
+			Enabled: true,
+			Port:    443,
+			SNI:     "example.com",
+			Settings: config.Settings{
+				PublicKey: "pub",
+				ShortID:   "abcd",
+			},
+		}},
+		Guests: []config.GuestConfig{{
+			Alias:        "relay-guest",
+			UUID:         "relay-guest-uuid",
+			Enabled:      true,
+			LimitBytes:   10 * config.GigaByte,
+			OutboundLink: "hk-relay",
+			Endpoint:     "",
+		}},
+	}
+	if err := cfg.Save(); err != nil {
+		t.Fatalf("save config: %v", err)
+	}
+
+	handler := httpUnifiedSubHandler(cfg.AdminSub)
+	req := httptest.NewRequest("GET", "http://127.0.0.1/relay-guest-uuid", nil)
+	rec := httptest.NewRecorder()
+	handler(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("guest sub code = %d, want 200", rec.Code)
+	}
+	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(rec.Body.String()))
+	if err != nil {
+		t.Fatalf("decode guest body: %v", err)
+	}
+	body := string(decoded)
+	if !strings.Contains(body, "@edge.example.com:443?") {
+		t.Fatalf("expected default endpoint edge.example.com in guest sub, got %q", body)
+	}
+	if strings.Contains(body, "@hk-relay:") {
+		t.Fatalf("guest OutboundLink should never be used as endpoint host, got %q", body)
 	}
 }
 

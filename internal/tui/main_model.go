@@ -2530,7 +2530,8 @@ func (m Model) getSelectedDetailContent() string {
 			b.WriteString(fmt.Sprintf("Relay To: %s\n", g.OutboundLink))
 		}
 		if g.SubToken != "" && m.staging != nil {
-			b.WriteString(fmt.Sprintf("Sub URL:  %s\n", guestSubURL(m.cachedIP, m.staging.GuestSubPort, g.SubToken)))
+			subHost := sub.ResolveSubAddressWithDefaultIP(m.staging, m.cachedIP)
+			b.WriteString(fmt.Sprintf("Sub URL:  %s\n", guestSubURL(subHost, m.staging.GuestSubPort, g.SubToken)))
 		}
 		link := m.getSelectedLink()
 		if link != "" {

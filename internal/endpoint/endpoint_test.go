@@ -186,18 +186,23 @@ func TestFindReferences(t *testing.T) {
 			{Alias: "alice", Endpoint: "custom-ep"},
 			{Alias: "bob", Endpoint: "default"},
 			{Alias: "carol", Endpoint: ""},
-			{Alias: "dave", Endpoint: "", OutboundLink: "custom-ep"},
+			{Alias: "dave", Endpoint: "", OutboundLink: "hk-relay"},
 		},
 	}
 
 	refsCustom := FindReferences(cfg, "custom-ep")
-	if len(refsCustom) != 3 { // admin, alice, dave
-		t.Fatalf("expected 3 references for custom-ep, got %d: %v", len(refsCustom), refsCustom)
+	if len(refsCustom) != 2 { // admin, alice
+		t.Fatalf("expected 2 references for custom-ep, got %d: %v", len(refsCustom), refsCustom)
 	}
 
 	refsDefault := FindReferences(cfg, "default")
-	if len(refsDefault) != 2 { // bob and carol
-		t.Fatalf("expected 2 references for default, got %d: %v", len(refsDefault), refsDefault)
+	if len(refsDefault) != 3 { // bob, carol, dave (OutboundLink is relay, not endpoint)
+		t.Fatalf("expected 3 references for default, got %d: %v", len(refsDefault), refsDefault)
+	}
+
+	refsRelay := FindReferences(cfg, "hk-relay")
+	if len(refsRelay) != 0 {
+		t.Fatalf("expected 0 references for relay alias hk-relay, got %d: %v", len(refsRelay), refsRelay)
 	}
 }
 

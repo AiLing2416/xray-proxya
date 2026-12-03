@@ -168,13 +168,9 @@ func handleGuestSubRequest(w http.ResponseWriter, cfg *config.UserConfig, guest 
 
 	// Guest is enabled: output regular proxy nodes
 	var targets []xray.TargetNode
-	epSpec := guest.Endpoint
+	epSpec := strings.TrimSpace(guest.Endpoint)
 	if epSpec == "" {
-		if guest.OutboundLink != "" {
-			epSpec = guest.OutboundLink
-		} else {
-			epSpec = "default"
-		}
+		epSpec = "default"
 	}
 	if resolvedTargets, err := endpoint.ResolveTargets(cfg, epSpec, "guest:"+guest.Alias, true); err == nil && len(resolvedTargets) > 0 {
 		for _, rt := range resolvedTargets {
@@ -187,7 +183,7 @@ func handleGuestSubRequest(w http.ResponseWriter, cfg *config.UserConfig, guest 
 		if err != nil {
 			log.Printf("⚠️ Guest %s sub: failed to resolve endpoint targets %q: %v; falling back to node address", guest.Alias, epSpec, err)
 		}
-		addr := ResolveNodeAddress(cfg, guest.OutboundLink)
+		addr := ResolveNodeAddress(cfg)
 		targets = append(targets, xray.TargetNode{Address: addr})
 	}
 	links := xray.GenerateGuestLinksWithTargets(cfg, targets, guest.UUID, guest.Alias)
@@ -295,6 +291,14 @@ func ResolveNodeAddress(cfg *config.UserConfig, override ...string) string {
 }
 
 func ResolveSubAddress(cfg *config.UserConfig, override ...string) string {
+	return ResolveSubAddressWithDefaultIP(cfg, "", override...)
+}
+
+// ResolveSubAddressWithDefaultIP resolves the advertised host/URL for subscription entrypoints.
+// When explicit GateURL/AddressSub overrides are unset, it falls back to the "default" endpoint
+// (taking the first address for multi-target static endpoints, and skipping dynamic-v6 endpoints
+// whose addresses rotate and retire). If defaultIP is provided, it avoids blocking IPv4 detection.
+func ResolveSubAddressWithDefaultIP(cfg *config.UserConfig, defaultIP string, override ...string) string {
 	if len(override) > 0 && strings.TrimSpace(override[0]) != "" {
 		return strings.TrimSpace(override[0])
 	}
@@ -314,6 +318,19 @@ func ResolveSubAddress(cfg *config.UserConfig, override ...string) string {
 		if addr := strings.TrimSpace(cfg.GuestSubAddress); addr != "" {
 			return addr
 		}
+		if ep, ok := cfg.Endpoints["default"]; ok && ep.Type != config.EndpointTypeDynamicV6 {
+			if defaultIP != "" && ep.Type == config.EndpointTypeAuto && !strings.EqualFold(ep.Family, "v6") {
+				return defaultIP
+			}
+			if targets, err := endpoint.ResolveTargetsWithDefaultIP(cfg, "default", "", false, defaultIP); err == nil && len(targets) > 0 {
+				if addr := strings.TrimSpace(targets[0].Address); addr != "" {
+					return addr
+				}
+			}
+		}
+	}
+	if strings.TrimSpace(defaultIP) != "" {
+		return strings.TrimSpace(defaultIP)
 	}
 	return utils.GetSmartIP(false)
 }

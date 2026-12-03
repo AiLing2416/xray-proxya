@@ -412,13 +412,9 @@ func FindReferences(cfg *config.UserConfig, endpointName string) []string {
 
 	// Check guests
 	for _, g := range cfg.Guests {
-		effectiveSpec := g.Endpoint
+		effectiveSpec := strings.TrimSpace(g.Endpoint)
 		if effectiveSpec == "" {
-			if g.OutboundLink != "" {
-				effectiveSpec = g.OutboundLink
-			} else {
-				effectiveSpec = "default"
-			}
+			effectiveSpec = "default"
 		}
 		if containsEndpoint(effectiveSpec, endpointName) {
 			refs = append(refs, fmt.Sprintf("guest:%s", g.Alias))

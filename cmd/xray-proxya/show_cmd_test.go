@@ -548,4 +548,98 @@ func TestShowCmd_QRCodeFlag(t *testing.T) {
 	}
 }
 
+func TestShowCmd_GuestEndpointRespectedWithoutFlag(t *testing.T) {
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+
+	cfg := &config.UserConfig{
+		Role: config.RoleServer,
+		UUID: "test-uuid-show-guest-ep",
+		Presets: []config.ModeInfo{{
+			Mode:    config.ModeVLESSVision,
+			Enabled: true,
+			Port:    443,
+			SNI:     "example.com",
+			Settings: config.Settings{
+				PublicKey: "pub",
+				ShortID:   "abcd",
+			},
+		}},
+		Endpoints: map[string]config.EndpointConfig{
+			"default": {Type: config.EndpointTypeStatic, Host: "default.example.com"},
+			"hk-ep":   {Type: config.EndpointTypeStatic, Host: "hk.example.com"},
+			"ovr-ep":  {Type: config.EndpointTypeStatic, Host: "override.example.com"},
+		},
+		Guests: []config.GuestConfig{
+			{Alias: "alice", UUID: "uuid-alice", Enabled: true, Endpoint: "hk-ep"},
+			{Alias: "bob", UUID: "uuid-bob", Enabled: true, Endpoint: ""},
+		},
+	}
+	if err := cfg.SaveEx(false); err != nil {
+		t.Fatalf("SaveEx error: %v", err)
+	}
+
+	defer func() {
+		showGuest = ""
+		showAll = false
+		showEndpoint = "default"
+		showCmd.Flags().Lookup("endpoint").Changed = false
+		_ = showCmd.Flags().Lookup("endpoint").Value.Set("default")
+	}()
+
+	captureShow := func() string {
+		origStdout := os.Stdout
+		r, w, _ := os.Pipe()
+		os.Stdout = w
+		err := showCmd.RunE(showCmd, []string{})
+		w.Close()
+		os.Stdout = origStdout
+		if err != nil {
+			t.Fatalf("showCmd.RunE failed: %v", err)
+		}
+		var buf bytes.Buffer
+		_, _ = io.Copy(&buf, r)
+		return buf.String()
+	}
+
+	// 1. show -g alice (no -e) -> uses hk.example.com
+	showGuest = "alice"
+	showAll = false
+	outAlice := captureShow()
+	if !strings.Contains(outAlice, "uuid-alice@hk.example.com:443?") {
+		t.Errorf("expected alice to use hk.example.com, got: %s", outAlice)
+	}
+
+	// 2. show -g bob (no -e) -> falls back to default.example.com
+	showGuest = "bob"
+	outBob := captureShow()
+	if !strings.Contains(outBob, "uuid-bob@default.example.com:443?") {
+		t.Errorf("expected bob to fall back to default.example.com, got: %s", outBob)
+	}
+
+	// 3. show --all (no -e) -> Admin & bob use default.example.com, alice uses hk.example.com
+	showGuest = ""
+	showAll = true
+	outAll := captureShow()
+	if !strings.Contains(outAll, "test-uuid-show-guest-ep@default.example.com:443?") {
+		t.Errorf("expected Admin to use default.example.com in --all, got: %s", outAll)
+	}
+	if !strings.Contains(outAll, "uuid-alice@hk.example.com:443?") {
+		t.Errorf("expected alice to use hk.example.com in --all, got: %s", outAll)
+	}
+	if !strings.Contains(outAll, "uuid-bob@default.example.com:443?") {
+		t.Errorf("expected bob to use default.example.com in --all, got: %s", outAll)
+	}
+
+	// 4. show -g alice -e ovr-ep -> explicit -e overrides guest.Endpoint
+	showAll = false
+	showGuest = "alice"
+	showEndpoint = "ovr-ep"
+	showCmd.Flags().Lookup("endpoint").Changed = true
+	outOverride := captureShow()
+	if !strings.Contains(outOverride, "uuid-alice@override.example.com:443?") {
+		t.Errorf("expected explicit -e to override guest endpoint, got: %s", outOverride)
+	}
+}
+
 
