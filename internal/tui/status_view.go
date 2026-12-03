@@ -6,6 +6,7 @@ import (
 	"strings"
 	"xray-proxya/internal/buildinfo"
 	"xray-proxya/internal/config"
+	"xray-proxya/internal/endpoint"
 	"xray-proxya/internal/trafficstats"
 	"xray-proxya/internal/xray"
 	"xray-proxya/pkg/units"
@@ -16,6 +17,27 @@ import (
 type namedStatRow struct {
 	name  string
 	value int64
+}
+
+func formatTUIDefaultEndpoint(cfg *config.UserConfig) string {
+	if cfg == nil || cfg.Endpoints == nil {
+		return "auto (v4)"
+	}
+	ep, ok := cfg.Endpoints["default"]
+	if !ok {
+		return "auto (v4)"
+	}
+	target := endpoint.GetTargetDescription(ep)
+	switch ep.Type {
+	case config.EndpointTypeStatic:
+		return fmt.Sprintf("static (%s)", target)
+	case config.EndpointTypeAuto:
+		return target
+	case config.EndpointTypeDynamicV6:
+		return fmt.Sprintf("dynamic-v6 (%s, %s)", target, endpoint.NormalizeProfile(ep.Profile))
+	default:
+		return target
+	}
 }
 
 // RenderStatus renders the optimized STATUS home view, combining the ASCII banner,
@@ -78,6 +100,9 @@ func RenderStatusWindow(cfg *config.UserConfig, state xray.ServiceState, allStat
 		{"Relay Traffic", HumanizeBytes(summary.Relay)},
 	}
 	if cfg != nil {
+		if cfg.Role != config.RoleGateway {
+			coreRows = append(coreRows, []string{"Default Endpoint", formatTUIDefaultEndpoint(cfg)})
+		}
 		coreRows = append(coreRows,
 			[]string{"Global UUID", cfg.UUID},
 			[]string{"API Inbound", fmt.Sprintf("127.0.0.1:%d", cfg.APIInbound)},
@@ -151,6 +176,9 @@ func BuildStatusReport(cfg *config.UserConfig, state xray.ServiceState, allStats
 	b.WriteString(fmt.Sprintf("Control Mode:     %s\n", state.ControlMode))
 	if cfg != nil {
 		b.WriteString(fmt.Sprintf("Role:             %s\n", cfg.Role))
+		if cfg.Role != config.RoleGateway {
+			b.WriteString(fmt.Sprintf("Default Endpoint: %s\n", formatTUIDefaultEndpoint(cfg)))
+		}
 		b.WriteString(fmt.Sprintf("Global UUID:      %s\n", cfg.UUID))
 		b.WriteString(fmt.Sprintf("API Inbound:      127.0.0.1:%d\n", cfg.APIInbound))
 		b.WriteString(fmt.Sprintf("Config Path:      %s\n", config.GetConfigPath()))

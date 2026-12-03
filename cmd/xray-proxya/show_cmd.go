@@ -81,7 +81,43 @@ func resolveEndpointAddrs(cfg *config.UserConfig, name string) ([]string, error)
 	return resolveEndpointAddrsForConsumer(cfg, name, "")
 }
 
+func isIsolatedDynamicV6(cfg *config.UserConfig, epSpec string) (string, bool) {
+	if cfg == nil || len(cfg.Endpoints) == 0 {
+		return "", false
+	}
+	spec := strings.TrimSpace(epSpec)
+	if spec == "" {
+		spec = "default"
+	}
+	for _, part := range strings.Split(spec, ",") {
+		name := strings.TrimSpace(part)
+		if ep, ok := cfg.Endpoints[name]; ok && ep.Type == config.EndpointTypeDynamicV6 && endpoint.NormalizeProfile(ep.Profile) == config.RotationProfileIsolated {
+			return name, true
+		}
+	}
+	return "", false
+}
+
+func formatShowEndpointError(cfg *config.UserConfig, epSpec string, consumer string, err error) error {
+	if err == nil {
+		return fmt.Errorf("Could not determine any IP address. Use -e to specify an endpoint.")
+	}
+	if isoName, ok := isIsolatedDynamicV6(cfg, epSpec); ok && strings.Contains(err.Error(), "no active address for consumer") {
+		c := strings.TrimSpace(consumer)
+		if c == "" {
+			c = "admin"
+		}
+		return fmt.Errorf("endpoint '%s' uses dynamic-v6 (isolated) and has no active address leased for '%s' yet; pull the subscription once, run 'xray-proxya endpoint rotate %s --consumer %s', or pass -e <endpoint> to override", isoName, c, isoName, c)
+	}
+	return err
+}
+
 func resolveShowIPs(cmd *cobra.Command, optionalCfg ...*config.UserConfig) []string {
+	ips, _ := resolveShowIPsWithError(cmd, optionalCfg...)
+	return ips
+}
+
+func resolveShowIPsWithError(cmd *cobra.Command, optionalCfg ...*config.UserConfig) ([]string, error) {
 	endpointChanged := cmd != nil && cmd.Flags().Changed("endpoint")
 	ipv4Changed := cmd != nil && cmd.Flags().Changed("ipv4")
 	ipv6Changed := cmd != nil && cmd.Flags().Changed("ipv6")
@@ -105,7 +141,7 @@ func resolveShowIPs(cmd *cobra.Command, optionalCfg ...*config.UserConfig) []str
 			}
 			if v6EpName != "" {
 				if addrs, err := resolveEndpointAddrs(cfg, v6EpName); err == nil && len(addrs) > 0 {
-					return addrs
+					return addrs, nil
 				}
 			} else if defEp, ok := cfg.Endpoints["default"]; ok && defEp.Type == config.EndpointTypeAuto {
 				tempCfg := *cfg
@@ -118,13 +154,13 @@ func resolveShowIPs(cmd *cobra.Command, optionalCfg ...*config.UserConfig) []str
 				tempEndpoints["default"] = tempDef
 				tempCfg.Endpoints = tempEndpoints
 				if addrs, err := resolveEndpointAddrs(&tempCfg, "default"); err == nil && len(addrs) > 0 {
-					return addrs
+					return addrs, nil
 				}
 			}
 			if ip := getPublicIPv6Func(); ip != "" {
-				return []string{ip}
+				return []string{ip}, nil
 			}
-			return nil
+			return nil, nil
 		}
 
 		if ipv4Changed && ipv6Changed && !endpointChanged {
@@ -137,7 +173,7 @@ func resolveShowIPs(cmd *cobra.Command, optionalCfg ...*config.UserConfig) []str
 				ips = append(ips, ip)
 			}
 			if len(ips) > 0 {
-				return ips
+				return ips, nil
 			}
 		}
 
@@ -145,17 +181,20 @@ func resolveShowIPs(cmd *cobra.Command, optionalCfg ...*config.UserConfig) []str
 		if epName == "" {
 			epName = "default"
 		}
-		addrs, err := resolveEndpointAddrs(cfg, epName)
+		addrs, err := resolveEndpointAddrsForConsumer(cfg, epName, "admin")
 		if err == nil && len(addrs) > 0 {
-			return addrs
+			return addrs, nil
 		}
 		if endpointChanged {
-			return nil
+			return nil, formatShowEndpointError(cfg, epName, "admin", err)
+		}
+		if _, ok := isIsolatedDynamicV6(cfg, epName); ok {
+			return nil, formatShowEndpointError(cfg, epName, "admin", err)
 		}
 	}
 
 	if endpointChanged {
-		return nil
+		return nil, fmt.Errorf("endpoint '%s' not found", showEndpoint)
 	}
 
 	useIPv4 := false
@@ -191,7 +230,7 @@ func resolveShowIPs(cmd *cobra.Command, optionalCfg ...*config.UserConfig) []str
 		}
 	}
 
-	return ips
+	return ips, nil
 }
 
 func runShow(cmd *cobra.Command, args []string) error {
@@ -224,17 +263,39 @@ func runShow(cmd *cobra.Command, args []string) error {
 			return fallback, nil
 		}
 		epSpec := strings.TrimSpace(g.Endpoint)
-		if epSpec == "" || epSpec == "default" {
-			return fallback, nil
+		if epSpec == "" {
+			epSpec = "default"
+		}
+		if epSpec == "default" {
+			if _, ok := isIsolatedDynamicV6(cfg, "default"); ok {
+				return resolveEndpointAddrsForConsumer(cfg, "default", "guest:"+g.Alias)
+			}
+			if len(fallback) > 0 {
+				return fallback, nil
+			}
+			return resolveShowIPsWithError(cmd, cfg)
 		}
 		return resolveEndpointAddrsForConsumer(cfg, epSpec, "guest:"+g.Alias)
 	}
 
 	var ips []string
+	var adminResolveErr error
 	if showAll || showDirect || targetRelay != "" || explicitAddressOverride {
-		ips = resolveShowIPs(cmd, cfg)
+		ips, adminResolveErr = resolveShowIPsWithError(cmd, cfg)
 		if len(ips) == 0 {
-			return fmt.Errorf("Could not determine any IP address. Use -e to specify an endpoint.")
+			if showAll && !explicitAddressOverride {
+				if _, ok := isIsolatedDynamicV6(cfg, showEndpoint); ok && adminResolveErr != nil {
+					// Defer notice to Admin/Relay sections so guests with valid endpoints can still render.
+				} else if adminResolveErr != nil {
+					return adminResolveErr
+				} else {
+					return fmt.Errorf("Could not determine any IP address. Use -e to specify an endpoint.")
+				}
+			} else if adminResolveErr != nil {
+				return adminResolveErr
+			} else {
+				return fmt.Errorf("Could not determine any IP address. Use -e to specify an endpoint.")
+			}
 		}
 	}
 
@@ -268,6 +329,10 @@ func runShow(cmd *cobra.Command, args []string) error {
 	}
 
 	if showAll || showDirect {
+		if len(ips) == 0 && adminResolveErr != nil {
+			fmt.Printf("▲ Skipping Admin: %v\n", adminResolveErr)
+			first = false
+		}
 		for _, ip := range ips {
 			links := xray.GenerateLinks(cfg, ip)
 			printGroup("Admin", ip, links)
@@ -286,13 +351,13 @@ func runShow(cmd *cobra.Command, args []string) error {
 			if target == nil {
 				return fmt.Errorf("Guest '%s' not found.", showGuest)
 			}
-			fallbackIPs := ips
-			if len(fallbackIPs) == 0 && (strings.TrimSpace(target.Endpoint) == "" || strings.TrimSpace(target.Endpoint) == "default") {
-				fallbackIPs = resolveShowIPs(cmd, cfg)
-			}
-			guestIPs, gErr := resolveGuestIPs(*target, fallbackIPs)
+			guestIPs, gErr := resolveGuestIPs(*target, ips)
 			if gErr != nil || len(guestIPs) == 0 {
-				return fmt.Errorf("Could not determine any IP address. Use -e to specify an endpoint.")
+				epSpec := strings.TrimSpace(target.Endpoint)
+				if epSpec == "" {
+					epSpec = "default"
+				}
+				return formatShowEndpointError(cfg, epSpec, "guest:"+target.Alias, gErr)
 			}
 			for _, gip := range guestIPs {
 				links := xray.GenerateGuestLinks(cfg, gip, target.UUID, target.Alias)
@@ -302,7 +367,16 @@ func runShow(cmd *cobra.Command, args []string) error {
 			for _, g := range cfg.Guests {
 				guestIPs, gErr := resolveGuestIPs(g, ips)
 				if gErr != nil || len(guestIPs) == 0 {
-					guestIPs = ips
+					epSpec := strings.TrimSpace(g.Endpoint)
+					if epSpec == "" {
+						epSpec = "default"
+					}
+					if !first {
+						fmt.Println()
+					}
+					first = false
+					fmt.Printf("▲ Skipping Guest %s: %v\n", g.Alias, formatShowEndpointError(cfg, epSpec, "guest:"+g.Alias, gErr))
+					continue
 				}
 				for _, gip := range guestIPs {
 					links := xray.GenerateGuestLinks(cfg, gip, g.UUID, g.Alias)

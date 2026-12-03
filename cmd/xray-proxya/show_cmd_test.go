@@ -642,6 +642,99 @@ func TestShowCmd_GuestEndpointRespectedWithoutFlag(t *testing.T) {
 	}
 }
 
+func TestShowCmd_DynamicV6IsolatedClearGuidance(t *testing.T) {
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+
+	cfg := &config.UserConfig{
+		Role: config.RoleServer,
+		UUID: "test-uuid-iso",
+		Presets: []config.ModeInfo{{
+			Mode:    config.ModeVLESSVision,
+			Enabled: true,
+			Port:    443,
+			SNI:     "example.com",
+			Settings: config.Settings{
+				PublicKey: "pub",
+				ShortID:   "abcd",
+			},
+		}},
+		Endpoints: map[string]config.EndpointConfig{
+			"default": {
+				Type:      config.EndpointTypeDynamicV6,
+				Subnet:    "fd00:82:200::/64",
+				Interface: "eth0",
+				Profile:   config.RotationProfileIsolated,
+			},
+			"static-ep": {
+				Type: config.EndpointTypeStatic,
+				Host: "static.example.com",
+			},
+		},
+		Guests: []config.GuestConfig{
+			{Alias: "alice", UUID: "uuid-alice", Enabled: true, Endpoint: "default"},
+			{Alias: "bob", UUID: "uuid-bob", Enabled: true, Endpoint: "static-ep"},
+		},
+	}
+	if err := cfg.SaveEx(false); err != nil {
+		t.Fatalf("SaveEx error: %v", err)
+	}
+
+	defer func() {
+		showGuest = ""
+		showAll = false
+		showEndpoint = "default"
+		showCmd.Flags().Lookup("endpoint").Changed = false
+		_ = showCmd.Flags().Lookup("endpoint").Value.Set("default")
+	}()
+
+	// 1. Default `show` (Admin) returns clear isolated guidance instead of silently falling back to IPv4
+	showGuest = ""
+	showAll = false
+	err := showCmd.RunE(showCmd, []string{})
+	if err == nil {
+		t.Fatalf("expected error for unleasable isolated dynamic-v6 default endpoint, got nil")
+	}
+	if !strings.Contains(err.Error(), "dynamic-v6 (isolated)") || !strings.Contains(err.Error(), "--consumer admin") {
+		t.Errorf("unexpected error message for admin isolated endpoint: %v", err)
+	}
+
+	// 2. `show -g alice` returns clear isolated guidance for consumer guest:alice
+	showGuest = "alice"
+	err = showCmd.RunE(showCmd, []string{})
+	if err == nil {
+		t.Fatalf("expected error for guest alice on isolated dynamic-v6, got nil")
+	}
+	if !strings.Contains(err.Error(), "--consumer guest:alice") {
+		t.Errorf("unexpected error message for guest:alice isolated endpoint: %v", err)
+	}
+
+	// 3. `show --all` skips Admin & alice with notices, but still renders bob (static-ep)
+	showGuest = ""
+	showAll = true
+	origStdout := os.Stdout
+	r, w, _ := os.Pipe()
+	os.Stdout = w
+	err = showCmd.RunE(showCmd, []string{})
+	w.Close()
+	os.Stdout = origStdout
+	if err != nil {
+		t.Fatalf("show --all should not abort on isolated default endpoint, got: %v", err)
+	}
+	var buf bytes.Buffer
+	_, _ = io.Copy(&buf, r)
+	out := buf.String()
+	if !strings.Contains(out, "Skipping Admin") {
+		t.Errorf("expected Skipping Admin notice in show --all, got: %s", out)
+	}
+	if !strings.Contains(out, "Skipping Guest alice") {
+		t.Errorf("expected Skipping Guest alice notice in show --all, got: %s", out)
+	}
+	if !strings.Contains(out, "uuid-bob@static.example.com:443?") {
+		t.Errorf("expected bob's static endpoint link in show --all, got: %s", out)
+	}
+}
+
 func TestShowCmd_QRCodeGracefulDegradation(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("XRAY_PROXYA_CONFIG_DIR", dir)

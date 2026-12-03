@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 	"xray-proxya/internal/config"
+	"xray-proxya/internal/endpoint"
 	"xray-proxya/internal/quota"
 	"xray-proxya/internal/service"
 	"xray-proxya/internal/trafficstats"
@@ -88,6 +89,7 @@ var statusCmd = &cobra.Command{
 				}
 			}
 			fmt.Printf("  Active Presets     : %d / %d enabled\n", activePresets, len(cfg.Presets))
+			fmt.Printf("  Default Endpoint   : %s\n", formatDefaultEndpointSummary(cfg))
 			fmt.Printf("  Managed Resources  : %d relays │ %d guest tenants │ %d certificates\n",
 				len(cfg.CustomOutbounds), len(cfg.Guests), len(cfg.Certs))
 		}
@@ -355,6 +357,8 @@ func outputStatusJSON(cfg *config.UserConfig, isRoot bool) error {
 		networkState["sub_port"] = cfg.SubPort
 		networkState["guest_sub_port"] = cfg.GuestSubPort
 		networkState["guest_sub_bind"] = cfg.GuestSubBind
+		networkState["default_endpoint"] = formatDefaultEndpointSummary(cfg)
+		networkState["endpoints_count"] = len(cfg.Endpoints)
 	}
 
 	activePresets := 0
@@ -409,6 +413,27 @@ func outputStatusJSON(cfg *config.UserConfig, isRoot bool) error {
 	}
 	fmt.Println(string(data))
 	return nil
+}
+
+func formatDefaultEndpointSummary(cfg *config.UserConfig) string {
+	if cfg == nil || cfg.Endpoints == nil {
+		return "auto (v4)"
+	}
+	ep, ok := cfg.Endpoints["default"]
+	if !ok {
+		return "auto (v4)"
+	}
+	target := endpoint.GetTargetDescription(ep)
+	switch ep.Type {
+	case config.EndpointTypeStatic:
+		return fmt.Sprintf("static (%s)", target)
+	case config.EndpointTypeAuto:
+		return target
+	case config.EndpointTypeDynamicV6:
+		return fmt.Sprintf("dynamic-v6 (%s, %s)", target, endpoint.NormalizeProfile(ep.Profile))
+	default:
+		return target
+	}
 }
 
 func init() {

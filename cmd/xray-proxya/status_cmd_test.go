@@ -100,3 +100,65 @@ func TestPrintGuestStatsMatchesSanitizedKeys(t *testing.T) {
 	}
 }
 
+func TestFormatDefaultEndpointSummary(t *testing.T) {
+	tests := []struct {
+		name string
+		cfg  *config.UserConfig
+		want string
+	}{
+		{
+			name: "nil config",
+			cfg:  nil,
+			want: "auto (v4)",
+		},
+		{
+			name: "auto v4",
+			cfg: &config.UserConfig{
+				Endpoints: map[string]config.EndpointConfig{
+					"default": {Type: config.EndpointTypeAuto, Family: "v4"},
+				},
+			},
+			want: "auto (v4)",
+		},
+		{
+			name: "auto v6",
+			cfg: &config.UserConfig{
+				Endpoints: map[string]config.EndpointConfig{
+					"default": {Type: config.EndpointTypeAuto, Family: "v6"},
+				},
+			},
+			want: "auto (v6)",
+		},
+		{
+			name: "static host",
+			cfg: &config.UserConfig{
+				Endpoints: map[string]config.EndpointConfig{
+					"default": {Type: config.EndpointTypeStatic, Host: "node.example.com"},
+				},
+			},
+			want: "static (node.example.com)",
+		},
+		{
+			name: "dynamic-v6 isolated",
+			cfg: &config.UserConfig{
+				Endpoints: map[string]config.EndpointConfig{
+					"default": {
+						Type:    config.EndpointTypeDynamicV6,
+						Subnet:  "2001:db8::/64",
+						Profile: config.RotationProfileIsolated,
+					},
+				},
+			},
+			want: "dynamic-v6 (2001:db8::/64, isolated)",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := formatDefaultEndpointSummary(tc.cfg); got != tc.want {
+				t.Errorf("formatDefaultEndpointSummary() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+

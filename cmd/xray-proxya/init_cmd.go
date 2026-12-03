@@ -140,6 +140,15 @@ func runInit(cmd *cobra.Command, args []string) error {
 	cfg.TestInbound, _ = utils.GetFreePort()
 	fmt.Printf("📡 Internal Ports: API=%d, Test=%d\n", cfg.APIInbound, cfg.TestInbound)
 
+	if role == config.RoleServer {
+		cfg.Endpoints = map[string]config.EndpointConfig{
+			"default": {
+				Type:   config.EndpointTypeAuto,
+				Family: "v4",
+			},
+		}
+	}
+
 	if role == config.RoleGateway {
 		cfg.Gateway.LocalEnabled = true
 		cfg.Gateway.LANEnabled = true

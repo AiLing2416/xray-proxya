@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"xray-proxya/internal/config"
 )
@@ -106,6 +107,22 @@ func TestServerInitSelectsOneRealityTargetAndEnablesOnlyPreset1(t *testing.T) {
 	}
 	if !config.IsAllowedRealityFingerprint(realityMode.Fingerprint) {
 		t.Errorf("Reality fingerprint %q not in allowlist", realityMode.Fingerprint)
+	}
+
+	// Verify server init explicitly persists default endpoint on disk
+	defEp, ok := cfg.Endpoints["default"]
+	if !ok {
+		t.Fatalf("expected default endpoint to be explicitly initialized for server")
+	}
+	if defEp.Type != config.EndpointTypeAuto || defEp.Family != "v4" {
+		t.Errorf("default endpoint = %+v, want {Type:auto Family:v4}", defEp)
+	}
+	rawBytes, err := os.ReadFile(config.GetConfigPath())
+	if err != nil {
+		t.Fatalf("read config.json: %v", err)
+	}
+	if !strings.Contains(string(rawBytes), `"endpoints"`) || !strings.Contains(string(rawBytes), `"default"`) {
+		t.Errorf("expected raw config.json to explicitly persist endpoints.default, got: %s", string(rawBytes))
 	}
 }
 
