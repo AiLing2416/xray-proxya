@@ -6,3 +6,8 @@ package tune
 func ReadSNMPTcpStats() (SNMPTcpStats, error) {
 	return SNMPTcpStats{}, ErrTelemetryUnsupported
 }
+
+// ReadSNMPUdpStats is unsupported on non-Linux platforms.
+func ReadSNMPUdpStats() (SNMPUdpStats, error) {
+	return SNMPUdpStats{}, ErrTelemetryUnsupported
+}

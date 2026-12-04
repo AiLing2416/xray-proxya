@@ -48,6 +48,18 @@ type SNMPTcpStats struct {
 	InErrs      uint64 `json:"in_errs"`
 }
 
+// SNMPUdpStats holds system-wide UDP datagram counters from /proc/net/snmp.
+type SNMPUdpStats struct {
+	InDatagrams  uint64 `json:"in_datagrams"`
+	OutDatagrams uint64 `json:"out_datagrams"`
+}
+
+// NetDevStats holds aggregated non-loopback network interface byte counters from /proc/net/dev.
+type NetDevStats struct {
+	RxBytes uint64 `json:"rx_bytes"`
+	TxBytes uint64 `json:"tx_bytes"`
+}
+
 // MonitorState represents the lifecycle state of the Stage 3 passive monitor.
 type MonitorState string
 
@@ -102,6 +114,8 @@ type MonitorTick struct {
 	AvgRTTMs         float64       `json:"avg_rtt_ms"`
 	RetransRatePct   float64       `json:"retrans_rate_pct"`
 	SndbufLimitedPct float64       `json:"sndbuf_limited_pct"`
+	Transport        string        `json:"transport,omitempty"`
+	UDPPackets       uint64        `json:"udp_packets,omitempty"`
 }
 
 // MonitorSummary holds aggregated Stage 3 passive telemetry results.
@@ -126,6 +140,8 @@ type MonitorSummary struct {
 	RwndLimitedPct     float64       `json:"rwnd_limited_pct"`
 	SamplesCount       int           `json:"samples_count"`
 	StopReason         string        `json:"stop_reason"`
+	Transport          string        `json:"transport,omitempty"`
+	UDPPackets         uint64        `json:"udp_packets,omitempty"`
 }
 
 type socketKey struct {
@@ -137,6 +153,8 @@ type socketKey struct {
 type monitorDeps struct {
 	querySockets func(ports []uint16) ([]SocketMetrics, error)
 	readSNMP     func() (SNMPTcpStats, error)
+	readNetDev   func() (NetDevStats, error)
+	readSNMPUdp  func() (SNMPUdpStats, error)
 	now          func() time.Time
 	newTicker    func(d time.Duration) (<-chan time.Time, func())
 }
@@ -145,6 +163,8 @@ func defaultMonitorDeps() monitorDeps {
 	return monitorDeps{
 		querySockets: QueryPortSockets,
 		readSNMP:     ReadSNMPTcpStats,
+		readNetDev:   ReadNetDevStats,
+		readSNMPUdp:  ReadSNMPUdpStats,
 		now:          time.Now,
 		newTicker: func(d time.Duration) (<-chan time.Time, func()) {
 			t := time.NewTicker(d)
@@ -183,12 +203,32 @@ func runPassiveMonitor(ctx context.Context, cfg MonitorConfig, onTick func(Monit
 		hasSNMPStart = true
 	}
 
+	var prevNetDev NetDevStats
+	var hasPrevNetDev bool
+	if deps.readNetDev != nil {
+		if nd, err := deps.readNetDev(); err == nil {
+			prevNetDev = nd
+			hasPrevNetDev = true
+		}
+	}
+
+	var prevSNMPUdp SNMPUdpStats
+	var hasPrevSNMPUdp bool
+	if deps.readSNMPUdp != nil {
+		if u, err := deps.readSNMPUdp(); err == nil {
+			prevSNMPUdp = u
+			hasPrevSNMPUdp = true
+		}
+	}
+
 	startTime := deps.now()
 	lastTickTime := startTime
 	state := MonitorStateWaiting
 	var activeStartTime time.Time
 	var cooldownStartTime time.Time
 
+	var sawTCP bool
+	var sawUDPNIC bool
 	var totalRetrans uint64
 	var totalSegsOut uint64
 	var totalBusyUs uint64
@@ -204,6 +244,14 @@ func runPassiveMonitor(ctx context.Context, cfg MonitorConfig, onTick func(Monit
 
 	finalize := func(reason string) *MonitorSummary {
 		summary.StopReason = reason
+		switch {
+		case sawTCP && sawUDPNIC:
+			summary.Transport = "mixed"
+		case sawTCP:
+			summary.Transport = "tcp"
+		case sawUDPNIC:
+			summary.Transport = "udp/nic"
+		}
 		if summary.ActiveDuration > 0 {
 			secs := summary.ActiveDuration.Seconds()
 			summary.AvgDownBps = float64(summary.TotalDownBytes) * 8.0 / secs
@@ -287,12 +335,67 @@ func runPassiveMonitor(ctx context.Context, cfg MonitorConfig, onTick func(Monit
 			tickAgg := aggregateSocketTick(currList, prevSockets, dtSec)
 			prevSockets = currMap
 
-			totalBps := tickAgg.downBps + tickAgg.upBps
+			var hasNIC bool
+			var nicDeltaTx, nicDeltaRx uint64
+			var nicDownBps, nicUpBps float64
+			if deps.readNetDev != nil {
+				if nd, err := deps.readNetDev(); err == nil {
+					if hasPrevNetDev {
+						nicDeltaTx = safeDelta(nd.TxBytes, prevNetDev.TxBytes)
+						nicDeltaRx = safeDelta(nd.RxBytes, prevNetDev.RxBytes)
+						nicDownBps = float64(nicDeltaTx) * 8.0 / dtSec
+						nicUpBps = float64(nicDeltaRx) * 8.0 / dtSec
+						hasNIC = true
+					}
+					prevNetDev = nd
+					hasPrevNetDev = true
+				}
+			}
+
+			var udpDeltaPkts uint64
+			if deps.readSNMPUdp != nil {
+				if u, err := deps.readSNMPUdp(); err == nil {
+					if hasPrevSNMPUdp {
+						udpDeltaPkts = safeDelta(u.InDatagrams, prevSNMPUdp.InDatagrams) +
+							safeDelta(u.OutDatagrams, prevSNMPUdp.OutDatagrams)
+					}
+					prevSNMPUdp = u
+					hasPrevSNMPUdp = true
+				}
+			}
+
+			effDownBytes, effUpBytes, effDownBps, effUpBps, activityBps, tickTransport := resolveTickChannel(
+				cfg, tickAgg, hasNIC, nicDeltaTx, nicDeltaRx, nicDownBps, nicUpBps, udpDeltaPkts, sawTCP, sawUDPNIC,
+			)
+			tickAgg.deltaDownBytes = effDownBytes
+			tickAgg.deltaUpBytes = effUpBytes
+			tickAgg.downBps = effDownBps
+			tickAgg.upBps = effUpBps
+
+			recordTick := func() {
+				switch tickTransport {
+				case "tcp":
+					sawTCP = true
+				case "udp/nic":
+					sawUDPNIC = true
+				case "mixed":
+					sawTCP = true
+					sawUDPNIC = true
+				}
+				summary.UDPPackets += udpDeltaPkts
+				recordActiveTick(
+					summary, dt, currList, tickAgg,
+					&totalRetrans, &totalSegsOut, &totalBusyUs,
+					&totalSndbufLimUs, &totalRwndLimUs, &deliveryRateSum,
+					&rttSamplesMs, &rttVarSamplesMs, &minRTTMs,
+				)
+			}
+
 			var cooldownRem time.Duration
 
 			switch state {
 			case MonitorStateWaiting:
-				if totalBps >= cfg.ActiveThresholdBps {
+				if activityBps >= cfg.ActiveThresholdBps {
 					state = MonitorStateActive
 					activeStartTime = now
 					if st, err := deps.readSNMP(); err == nil {
@@ -300,101 +403,42 @@ func runPassiveMonitor(ctx context.Context, cfg MonitorConfig, onTick func(Monit
 						hasSNMPStart = true
 					}
 					// Include the ramp-up tick in active metrics.
-					recordActiveTick(
-						summary, dt, currList, tickAgg,
-						&totalRetrans, &totalSegsOut, &totalBusyUs,
-						&totalSndbufLimUs, &totalRwndLimUs, &deliveryRateSum,
-						&rttSamplesMs, &rttVarSamplesMs, &minRTTMs,
-					)
+					recordTick()
 				} else if now.Sub(startTime) >= cfg.WaitTimeout {
 					s := finalize("wait_timeout")
-					if onTick != nil {
-						onTick(MonitorTick{
-							State:            MonitorStateDone,
-							Elapsed:          now.Sub(startTime),
-							ActiveSockets:    len(currList),
-							DownBps:          tickAgg.downBps,
-							UpBps:            tickAgg.upBps,
-							AvgRTTMs:         tickAgg.avgRTTMs,
-							RetransRatePct:   tickAgg.retransPct,
-							SndbufLimitedPct: tickAgg.sndbufPct,
-						})
-					}
+					emitDoneTick(onTick, now.Sub(startTime), len(currList), tickAgg, s.Transport, s.UDPPackets)
 					return s, nil
 				}
 
 			case MonitorStateActive:
-				if totalBps < cfg.IdleThresholdBps {
+				if activityBps < cfg.IdleThresholdBps {
 					state = MonitorStateCooldown
 					cooldownStartTime = now
 					cooldownRem = cfg.CooldownDuration
 				} else {
-					recordActiveTick(
-						summary, dt, currList, tickAgg,
-						&totalRetrans, &totalSegsOut, &totalBusyUs,
-						&totalSndbufLimUs, &totalRwndLimUs, &deliveryRateSum,
-						&rttSamplesMs, &rttVarSamplesMs, &minRTTMs,
-					)
+					recordTick()
 					if now.Sub(activeStartTime) >= cfg.MaxActiveDuration {
 						s := finalize("max_active_duration")
-						if onTick != nil {
-							onTick(MonitorTick{
-								State:            MonitorStateDone,
-								Elapsed:          now.Sub(startTime),
-								ActiveSockets:    len(currList),
-								DownBps:          tickAgg.downBps,
-								UpBps:            tickAgg.upBps,
-								AvgRTTMs:         tickAgg.avgRTTMs,
-								RetransRatePct:   tickAgg.retransPct,
-								SndbufLimitedPct: tickAgg.sndbufPct,
-							})
-						}
+						emitDoneTick(onTick, now.Sub(startTime), len(currList), tickAgg, s.Transport, s.UDPPackets)
 						return s, nil
 					}
 				}
 
 			case MonitorStateCooldown:
-				if totalBps >= cfg.IdleThresholdBps {
+				if activityBps >= cfg.IdleThresholdBps {
 					state = MonitorStateActive
-					recordActiveTick(
-						summary, dt, currList, tickAgg,
-						&totalRetrans, &totalSegsOut, &totalBusyUs,
-						&totalSndbufLimUs, &totalRwndLimUs, &deliveryRateSum,
-						&rttSamplesMs, &rttVarSamplesMs, &minRTTMs,
-					)
+					recordTick()
 				} else {
 					elapsedCool := now.Sub(cooldownStartTime)
 					if elapsedCool >= cfg.CooldownDuration {
 						s := finalize("cooldown")
-						if onTick != nil {
-							onTick(MonitorTick{
-								State:            MonitorStateDone,
-								Elapsed:          now.Sub(startTime),
-								ActiveSockets:    len(currList),
-								DownBps:          tickAgg.downBps,
-								UpBps:            tickAgg.upBps,
-								AvgRTTMs:         tickAgg.avgRTTMs,
-								RetransRatePct:   tickAgg.retransPct,
-								SndbufLimitedPct: tickAgg.sndbufPct,
-							})
-						}
+						emitDoneTick(onTick, now.Sub(startTime), len(currList), tickAgg, s.Transport, s.UDPPackets)
 						return s, nil
 					}
 					cooldownRem = cfg.CooldownDuration - elapsedCool
 					if now.Sub(activeStartTime) >= cfg.MaxActiveDuration {
 						s := finalize("max_active_duration")
-						if onTick != nil {
-							onTick(MonitorTick{
-								State:            MonitorStateDone,
-								Elapsed:          now.Sub(startTime),
-								ActiveSockets:    len(currList),
-								DownBps:          tickAgg.downBps,
-								UpBps:            tickAgg.upBps,
-								AvgRTTMs:         tickAgg.avgRTTMs,
-								RetransRatePct:   tickAgg.retransPct,
-								SndbufLimitedPct: tickAgg.sndbufPct,
-							})
-						}
+						emitDoneTick(onTick, now.Sub(startTime), len(currList), tickAgg, s.Transport, s.UDPPackets)
 						return s, nil
 					}
 				}
@@ -411,6 +455,8 @@ func runPassiveMonitor(ctx context.Context, cfg MonitorConfig, onTick func(Monit
 					AvgRTTMs:         tickAgg.avgRTTMs,
 					RetransRatePct:   tickAgg.retransPct,
 					SndbufLimitedPct: tickAgg.sndbufPct,
+					Transport:        tickTransport,
+					UDPPackets:       udpDeltaPkts,
 				})
 			}
 		}
@@ -627,12 +673,163 @@ func stdDev(vals []float64, mean float64) float64 {
 	return math.Sqrt(sumSq / float64(len(vals)))
 }
 
+func emitDoneTick(
+	onTick func(MonitorTick),
+	elapsed time.Duration,
+	activeSockets int,
+	agg tickAggregate,
+	transport string,
+	udpPackets uint64,
+) {
+	if onTick == nil {
+		return
+	}
+	onTick(MonitorTick{
+		State:            MonitorStateDone,
+		Elapsed:          elapsed,
+		ActiveSockets:    activeSockets,
+		DownBps:          agg.downBps,
+		UpBps:            agg.upBps,
+		AvgRTTMs:         agg.avgRTTMs,
+		RetransRatePct:   agg.retransPct,
+		SndbufLimitedPct: agg.sndbufPct,
+		Transport:        transport,
+		UDPPackets:       udpPackets,
+	})
+}
+
+func resolveTickChannel(
+	cfg MonitorConfig,
+	tcpAgg tickAggregate,
+	hasNIC bool,
+	nicDeltaTx, nicDeltaRx uint64,
+	nicDownBps, nicUpBps float64,
+	udpDeltaPkts uint64,
+	sawTCP, sawUDPNIC bool,
+) (downBytes, upBytes uint64, downBps, upBps, activityBps float64, transport string) {
+	tcpTotalBps := tcpAgg.downBps + tcpAgg.upBps
+	nicActivityBps := math.Max(nicDownBps, nicUpBps)
+
+	if tcpTotalBps >= cfg.ActiveThresholdBps {
+		if hasNIC && udpDeltaPkts > 0 && nicActivityBps >= tcpTotalBps+cfg.ActiveThresholdBps {
+			return maxUint64(tcpAgg.deltaDownBytes, nicDeltaTx),
+				maxUint64(tcpAgg.deltaUpBytes, nicDeltaRx),
+				math.Max(tcpAgg.downBps, nicDownBps),
+				math.Max(tcpAgg.upBps, nicUpBps),
+				math.Max(tcpTotalBps, nicActivityBps),
+				"mixed"
+		}
+		return tcpAgg.deltaDownBytes, tcpAgg.deltaUpBytes, tcpAgg.downBps, tcpAgg.upBps, tcpTotalBps, "tcp"
+	}
+
+	if sawTCP && !sawUDPNIC && tcpTotalBps >= cfg.IdleThresholdBps {
+		return tcpAgg.deltaDownBytes, tcpAgg.deltaUpBytes, tcpAgg.downBps, tcpAgg.upBps, tcpTotalBps, "tcp"
+	}
+
+	if hasNIC && (nicActivityBps >= cfg.ActiveThresholdBps || (sawUDPNIC && nicActivityBps >= cfg.IdleThresholdBps)) {
+		return nicDeltaTx, nicDeltaRx, nicDownBps, nicUpBps, nicActivityBps, "udp/nic"
+	}
+
+	if hasNIC && nicActivityBps > tcpTotalBps {
+		tr := ""
+		if sawUDPNIC || udpDeltaPkts > 0 {
+			tr = "udp/nic"
+		}
+		return nicDeltaTx, nicDeltaRx, nicDownBps, nicUpBps, nicActivityBps, tr
+	}
+
+	tr := ""
+	if sawTCP || tcpTotalBps > 0 {
+		tr = "tcp"
+	}
+	return tcpAgg.deltaDownBytes, tcpAgg.deltaUpBytes, tcpAgg.downBps, tcpAgg.upBps, tcpTotalBps, tr
+}
+
+func maxUint64(a, b uint64) uint64 {
+	if a >= b {
+		return a
+	}
+	return b
+}
+
+func isExcludedNetDev(iface string) bool {
+	if iface == "" || iface == "lo" {
+		return true
+	}
+	for _, prefix := range []string{"docker", "veth", "virbr", "br-", "vnet"} {
+		if strings.HasPrefix(iface, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseNetDevStats(r io.Reader) (NetDevStats, error) {
+	scanner := bufio.NewScanner(r)
+	var stats NetDevStats
+	var matched bool
+	for scanner.Scan() {
+		line := scanner.Text()
+		colonIdx := strings.IndexByte(line, ':')
+		if colonIdx < 0 {
+			continue
+		}
+		iface := strings.TrimSpace(line[:colonIdx])
+		if isExcludedNetDev(iface) {
+			continue
+		}
+		fields := strings.Fields(line[colonIdx+1:])
+		if len(fields) < 9 {
+			continue
+		}
+		rx, errRx := strconv.ParseUint(fields[0], 10, 64)
+		tx, errTx := strconv.ParseUint(fields[8], 10, 64)
+		if errRx != nil || errTx != nil {
+			continue
+		}
+		stats.RxBytes += rx
+		stats.TxBytes += tx
+		matched = true
+	}
+	if err := scanner.Err(); err != nil {
+		return NetDevStats{}, err
+	}
+	if !matched {
+		return NetDevStats{}, errors.New("net/dev: no eligible interfaces found")
+	}
+	return stats, nil
+}
+
 func parseSNMPTcpStats(r io.Reader) (SNMPTcpStats, error) {
+	vals, err := parseSNMPSection(r, "Tcp:")
+	if err != nil {
+		return SNMPTcpStats{}, err
+	}
+	return SNMPTcpStats{
+		OutSegs:     vals["OutSegs"],
+		RetransSegs: vals["RetransSegs"],
+		InSegs:      vals["InSegs"],
+		InErrs:      vals["InErrs"],
+	}, nil
+}
+
+func parseSNMPUdpStats(r io.Reader) (SNMPUdpStats, error) {
+	vals, err := parseSNMPSection(r, "Udp:")
+	if err != nil {
+		return SNMPUdpStats{}, err
+	}
+	return SNMPUdpStats{
+		InDatagrams:  vals["InDatagrams"],
+		OutDatagrams: vals["OutDatagrams"],
+	}, nil
+}
+
+func parseSNMPSection(r io.Reader, prefix string) (map[string]uint64, error) {
 	scanner := bufio.NewScanner(r)
 	var headerFields []string
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
-		if !strings.HasPrefix(line, "Tcp:") {
+		if !strings.HasPrefix(line, prefix) {
 			continue
 		}
 		fields := strings.Fields(line)
@@ -645,29 +842,20 @@ func parseSNMPTcpStats(r io.Reader) (SNMPTcpStats, error) {
 		}
 		valueFields := fields[1:]
 		if len(valueFields) != len(headerFields) {
-			return SNMPTcpStats{}, fmt.Errorf("snmp Tcp: header/value column mismatch (%d vs %d)", len(headerFields), len(valueFields))
+			return nil, fmt.Errorf("snmp %s header/value column mismatch (%d vs %d)", prefix, len(headerFields), len(valueFields))
 		}
-		var stats SNMPTcpStats
+		vals := make(map[string]uint64, len(headerFields))
 		for i, name := range headerFields {
 			val, err := strconv.ParseUint(valueFields[i], 10, 64)
 			if err != nil {
 				continue
 			}
-			switch name {
-			case "OutSegs":
-				stats.OutSegs = val
-			case "RetransSegs":
-				stats.RetransSegs = val
-			case "InSegs":
-				stats.InSegs = val
-			case "InErrs":
-				stats.InErrs = val
-			}
+			vals[name] = val
 		}
-		return stats, nil
+		return vals, nil
 	}
 	if err := scanner.Err(); err != nil {
-		return SNMPTcpStats{}, err
+		return nil, err
 	}
-	return SNMPTcpStats{}, errors.New("snmp Tcp: section not found")
+	return nil, fmt.Errorf("snmp %s section not found", prefix)
 }

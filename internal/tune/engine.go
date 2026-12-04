@@ -274,8 +274,8 @@ func ClassifyRoute(caps HostCapabilities, s1 *Stage1Summary, s2 []Stage2RegionSu
 		}
 	}
 
-	// Check Stage 1 bufferbloat if Stage 3 absent
-	if s3 == nil && s1 != nil && s1.IdleRTTMs > 0 && s1.LoadRTTMs > s1.IdleRTTMs*2.5 && (s1.LoadRTTMs-s1.IdleRTTMs) > 40 {
+	// Check Stage 1 bufferbloat if Stage 3 absent or has no RTT telemetry (e.g. UDP/NIC fallback)
+	if (s3 == nil || (s3.MinRTTMs == 0 && s3.AvgRTTMs == 0)) && s1 != nil && s1.IdleRTTMs > 0 && s1.LoadRTTMs > s1.IdleRTTMs*2.5 && (s1.LoadRTTMs-s1.IdleRTTMs) > 40 {
 		bottlenecks = append(bottlenecks, fmt.Sprintf("Stage 1 load RTT bloat (%.0fms -> %.0fms)", s1.IdleRTTMs, s1.LoadRTTMs))
 	}
 

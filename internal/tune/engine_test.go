@@ -514,3 +514,46 @@ func TestShowDataForKeysIncludesTCPMemKeys(t *testing.T) {
 		}
 	}
 }
+
+func TestClassifyRoute_UDPNIC_RTTFallbackForBDP(t *testing.T) {
+	caps := HostCapabilities{
+		TotalRAMBytes:       2 * gib,
+		CPUCores:            2,
+		AvailableCC:         []string{"cubic", "bbr"},
+		CurrentCC:           "bbr",
+		CurrentQdisc:        "fq",
+		SupportsQdiscSysctl: true,
+		HasBBR:              true,
+		HasFQ:               true,
+		MaxSafeBufBytes:     32 * mib,
+	}
+
+	s1 := &Stage1Summary{
+		SingleDownBps: 500e6,
+		MultiDownBps:  800e6,
+		IdleRTTMs:     25,
+		LoadRTTMs:     120,
+	}
+	s2 := []Stage2RegionSummary{
+		{Region: "US-West", SingleDownBps: 180e6, MultiDownBps: 220e6, IdleRTTMs: 160, LoadRTTMs: 175},
+	}
+	// Stage 3 ran via udp/nic: throughput is populated, RTT is 0 (no TCP_INFO).
+	s3 := &Stage3Metrics{
+		AvgDownBps:  240e6,
+		PeakDownBps: 300e6,
+		AvgRTTMs:    0,
+		MinRTTMs:    0,
+	}
+
+	diag := ClassifyRoute(caps, s1, s2, s3)
+	if diag.Tier != Tier2Plus && diag.Tier != Tier2HighBDP {
+		t.Fatalf("expected Tier2 or Tier2+ with Stage 2 RTT fallback (160ms), got %s (%s)", diag.Tier, diag.Summary)
+	}
+	// BDP = (800e6 / 8) * (160 / 1000) = 16,000,000 bytes (~15.26 MiB)
+	if diag.EstimatedBDPBytes < 10*mib {
+		t.Fatalf("expected EstimatedBDPBytes >= 10 MiB from Stage 2 RTT fallback, got %d", diag.EstimatedBDPBytes)
+	}
+	if diag.TargetBufBytes < 16*mib {
+		t.Fatalf("expected TargetBufBytes >= 16 MiB, got %d", diag.TargetBufBytes)
+	}
+}
