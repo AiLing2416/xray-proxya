@@ -1,0 +1,673 @@
+package tune
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// ErrTelemetryUnsupported is returned when passive TCP telemetry is not
+// supported on the current operating system.
+var ErrTelemetryUnsupported = errors.New("passive TCP telemetry unsupported on this platform")
+
+// SocketMetrics holds per-socket TCP_INFO metrics collected from the kernel.
+type SocketMetrics struct {
+	LocalPort     uint16 `json:"local_port"`
+	RemoteIP      string `json:"remote_ip"`
+	RemotePort    uint16 `json:"remote_port"`
+	State         uint8  `json:"state"`
+	RTTMicros     uint32 `json:"rtt_micros"`
+	RTTVarMicros  uint32 `json:"rtt_var_micros"`
+	MinRTTMicros  uint32 `json:"min_rtt_micros"`
+	SndCwnd       uint32 `json:"snd_cwnd"`
+	SndMSS        uint32 `json:"snd_mss"`
+	TotalRetrans  uint32 `json:"total_retrans"`
+	SegsOut       uint32 `json:"segs_out"`
+	DataSegsOut   uint32 `json:"data_segs_out"`
+	BytesAcked    uint64 `json:"bytes_acked"`
+	BytesReceived uint64 `json:"bytes_received"`
+	DeliveryRate  uint64 `json:"delivery_rate"`
+	BusyTimeUs    uint64 `json:"busy_time_us"`
+	RwndLimitedUs uint64 `json:"rwnd_limited_us"`
+	SndbufLimUs   uint64 `json:"sndbuf_lim_us"`
+	PacingRate    uint64 `json:"pacing_rate"`
+}
+
+// SNMPTcpStats holds system-wide TCP counters from /proc/net/snmp.
+type SNMPTcpStats struct {
+	OutSegs     uint64 `json:"out_segs"`
+	RetransSegs uint64 `json:"retrans_segs"`
+	InSegs      uint64 `json:"in_segs"`
+	InErrs      uint64 `json:"in_errs"`
+}
+
+// MonitorState represents the lifecycle state of the Stage 3 passive monitor.
+type MonitorState string
+
+const (
+	MonitorStateWaiting  MonitorState = "waiting"
+	MonitorStateActive   MonitorState = "active"
+	MonitorStateCooldown MonitorState = "cooldown"
+	MonitorStateDone     MonitorState = "done"
+)
+
+// MonitorConfig configures the Stage 3 passive traffic monitor.
+type MonitorConfig struct {
+	Ports              []uint16
+	SampleInterval     time.Duration
+	ActiveThresholdBps float64
+	IdleThresholdBps   float64
+	CooldownDuration   time.Duration
+	WaitTimeout        time.Duration
+	MaxActiveDuration  time.Duration
+}
+
+func (c MonitorConfig) withDefaults() MonitorConfig {
+	if c.SampleInterval <= 0 {
+		c.SampleInterval = time.Second
+	}
+	if c.ActiveThresholdBps <= 0 {
+		c.ActiveThresholdBps = 500_000 // 500 kbps
+	}
+	if c.IdleThresholdBps <= 0 {
+		c.IdleThresholdBps = 200_000 // 200 kbps
+	}
+	if c.CooldownDuration <= 0 {
+		c.CooldownDuration = 4 * time.Second
+	}
+	if c.WaitTimeout <= 0 {
+		c.WaitTimeout = 120 * time.Second
+	}
+	if c.MaxActiveDuration <= 0 {
+		c.MaxActiveDuration = 120 * time.Second
+	}
+	return c
+}
+
+// MonitorTick is emitted on each sample interval during passive monitoring.
+type MonitorTick struct {
+	State            MonitorState  `json:"state"`
+	Elapsed          time.Duration `json:"elapsed"`
+	CooldownRem      time.Duration `json:"cooldown_rem"`
+	ActiveSockets    int           `json:"active_sockets"`
+	DownBps          float64       `json:"down_bps"`
+	UpBps            float64       `json:"up_bps"`
+	AvgRTTMs         float64       `json:"avg_rtt_ms"`
+	RetransRatePct   float64       `json:"retrans_rate_pct"`
+	SndbufLimitedPct float64       `json:"sndbuf_limited_pct"`
+}
+
+// MonitorSummary holds aggregated Stage 3 passive telemetry results.
+type MonitorSummary struct {
+	Ports              []uint16      `json:"ports"`
+	ActiveDuration     time.Duration `json:"active_duration"`
+	PeakSockets        int           `json:"peak_sockets"`
+	TotalDownBytes     uint64        `json:"total_down_bytes"`
+	TotalUpBytes       uint64        `json:"total_up_bytes"`
+	AvgDownBps         float64       `json:"avg_down_bps"`
+	PeakDownBps        float64       `json:"peak_down_bps"`
+	AvgUpBps           float64       `json:"avg_up_bps"`
+	PeakUpBps          float64       `json:"peak_up_bps"`
+	DeliveryRateBps    float64       `json:"delivery_rate_bps"`
+	AvgRTTMs           float64       `json:"avg_rtt_ms"`
+	MinRTTMs           float64       `json:"min_rtt_ms"`
+	P95RTTMs           float64       `json:"p95_rtt_ms"`
+	JitterMs           float64       `json:"jitter_ms"`
+	RetransRatePct     float64       `json:"retrans_rate_pct"`
+	SNMPRetransRatePct float64       `json:"snmp_retrans_rate_pct"`
+	SndbufLimitedPct   float64       `json:"sndbuf_limited_pct"`
+	RwndLimitedPct     float64       `json:"rwnd_limited_pct"`
+	SamplesCount       int           `json:"samples_count"`
+	StopReason         string        `json:"stop_reason"`
+}
+
+type socketKey struct {
+	LocalPort  uint16
+	RemoteIP   string
+	RemotePort uint16
+}
+
+type monitorDeps struct {
+	querySockets func(ports []uint16) ([]SocketMetrics, error)
+	readSNMP     func() (SNMPTcpStats, error)
+	now          func() time.Time
+	newTicker    func(d time.Duration) (<-chan time.Time, func())
+}
+
+func defaultMonitorDeps() monitorDeps {
+	return monitorDeps{
+		querySockets: QueryPortSockets,
+		readSNMP:     ReadSNMPTcpStats,
+		now:          time.Now,
+		newTicker: func(d time.Duration) (<-chan time.Time, func()) {
+			t := time.NewTicker(d)
+			return t.C, t.Stop
+		},
+	}
+}
+
+// RunPassiveMonitor runs the Stage 3 passive traffic monitor state machine.
+// It waits for traffic above ActiveThresholdBps, samples socket-level TCP_INFO
+// and throughput until traffic drops below IdleThresholdBps for CooldownDuration,
+// and returns the aggregated MonitorSummary.
+func RunPassiveMonitor(ctx context.Context, cfg MonitorConfig, onTick func(MonitorTick)) (*MonitorSummary, error) {
+	return runPassiveMonitor(ctx, cfg, onTick, defaultMonitorDeps())
+}
+
+func runPassiveMonitor(ctx context.Context, cfg MonitorConfig, onTick func(MonitorTick), deps monitorDeps) (*MonitorSummary, error) {
+	cfg = cfg.withDefaults()
+
+	summary := &MonitorSummary{
+		Ports: append([]uint16(nil), cfg.Ports...),
+	}
+
+	// Capture baseline socket counters so pre-existing connections don't cause
+	// a spike on the first tick.
+	baselineSockets, err := deps.querySockets(cfg.Ports)
+	if err != nil {
+		return nil, err
+	}
+	prevSockets := indexSockets(baselineSockets)
+
+	var snmpStart SNMPTcpStats
+	var hasSNMPStart bool
+	if st, err := deps.readSNMP(); err == nil {
+		snmpStart = st
+		hasSNMPStart = true
+	}
+
+	startTime := deps.now()
+	lastTickTime := startTime
+	state := MonitorStateWaiting
+	var activeStartTime time.Time
+	var cooldownStartTime time.Time
+
+	var totalRetrans uint64
+	var totalSegsOut uint64
+	var totalBusyUs uint64
+	var totalSndbufLimUs uint64
+	var totalRwndLimUs uint64
+	var deliveryRateSum float64
+	var rttSamplesMs []float64
+	var rttVarSamplesMs []float64
+	minRTTMs := math.MaxFloat64
+
+	tickCh, stopTicker := deps.newTicker(cfg.SampleInterval)
+	defer stopTicker()
+
+	finalize := func(reason string) *MonitorSummary {
+		summary.StopReason = reason
+		if summary.ActiveDuration > 0 {
+			secs := summary.ActiveDuration.Seconds()
+			summary.AvgDownBps = float64(summary.TotalDownBytes) * 8.0 / secs
+			summary.AvgUpBps = float64(summary.TotalUpBytes) * 8.0 / secs
+		}
+		if summary.SamplesCount > 0 {
+			summary.DeliveryRateBps = deliveryRateSum / float64(summary.SamplesCount)
+		}
+		if len(rttSamplesMs) > 0 {
+			var sum float64
+			for _, v := range rttSamplesMs {
+				sum += v
+			}
+			summary.AvgRTTMs = sum / float64(len(rttSamplesMs))
+			sorted := append([]float64(nil), rttSamplesMs...)
+			sort.Float64s(sorted)
+			idx := int(math.Ceil(0.95*float64(len(sorted)))) - 1
+			if idx < 0 {
+				idx = 0
+			}
+			summary.P95RTTMs = sorted[idx]
+		}
+		if minRTTMs < math.MaxFloat64 {
+			summary.MinRTTMs = minRTTMs
+		}
+		if len(rttVarSamplesMs) > 0 {
+			var sum float64
+			for _, v := range rttVarSamplesMs {
+				sum += v
+			}
+			summary.JitterMs = sum / float64(len(rttVarSamplesMs))
+		} else if len(rttSamplesMs) > 1 {
+			summary.JitterMs = stdDev(rttSamplesMs, summary.AvgRTTMs)
+		}
+		if totalSegsOut > 0 {
+			summary.RetransRatePct = clampPct(float64(totalRetrans) / float64(totalSegsOut) * 100.0)
+		}
+		if totalBusyUs > 0 {
+			summary.SndbufLimitedPct = clampPct(float64(totalSndbufLimUs) / float64(totalBusyUs) * 100.0)
+			summary.RwndLimitedPct = clampPct(float64(totalRwndLimUs) / float64(totalBusyUs) * 100.0)
+		}
+		if hasSNMPStart {
+			if snmpEnd, err := deps.readSNMP(); err == nil {
+				dOut := safeDelta(snmpEnd.OutSegs, snmpStart.OutSegs)
+				dRetrans := safeDelta(snmpEnd.RetransSegs, snmpStart.RetransSegs)
+				if dOut > 0 {
+					summary.SNMPRetransRatePct = clampPct(float64(dRetrans) / float64(dOut) * 100.0)
+				}
+			}
+		}
+		return summary
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			s := finalize("cancelled")
+			if onTick != nil {
+				onTick(MonitorTick{
+					State:   MonitorStateDone,
+					Elapsed: deps.now().Sub(startTime),
+				})
+			}
+			return s, ctx.Err()
+
+		case <-tickCh:
+			now := deps.now()
+			dt := now.Sub(lastTickTime)
+			if dt <= 0 {
+				dt = cfg.SampleInterval
+			}
+			lastTickTime = now
+			dtSec := dt.Seconds()
+
+			currList, err := deps.querySockets(cfg.Ports)
+			if err != nil {
+				return finalize("error"), err
+			}
+			currMap := indexSockets(currList)
+
+			tickAgg := aggregateSocketTick(currList, prevSockets, dtSec)
+			prevSockets = currMap
+
+			totalBps := tickAgg.downBps + tickAgg.upBps
+			var cooldownRem time.Duration
+
+			switch state {
+			case MonitorStateWaiting:
+				if totalBps >= cfg.ActiveThresholdBps {
+					state = MonitorStateActive
+					activeStartTime = now
+					if st, err := deps.readSNMP(); err == nil {
+						snmpStart = st
+						hasSNMPStart = true
+					}
+					// Include the ramp-up tick in active metrics.
+					recordActiveTick(
+						summary, dt, currList, tickAgg,
+						&totalRetrans, &totalSegsOut, &totalBusyUs,
+						&totalSndbufLimUs, &totalRwndLimUs, &deliveryRateSum,
+						&rttSamplesMs, &rttVarSamplesMs, &minRTTMs,
+					)
+				} else if now.Sub(startTime) >= cfg.WaitTimeout {
+					s := finalize("wait_timeout")
+					if onTick != nil {
+						onTick(MonitorTick{
+							State:            MonitorStateDone,
+							Elapsed:          now.Sub(startTime),
+							ActiveSockets:    len(currList),
+							DownBps:          tickAgg.downBps,
+							UpBps:            tickAgg.upBps,
+							AvgRTTMs:         tickAgg.avgRTTMs,
+							RetransRatePct:   tickAgg.retransPct,
+							SndbufLimitedPct: tickAgg.sndbufPct,
+						})
+					}
+					return s, nil
+				}
+
+			case MonitorStateActive:
+				if totalBps < cfg.IdleThresholdBps {
+					state = MonitorStateCooldown
+					cooldownStartTime = now
+					cooldownRem = cfg.CooldownDuration
+				} else {
+					recordActiveTick(
+						summary, dt, currList, tickAgg,
+						&totalRetrans, &totalSegsOut, &totalBusyUs,
+						&totalSndbufLimUs, &totalRwndLimUs, &deliveryRateSum,
+						&rttSamplesMs, &rttVarSamplesMs, &minRTTMs,
+					)
+					if now.Sub(activeStartTime) >= cfg.MaxActiveDuration {
+						s := finalize("max_active_duration")
+						if onTick != nil {
+							onTick(MonitorTick{
+								State:            MonitorStateDone,
+								Elapsed:          now.Sub(startTime),
+								ActiveSockets:    len(currList),
+								DownBps:          tickAgg.downBps,
+								UpBps:            tickAgg.upBps,
+								AvgRTTMs:         tickAgg.avgRTTMs,
+								RetransRatePct:   tickAgg.retransPct,
+								SndbufLimitedPct: tickAgg.sndbufPct,
+							})
+						}
+						return s, nil
+					}
+				}
+
+			case MonitorStateCooldown:
+				if totalBps >= cfg.IdleThresholdBps {
+					state = MonitorStateActive
+					recordActiveTick(
+						summary, dt, currList, tickAgg,
+						&totalRetrans, &totalSegsOut, &totalBusyUs,
+						&totalSndbufLimUs, &totalRwndLimUs, &deliveryRateSum,
+						&rttSamplesMs, &rttVarSamplesMs, &minRTTMs,
+					)
+				} else {
+					elapsedCool := now.Sub(cooldownStartTime)
+					if elapsedCool >= cfg.CooldownDuration {
+						s := finalize("cooldown")
+						if onTick != nil {
+							onTick(MonitorTick{
+								State:            MonitorStateDone,
+								Elapsed:          now.Sub(startTime),
+								ActiveSockets:    len(currList),
+								DownBps:          tickAgg.downBps,
+								UpBps:            tickAgg.upBps,
+								AvgRTTMs:         tickAgg.avgRTTMs,
+								RetransRatePct:   tickAgg.retransPct,
+								SndbufLimitedPct: tickAgg.sndbufPct,
+							})
+						}
+						return s, nil
+					}
+					cooldownRem = cfg.CooldownDuration - elapsedCool
+					if now.Sub(activeStartTime) >= cfg.MaxActiveDuration {
+						s := finalize("max_active_duration")
+						if onTick != nil {
+							onTick(MonitorTick{
+								State:            MonitorStateDone,
+								Elapsed:          now.Sub(startTime),
+								ActiveSockets:    len(currList),
+								DownBps:          tickAgg.downBps,
+								UpBps:            tickAgg.upBps,
+								AvgRTTMs:         tickAgg.avgRTTMs,
+								RetransRatePct:   tickAgg.retransPct,
+								SndbufLimitedPct: tickAgg.sndbufPct,
+							})
+						}
+						return s, nil
+					}
+				}
+			}
+
+			if onTick != nil {
+				onTick(MonitorTick{
+					State:            state,
+					Elapsed:          now.Sub(startTime),
+					CooldownRem:      cooldownRem,
+					ActiveSockets:    len(currList),
+					DownBps:          tickAgg.downBps,
+					UpBps:            tickAgg.upBps,
+					AvgRTTMs:         tickAgg.avgRTTMs,
+					RetransRatePct:   tickAgg.retransPct,
+					SndbufLimitedPct: tickAgg.sndbufPct,
+				})
+			}
+		}
+	}
+}
+
+type tickAggregate struct {
+	deltaDownBytes uint64
+	deltaUpBytes   uint64
+	deltaRetrans   uint64
+	deltaSegsOut   uint64
+	deltaBusyUs    uint64
+	deltaSndbufUs  uint64
+	deltaRwndUs    uint64
+	downBps        float64
+	upBps          float64
+	deliveryBps    float64
+	avgRTTMs       float64
+	avgRTTVarMs    float64
+	minRTTMs       float64
+	hasRTT         bool
+	hasRTTVar      bool
+	retransPct     float64
+	sndbufPct      float64
+}
+
+func aggregateSocketTick(curr []SocketMetrics, prev map[socketKey]SocketMetrics, dtSec float64) tickAggregate {
+	var agg tickAggregate
+	agg.minRTTMs = math.MaxFloat64
+
+	type rttAccum struct {
+		rttSum   float64
+		rttCount int
+		minRTTMs float64
+		varSum   float64
+		varCount int
+	}
+	activeRTT := rttAccum{minRTTMs: math.MaxFloat64}
+	idleRTT := rttAccum{minRTTMs: math.MaxFloat64}
+
+	addRTT := func(acc *rttAccum, s SocketMetrics) {
+		if s.RTTMicros > 0 {
+			ms := float64(s.RTTMicros) / 1000.0
+			acc.rttSum += ms
+			acc.rttCount++
+			if s.MinRTTMicros > 0 {
+				minMs := float64(s.MinRTTMicros) / 1000.0
+				if minMs < acc.minRTTMs {
+					acc.minRTTMs = minMs
+				}
+			} else if ms < acc.minRTTMs {
+				acc.minRTTMs = ms
+			}
+		}
+		if s.RTTVarMicros > 0 {
+			acc.varSum += float64(s.RTTVarMicros) / 1000.0
+			acc.varCount++
+		}
+	}
+
+	var deliverySumBytesPerSec uint64
+
+	for _, s := range curr {
+		k := socketKey{
+			LocalPort:  s.LocalPort,
+			RemoteIP:   s.RemoteIP,
+			RemotePort: s.RemotePort,
+		}
+		var dDown, dUp, dRetrans, dSegs, dBusy, dSndbuf, dRwnd uint64
+		p, ok := prev[k]
+		if !ok {
+			dDown = s.BytesAcked
+			dUp = s.BytesReceived
+			dRetrans = uint64(s.TotalRetrans)
+			dSegs = uint64(s.SegsOut)
+			dBusy = s.BusyTimeUs
+			dSndbuf = s.SndbufLimUs
+			dRwnd = s.RwndLimitedUs
+		} else {
+			dDown = safeDelta(s.BytesAcked, p.BytesAcked)
+			dUp = safeDelta(s.BytesReceived, p.BytesReceived)
+			dRetrans = safeDelta(uint64(s.TotalRetrans), uint64(p.TotalRetrans))
+			dSegs = safeDelta(uint64(s.SegsOut), uint64(p.SegsOut))
+			dBusy = safeDelta(s.BusyTimeUs, p.BusyTimeUs)
+			dSndbuf = safeDelta(s.SndbufLimUs, p.SndbufLimUs)
+			dRwnd = safeDelta(s.RwndLimitedUs, p.RwndLimitedUs)
+		}
+
+		agg.deltaDownBytes += dDown
+		agg.deltaUpBytes += dUp
+		agg.deltaRetrans += dRetrans
+		agg.deltaSegsOut += dSegs
+		agg.deltaBusyUs += dBusy
+		agg.deltaSndbufUs += dSndbuf
+		agg.deltaRwndUs += dRwnd
+
+		sockActive := (dDown+dUp) > 0 || dSegs > 0
+		if sockActive {
+			deliverySumBytesPerSec += s.DeliveryRate
+			addRTT(&activeRTT, s)
+		} else {
+			addRTT(&idleRTT, s)
+		}
+	}
+
+	chosenRTT := activeRTT
+	if chosenRTT.rttCount == 0 {
+		chosenRTT = idleRTT
+	}
+
+	if dtSec > 0 {
+		agg.downBps = float64(agg.deltaDownBytes) * 8.0 / dtSec
+		agg.upBps = float64(agg.deltaUpBytes) * 8.0 / dtSec
+	}
+	agg.deliveryBps = float64(deliverySumBytesPerSec) * 8.0
+	if chosenRTT.rttCount > 0 {
+		agg.hasRTT = true
+		agg.avgRTTMs = chosenRTT.rttSum / float64(chosenRTT.rttCount)
+		agg.minRTTMs = chosenRTT.minRTTMs
+	}
+	if chosenRTT.varCount > 0 {
+		agg.hasRTTVar = true
+		agg.avgRTTVarMs = chosenRTT.varSum / float64(chosenRTT.varCount)
+	}
+	if agg.deltaSegsOut > 0 {
+		agg.retransPct = clampPct(float64(agg.deltaRetrans) / float64(agg.deltaSegsOut) * 100.0)
+	}
+	if agg.deltaBusyUs > 0 {
+		agg.sndbufPct = clampPct(float64(agg.deltaSndbufUs) / float64(agg.deltaBusyUs) * 100.0)
+	}
+	return agg
+}
+
+func recordActiveTick(
+	summary *MonitorSummary,
+	dt time.Duration,
+	currList []SocketMetrics,
+	agg tickAggregate,
+	totalRetrans, totalSegsOut, totalBusyUs, totalSndbufLimUs, totalRwndLimUs *uint64,
+	deliveryRateSum *float64,
+	rttSamplesMs, rttVarSamplesMs *[]float64,
+	minRTTMs *float64,
+) {
+	summary.SamplesCount++
+	summary.ActiveDuration += dt
+	if len(currList) > summary.PeakSockets {
+		summary.PeakSockets = len(currList)
+	}
+	summary.TotalDownBytes += agg.deltaDownBytes
+	summary.TotalUpBytes += agg.deltaUpBytes
+	if agg.downBps > summary.PeakDownBps {
+		summary.PeakDownBps = agg.downBps
+	}
+	if agg.upBps > summary.PeakUpBps {
+		summary.PeakUpBps = agg.upBps
+	}
+	*totalRetrans += agg.deltaRetrans
+	*totalSegsOut += agg.deltaSegsOut
+	*totalBusyUs += agg.deltaBusyUs
+	*totalSndbufLimUs += agg.deltaSndbufUs
+	*totalRwndLimUs += agg.deltaRwndUs
+	*deliveryRateSum += agg.deliveryBps
+
+	if agg.hasRTT {
+		*rttSamplesMs = append(*rttSamplesMs, agg.avgRTTMs)
+		if agg.minRTTMs < *minRTTMs {
+			*minRTTMs = agg.minRTTMs
+		}
+	}
+	if agg.hasRTTVar {
+		*rttVarSamplesMs = append(*rttVarSamplesMs, agg.avgRTTVarMs)
+	}
+}
+
+func indexSockets(list []SocketMetrics) map[socketKey]SocketMetrics {
+	out := make(map[socketKey]SocketMetrics, len(list))
+	for _, s := range list {
+		k := socketKey{
+			LocalPort:  s.LocalPort,
+			RemoteIP:   s.RemoteIP,
+			RemotePort: s.RemotePort,
+		}
+		out[k] = s
+	}
+	return out
+}
+
+func safeDelta(curr, prev uint64) uint64 {
+	if curr >= prev {
+		return curr - prev
+	}
+	return curr
+}
+
+func clampPct(v float64) float64 {
+	if v < 0 {
+		return 0
+	}
+	if v > 100 {
+		return 100
+	}
+	return v
+}
+
+func stdDev(vals []float64, mean float64) float64 {
+	if len(vals) < 2 {
+		return 0
+	}
+	var sumSq float64
+	for _, v := range vals {
+		d := v - mean
+		sumSq += d * d
+	}
+	return math.Sqrt(sumSq / float64(len(vals)))
+}
+
+func parseSNMPTcpStats(r io.Reader) (SNMPTcpStats, error) {
+	scanner := bufio.NewScanner(r)
+	var headerFields []string
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if !strings.HasPrefix(line, "Tcp:") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		if headerFields == nil {
+			headerFields = fields[1:]
+			continue
+		}
+		valueFields := fields[1:]
+		if len(valueFields) != len(headerFields) {
+			return SNMPTcpStats{}, fmt.Errorf("snmp Tcp: header/value column mismatch (%d vs %d)", len(headerFields), len(valueFields))
+		}
+		var stats SNMPTcpStats
+		for i, name := range headerFields {
+			val, err := strconv.ParseUint(valueFields[i], 10, 64)
+			if err != nil {
+				continue
+			}
+			switch name {
+			case "OutSegs":
+				stats.OutSegs = val
+			case "RetransSegs":
+				stats.RetransSegs = val
+			case "InSegs":
+				stats.InSegs = val
+			case "InErrs":
+				stats.InErrs = val
+			}
+		}
+		return stats, nil
+	}
+	if err := scanner.Err(); err != nil {
+		return SNMPTcpStats{}, err
+	}
+	return SNMPTcpStats{}, errors.New("snmp Tcp: section not found")
+}

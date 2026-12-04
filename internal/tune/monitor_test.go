@@ -1,0 +1,494 @@
+package tune
+
+import (
+	"context"
+	"errors"
+	"net"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+type fakeClock struct {
+	mu       sync.Mutex
+	now      time.Time
+	tickCh   chan time.Time
+	ackCh    chan struct{}
+	readyCh  chan struct{}
+	baseline bool
+}
+
+func newFakeClock() *fakeClock {
+	return &fakeClock{
+		now:     time.Unix(1700000000, 0),
+		tickCh:  make(chan time.Time),
+		ackCh:   make(chan struct{}),
+		readyCh: make(chan struct{}),
+	}
+}
+
+func (c *fakeClock) advance(d time.Duration) {
+	<-c.readyCh
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	t := c.now
+	c.mu.Unlock()
+	c.tickCh <- t
+	<-c.ackCh
+}
+
+func (c *fakeClock) deps(
+	queryFn func([]uint16) ([]SocketMetrics, error),
+	snmpFn func() (SNMPTcpStats, error),
+) monitorDeps {
+	return monitorDeps{
+		querySockets: func(ports []uint16) ([]SocketMetrics, error) {
+			res, err := queryFn(ports)
+			c.mu.Lock()
+			isBaseline := !c.baseline
+			c.baseline = true
+			c.mu.Unlock()
+			if !isBaseline {
+				c.ackCh <- struct{}{}
+			}
+			return res, err
+		},
+		readSNMP: snmpFn,
+		now: func() time.Time {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			return c.now
+		},
+		newTicker: func(time.Duration) (<-chan time.Time, func()) {
+			close(c.readyCh)
+			return c.tickCh, func() {}
+		},
+	}
+}
+
+func TestParseSNMPTcpStats(t *testing.T) {
+	const sample = `Ip: Forwarding DefaultTTL InReceives
+Ip: 1 64 1000
+Tcp: RtoAlgorithm RtoMin RtoMax MaxConn ActiveOpens PassiveOpens AttemptFails EstabResets CurrEstab InSegs OutSegs RetransSegs InErrs OutRsts InCsumErrors
+Tcp: 1 200 120000 -1 42 15 1 2 3 98765 54321 123 4 5 0
+Udp: InDatagrams NoPorts
+Udp: 100 2
+`
+	stats, err := parseSNMPTcpStats(strings.NewReader(sample))
+	if err != nil {
+		t.Fatalf("parseSNMPTcpStats failed: %v", err)
+	}
+	if stats.InSegs != 98765 || stats.OutSegs != 54321 || stats.RetransSegs != 123 || stats.InErrs != 4 {
+		t.Fatalf("unexpected parsed stats: %+v", stats)
+	}
+}
+
+func TestRunPassiveMonitor_RampUpSamplingCooldown(t *testing.T) {
+	clk := newFakeClock()
+
+	// Pre-existing socket has 10MB already acked at baseline (t=0).
+	// Ticks:
+	// 1s: waiting (100 kbps)
+	// 2s: active (8 Mbps = 1,000,000 B/s)
+	// 3s: active (16 Mbps = 2,000,000 B/s)
+	// 4s: cooldown (0 bps)
+	// 5s: cooldown (0 bps) -> CooldownDuration=2s -> done
+	snapshots := [][]SocketMetrics{
+		// Baseline (t=0)
+		{{LocalPort: 443, RemoteIP: "1.2.3.4", RemotePort: 50000, State: 1, BytesAcked: 10_000_000, BytesReceived: 1_000_000, SegsOut: 1000, TotalRetrans: 10, BusyTimeUs: 1_000_000}},
+		// Tick 1 (waiting: +12,500 B = 100 kbps < 500 kbps)
+		{{LocalPort: 443, RemoteIP: "1.2.3.4", RemotePort: 50000, State: 1, BytesAcked: 10_012_500, BytesReceived: 1_000_000, SegsOut: 1010, TotalRetrans: 10, BusyTimeUs: 1_010_000, RTTMicros: 20_000, RTTVarMicros: 2_000, MinRTTMicros: 18_000}},
+		// Tick 2 (active: +1,000,000 B = 8 Mbps, +100,000 B up = 800 kbps)
+		{{LocalPort: 443, RemoteIP: "1.2.3.4", RemotePort: 50000, State: 1, BytesAcked: 11_012_500, BytesReceived: 1_100_000, SegsOut: 2010, TotalRetrans: 20, BusyTimeUs: 2_010_000, SndbufLimUs: 100_000, RwndLimitedUs: 50_000, RTTMicros: 30_000, RTTVarMicros: 4_000, MinRTTMicros: 18_000, DeliveryRate: 1_250_000}},
+		// Tick 3 (active: +2,000,000 B = 16 Mbps, +200,000 B up = 1.6 Mbps)
+		{{LocalPort: 443, RemoteIP: "1.2.3.4", RemotePort: 50000, State: 1, BytesAcked: 13_012_500, BytesReceived: 1_300_000, SegsOut: 4010, TotalRetrans: 30, BusyTimeUs: 3_010_000, SndbufLimUs: 300_000, RwndLimitedUs: 50_000, RTTMicros: 50_000, RTTVarMicros: 6_000, MinRTTMicros: 18_000, DeliveryRate: 2_250_000}},
+		// Tick 4 (cooldown: 0 delta)
+		{{LocalPort: 443, RemoteIP: "1.2.3.4", RemotePort: 50000, State: 1, BytesAcked: 13_012_500, BytesReceived: 1_300_000, SegsOut: 4010, TotalRetrans: 30, BusyTimeUs: 3_010_000, SndbufLimUs: 300_000, RwndLimitedUs: 50_000, RTTMicros: 30_000}},
+		// Tick 5 (cooldown: 0 delta)
+		{{LocalPort: 443, RemoteIP: "1.2.3.4", RemotePort: 50000, State: 1, BytesAcked: 13_012_500, BytesReceived: 1_300_000, SegsOut: 4010, TotalRetrans: 30, BusyTimeUs: 3_010_000, SndbufLimUs: 300_000, RwndLimitedUs: 50_000, RTTMicros: 30_000}},
+		// Tick 6 (cooldown reaches 2s -> done)
+		{{LocalPort: 443, RemoteIP: "1.2.3.4", RemotePort: 50000, State: 1, BytesAcked: 13_012_500, BytesReceived: 1_300_000, SegsOut: 4010, TotalRetrans: 30, BusyTimeUs: 3_010_000, SndbufLimUs: 300_000, RwndLimitedUs: 50_000, RTTMicros: 30_000}},
+	}
+	snmpSnaps := []SNMPTcpStats{
+		{OutSegs: 1000, RetransSegs: 5},  // initial
+		{OutSegs: 1010, RetransSegs: 5},  // at active transition
+		{OutSegs: 4010, RetransSegs: 35}, // at done: dOut=3000, dRetrans=30 => 1.0%
+	}
+
+	sockIdx := 0
+	snmpIdx := 0
+	deps := clk.deps(
+		func([]uint16) ([]SocketMetrics, error) {
+			s := snapshots[sockIdx]
+			if sockIdx < len(snapshots)-1 {
+				sockIdx++
+			}
+			return s, nil
+		},
+		func() (SNMPTcpStats, error) {
+			st := snmpSnaps[snmpIdx]
+			if snmpIdx < len(snmpSnaps)-1 {
+				snmpIdx++
+			}
+			return st, nil
+		},
+	)
+
+	cfg := MonitorConfig{
+		Ports:              []uint16{443},
+		SampleInterval:     time.Second,
+		ActiveThresholdBps: 500_000,
+		IdleThresholdBps:   200_000,
+		CooldownDuration:   2 * time.Second,
+		WaitTimeout:        10 * time.Second,
+		MaxActiveDuration:  30 * time.Second,
+	}
+
+	var ticks []MonitorTick
+	doneCh := make(chan struct{})
+	var summary *MonitorSummary
+	var runErr error
+
+	go func() {
+		defer close(doneCh)
+		summary, runErr = runPassiveMonitor(context.Background(), cfg, func(tk MonitorTick) {
+			ticks = append(ticks, tk)
+		}, deps)
+	}()
+
+	for i := 0; i < 6; i++ {
+		clk.advance(time.Second)
+	}
+	<-doneCh
+
+	if runErr != nil {
+		t.Fatalf("unexpected error: %v", runErr)
+	}
+	if summary.StopReason != "cooldown" {
+		t.Fatalf("expected StopReason=cooldown, got %q", summary.StopReason)
+	}
+	if summary.SamplesCount != 2 {
+		t.Fatalf("expected SamplesCount=2, got %d", summary.SamplesCount)
+	}
+	if summary.TotalDownBytes != 3_000_000 {
+		t.Fatalf("expected TotalDownBytes=3000000, got %d", summary.TotalDownBytes)
+	}
+	if summary.TotalUpBytes != 300_000 {
+		t.Fatalf("expected TotalUpBytes=300000, got %d", summary.TotalUpBytes)
+	}
+	if summary.PeakDownBps != 16_000_000 {
+		t.Fatalf("expected PeakDownBps=16000000, got %v", summary.PeakDownBps)
+	}
+	if summary.AvgDownBps != 12_000_000 {
+		t.Fatalf("expected AvgDownBps=12000000, got %v", summary.AvgDownBps)
+	}
+	if summary.MinRTTMs != 18.0 {
+		t.Fatalf("expected MinRTTMs=18.0, got %v", summary.MinRTTMs)
+	}
+	if summary.AvgRTTMs != 40.0 {
+		t.Fatalf("expected AvgRTTMs=40.0, got %v", summary.AvgRTTMs)
+	}
+	if summary.P95RTTMs != 50.0 {
+		t.Fatalf("expected P95RTTMs=50.0, got %v", summary.P95RTTMs)
+	}
+	if summary.JitterMs != 5.0 {
+		t.Fatalf("expected JitterMs=5.0, got %v", summary.JitterMs)
+	}
+	// Active retrans: (20/3000) * 100 = 0.666...%
+	if summary.RetransRatePct < 0.66 || summary.RetransRatePct > 0.67 {
+		t.Fatalf("unexpected RetransRatePct: %v", summary.RetransRatePct)
+	}
+	// SNMP retrans: 30/3000 * 100 = 1.0%
+	if summary.SNMPRetransRatePct != 1.0 {
+		t.Fatalf("expected SNMPRetransRatePct=1.0, got %v", summary.SNMPRetransRatePct)
+	}
+	// SndbufLimited: 300_000 / 2_000_000 * 100 = 15%
+	if summary.SndbufLimitedPct != 15.0 {
+		t.Fatalf("expected SndbufLimitedPct=15.0, got %v", summary.SndbufLimitedPct)
+	}
+	if len(ticks) == 0 || ticks[0].State != MonitorStateWaiting || ticks[len(ticks)-1].State != MonitorStateDone {
+		t.Fatalf("unexpected tick sequence: %+v", ticks)
+	}
+}
+
+func TestRunPassiveMonitor_BriefDipRecovery(t *testing.T) {
+	clk := newFakeClock()
+
+	// Active -> 1s dip (cooldown) -> recovers to active -> 2s idle -> done.
+	snapshots := [][]SocketMetrics{
+		// Baseline
+		{{LocalPort: 443, RemoteIP: "1.2.3.4", RemotePort: 50000, State: 1, BytesAcked: 0}},
+		// Tick 1: Active (1,000,000 B = 8 Mbps)
+		{{LocalPort: 443, RemoteIP: "1.2.3.4", RemotePort: 50000, State: 1, BytesAcked: 1_000_000}},
+		// Tick 2: Dip (0 B -> enters cooldown)
+		{{LocalPort: 443, RemoteIP: "1.2.3.4", RemotePort: 50000, State: 1, BytesAcked: 1_000_000}},
+		// Tick 3: Recovery (500,000 B = 4 Mbps >= IdleThresholdBps -> back to active)
+		{{LocalPort: 443, RemoteIP: "1.2.3.4", RemotePort: 50000, State: 1, BytesAcked: 1_500_000}},
+		// Tick 4: Idle (0 B -> enters cooldown)
+		{{LocalPort: 443, RemoteIP: "1.2.3.4", RemotePort: 50000, State: 1, BytesAcked: 1_500_000}},
+		// Tick 5: Idle (1s)
+		{{LocalPort: 443, RemoteIP: "1.2.3.4", RemotePort: 50000, State: 1, BytesAcked: 1_500_000}},
+		// Tick 6: Idle (2s -> done)
+		{{LocalPort: 443, RemoteIP: "1.2.3.4", RemotePort: 50000, State: 1, BytesAcked: 1_500_000}},
+	}
+
+	idx := 0
+	deps := clk.deps(
+		func([]uint16) ([]SocketMetrics, error) {
+			s := snapshots[idx]
+			if idx < len(snapshots)-1 {
+				idx++
+			}
+			return s, nil
+		},
+		func() (SNMPTcpStats, error) { return SNMPTcpStats{}, nil },
+	)
+
+	cfg := MonitorConfig{
+		Ports:              []uint16{443},
+		SampleInterval:     time.Second,
+		ActiveThresholdBps: 500_000,
+		IdleThresholdBps:   200_000,
+		CooldownDuration:   2 * time.Second,
+		WaitTimeout:        10 * time.Second,
+		MaxActiveDuration:  30 * time.Second,
+	}
+
+	var states []MonitorState
+	doneCh := make(chan struct{})
+	var summary *MonitorSummary
+	var runErr error
+
+	go func() {
+		defer close(doneCh)
+		summary, runErr = runPassiveMonitor(context.Background(), cfg, func(tk MonitorTick) {
+			states = append(states, tk.State)
+		}, deps)
+	}()
+
+	for i := 0; i < 6; i++ {
+		clk.advance(time.Second)
+	}
+	<-doneCh
+
+	if runErr != nil {
+		t.Fatalf("unexpected error: %v", runErr)
+	}
+	if summary.StopReason != "cooldown" {
+		t.Fatalf("expected cooldown stop, got %q", summary.StopReason)
+	}
+	if summary.SamplesCount != 2 {
+		t.Fatalf("expected 2 active samples across recovery, got %d", summary.SamplesCount)
+	}
+	if summary.TotalDownBytes != 1_500_000 {
+		t.Fatalf("expected TotalDownBytes=1500000, got %d", summary.TotalDownBytes)
+	}
+	want := []MonitorState{
+		MonitorStateActive,
+		MonitorStateCooldown,
+		MonitorStateActive,
+		MonitorStateCooldown,
+		MonitorStateCooldown,
+		MonitorStateDone,
+	}
+	if len(states) != len(want) {
+		t.Fatalf("expected states %v, got %v", want, states)
+	}
+	for i := range want {
+		if states[i] != want[i] {
+			t.Fatalf("state[%d]: want %s, got %s (all: %v)", i, want[i], states[i], states)
+		}
+	}
+}
+
+func TestRunPassiveMonitor_WaitTimeoutAndMaxActiveAndCancel(t *testing.T) {
+	t.Run("wait_timeout", func(t *testing.T) {
+		clk := newFakeClock()
+		deps := clk.deps(
+			func([]uint16) ([]SocketMetrics, error) { return nil, nil },
+			func() (SNMPTcpStats, error) { return SNMPTcpStats{}, nil },
+		)
+		cfg := MonitorConfig{
+			SampleInterval: time.Second,
+			WaitTimeout:    2 * time.Second,
+		}
+		doneCh := make(chan struct{})
+		var summary *MonitorSummary
+		go func() {
+			defer close(doneCh)
+			summary, _ = runPassiveMonitor(context.Background(), cfg, nil, deps)
+		}()
+		clk.advance(time.Second)
+		clk.advance(time.Second)
+		<-doneCh
+		if summary.StopReason != "wait_timeout" {
+			t.Fatalf("expected wait_timeout, got %q", summary.StopReason)
+		}
+	})
+
+	t.Run("max_active_duration", func(t *testing.T) {
+		clk := newFakeClock()
+		var bytes uint64
+		deps := clk.deps(
+			func([]uint16) ([]SocketMetrics, error) {
+				bytes += 1_000_000
+				return []SocketMetrics{{LocalPort: 443, RemoteIP: "1.2.3.4", RemotePort: 1000, State: 1, BytesAcked: bytes}}, nil
+			},
+			func() (SNMPTcpStats, error) { return SNMPTcpStats{}, nil },
+		)
+		cfg := MonitorConfig{
+			SampleInterval:     time.Second,
+			ActiveThresholdBps: 500_000,
+			IdleThresholdBps:   200_000,
+			MaxActiveDuration:  2 * time.Second,
+		}
+		doneCh := make(chan struct{})
+		var summary *MonitorSummary
+		go func() {
+			defer close(doneCh)
+			summary, _ = runPassiveMonitor(context.Background(), cfg, nil, deps)
+		}()
+		clk.advance(time.Second)
+		clk.advance(time.Second)
+		clk.advance(time.Second)
+		<-doneCh
+		if summary.StopReason != "max_active_duration" {
+			t.Fatalf("expected max_active_duration, got %q", summary.StopReason)
+		}
+	})
+
+	t.Run("cancel", func(t *testing.T) {
+		clk := newFakeClock()
+		deps := clk.deps(
+			func([]uint16) ([]SocketMetrics, error) { return nil, nil },
+			func() (SNMPTcpStats, error) { return SNMPTcpStats{}, nil },
+		)
+		ctx, cancel := context.WithCancel(context.Background())
+		doneCh := make(chan struct{})
+		var summary *MonitorSummary
+		var err error
+		go func() {
+			defer close(doneCh)
+			summary, err = runPassiveMonitor(ctx, MonitorConfig{SampleInterval: time.Second}, nil, deps)
+		}()
+		cancel()
+		<-doneCh
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if summary == nil || summary.StopReason != "cancelled" {
+			t.Fatalf("expected StopReason=cancelled, got %+v", summary)
+		}
+	})
+}
+
+func TestAggregateSocketTick_SocketChurnNoUnderflow(t *testing.T) {
+	prev := indexSockets([]SocketMetrics{
+		{LocalPort: 443, RemoteIP: "1.2.3.4", RemotePort: 50000, BytesAcked: 5_000_000, BytesReceived: 500_000, SegsOut: 1000, TotalRetrans: 5},
+		{LocalPort: 443, RemoteIP: "5.6.7.8", RemotePort: 50001, BytesAcked: 1_000_000},
+	})
+	// Socket 1.2.3.4:50000 was replaced with a fresh socket with smaller counters (200_000 < 5_000_000).
+	// Socket 5.6.7.8:50001 closed; new socket 9.9.9.9:50002 appeared with 300_000.
+	curr := []SocketMetrics{
+		{LocalPort: 443, RemoteIP: "1.2.3.4", RemotePort: 50000, BytesAcked: 200_000, BytesReceived: 10_000, SegsOut: 100, TotalRetrans: 1, RTTMicros: 25_000},
+		{LocalPort: 443, RemoteIP: "9.9.9.9", RemotePort: 50002, BytesAcked: 300_000, BytesReceived: 20_000, SegsOut: 200, TotalRetrans: 0, RTTMicros: 35_000},
+	}
+
+	agg := aggregateSocketTick(curr, prev, 1.0)
+	if agg.deltaDownBytes != 500_000 {
+		t.Fatalf("expected deltaDownBytes=500000 (no underflow), got %d", agg.deltaDownBytes)
+	}
+	if agg.deltaUpBytes != 30_000 {
+		t.Fatalf("expected deltaUpBytes=30000, got %d", agg.deltaUpBytes)
+	}
+	if agg.avgRTTMs != 30.0 {
+		t.Fatalf("expected avgRTTMs=30.0, got %v", agg.avgRTTMs)
+	}
+}
+
+func TestAggregateSocketTick_IgnoresIdleBackgroundSocket(t *testing.T) {
+	prev := indexSockets([]SocketMetrics{
+		// Idle background keep-alive socket with low MinRTT (1ms) and huge stale DeliveryRate (50 MB/s).
+		{LocalPort: 443, RemoteIP: "10.0.0.2", RemotePort: 40000, BytesAcked: 1000, BytesReceived: 500, SegsOut: 10, RTTMicros: 1_000, MinRTTMicros: 1_000, DeliveryRate: 50_000_000},
+		// Active speedtest socket.
+		{LocalPort: 443, RemoteIP: "8.8.8.8", RemotePort: 50000, BytesAcked: 1_000_000, BytesReceived: 10_000, SegsOut: 1000, RTTMicros: 150_000, MinRTTMicros: 140_000, DeliveryRate: 2_000_000},
+	})
+	curr := []SocketMetrics{
+		{LocalPort: 443, RemoteIP: "10.0.0.2", RemotePort: 40000, BytesAcked: 1000, BytesReceived: 500, SegsOut: 10, RTTMicros: 1_000, MinRTTMicros: 1_000, DeliveryRate: 50_000_000},
+		{LocalPort: 443, RemoteIP: "8.8.8.8", RemotePort: 50000, BytesAcked: 3_000_000, BytesReceived: 10_000, SegsOut: 2500, RTTMicros: 150_000, MinRTTMicros: 140_000, RTTVarMicros: 5_000, DeliveryRate: 2_000_000},
+	}
+
+	agg := aggregateSocketTick(curr, prev, 1.0)
+	if agg.deliveryBps != 16_000_000 {
+		t.Fatalf("expected deliveryBps=16000000 (excluding idle socket), got %v", agg.deliveryBps)
+	}
+	if agg.minRTTMs != 140.0 {
+		t.Fatalf("expected minRTTMs=140.0 (excluding idle 1ms socket), got %v", agg.minRTTMs)
+	}
+	if agg.avgRTTMs != 150.0 {
+		t.Fatalf("expected avgRTTMs=150.0 (excluding idle 1ms socket), got %v", agg.avgRTTMs)
+	}
+}
+
+func TestQueryPortSockets_LinuxLoopback(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("linux-only live netlink test")
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen failed: %v", err)
+	}
+	defer ln.Close()
+
+	port := uint16(ln.Addr().(*net.TCPAddr).Port)
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err == nil {
+			accepted <- c
+		}
+	}()
+
+	client, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("dial failed: %v", err)
+	}
+	defer client.Close()
+
+	server := <-accepted
+	defer server.Close()
+
+	// Write a small payload so BytesAcked/SegsOut are populated.
+	_, _ = server.Write([]byte("hello netlink"))
+	buf := make([]byte, 32)
+	_, _ = client.Read(buf)
+
+	sockets, err := QueryPortSockets([]uint16{port})
+	if err != nil {
+		t.Fatalf("QueryPortSockets failed: %v", err)
+	}
+	if len(sockets) == 0 {
+		t.Fatalf("expected at least 1 established socket on port %d", port)
+	}
+	found := false
+	for _, s := range sockets {
+		if s.LocalPort == port && s.State == 1 {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("did not find established socket on port %d in %+v", port, sockets)
+	}
+
+	snmp, err := ReadSNMPTcpStats()
+	if err != nil {
+		t.Fatalf("ReadSNMPTcpStats failed: %v", err)
+	}
+	if snmp.OutSegs == 0 && snmp.InSegs == 0 {
+		t.Fatalf("expected non-zero /proc/net/snmp TCP stats, got %+v", snmp)
+	}
+}
