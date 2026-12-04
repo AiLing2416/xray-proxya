@@ -469,7 +469,7 @@ func selectBestQdisc(caps HostCapabilities) string {
 	if !caps.SupportsQdiscSysctl {
 		return ""
 	}
-	if caps.HasFQ || caps.HasBBR {
+	if caps.HasFQ {
 		return "fq"
 	}
 	if caps.HasFQCodeL {
