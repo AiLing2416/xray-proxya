@@ -2,7 +2,10 @@ package relayspeed
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
+	"net"
+	"net/http"
 	"time"
 	"xray-proxya/internal/config"
 	"xray-proxya/internal/relaytest"
@@ -31,7 +34,7 @@ func RunSpeed(
 		return nil, fmt.Errorf("relay %q not found", alias)
 	}
 
-	provider, err := GetProvider(opts.Provider, opts.CustomDownloadURL, opts.CustomUploadURL)
+	provider, err := resolveProvider(opts)
 	if err != nil {
 		return nil, err
 	}
@@ -53,6 +56,92 @@ func RunSpeed(
 	client := session.HTTPClient
 	prober := NewLatencyProber(session.Dialer)
 	defer prober.Close()
+
+	return runSpeedWithClient(ctx, client, prober, provider, alias, opts, start, progressCb)
+}
+
+// NewDirectHTTPClient returns an HTTP/1.1-only client configured for direct outbound speed tests
+// without using environment proxy variables. HTTP/2 is disabled so multi-thread tests open
+// independent TCP sockets instead of multiplexing onto one connection.
+func NewDirectHTTPClient() *http.Client {
+	transport := &http.Transport{
+		Proxy: nil,
+		DialContext: (&net.Dialer{
+			Timeout:   10 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     false,
+		TLSNextProto:          make(map[string]func(authority string, c *tls.Conn) http.RoundTripper),
+		DisableCompression:    true,
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   16,
+		IdleConnTimeout:       30 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+	return &http.Client{
+		Transport: transport,
+	}
+}
+
+// RunDirectSpeed executes a speed test directly (without SOCKS5 proxy) against the given provider.
+// If provider is nil, it resolves one using opts.Provider / opts.CustomDownloadURL / opts.CustomUploadURL.
+func RunDirectSpeed(
+	ctx context.Context,
+	provider Provider,
+	label string,
+	opts Options,
+	progressCb ProgressCallback,
+) (*SpeedResult, error) {
+	if provider == nil {
+		var err error
+		provider, err = resolveProvider(opts)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if label == "" {
+		label = provider.DisplayName()
+	}
+
+	start := time.Now()
+	client := NewDirectHTTPClient()
+	defer client.CloseIdleConnections()
+
+	probeClient := NewDirectHTTPClient()
+	defer probeClient.CloseIdleConnections()
+
+	prober := NewDirectLatencyProber(probeClient, provider)
+	defer prober.Close()
+
+	return runSpeedWithClient(ctx, client, prober, provider, label, opts, start, progressCb)
+}
+
+func resolveProvider(opts Options) (Provider, error) {
+	id := opts.Provider
+	if (id == "ookla" || id == "speedtest") && (opts.OoklaSearch != "" || opts.OoklaServerID != "") {
+		return NewOoklaProvider(OoklaOptions{
+			Search:   opts.OoklaSearch,
+			ServerID: opts.OoklaServerID,
+		}), nil
+	}
+	return GetProvider(opts.Provider, opts.CustomDownloadURL, opts.CustomUploadURL)
+}
+
+func runSpeedWithClient(
+	ctx context.Context,
+	client *http.Client,
+	prober *LatencyProber,
+	provider Provider,
+	alias string,
+	opts Options,
+	start time.Time,
+	progressCb ProgressCallback,
+) (*SpeedResult, error) {
+	res := &SpeedResult{
+		Alias:    alias,
+		Provider: provider.DisplayName(),
+	}
 
 	// 1. Measure Idle Latency
 	if progressCb != nil {

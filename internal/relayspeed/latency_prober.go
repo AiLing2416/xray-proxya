@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"sync"
 	"time"
 	"xray-proxya/pkg/utils"
@@ -32,11 +33,14 @@ var dnsTCPQuery = []byte{
 // LatencyProber maintains a single persistent TCP connection through the SOCKS5 proxy to measure RTT.
 // It sends lightweight 28-byte Anycast DNS queries to eliminate connection churn, rate limiting, and NAT table overload.
 type LatencyProber struct {
-	dialer  *utils.SOCKS5Dialer
-	targets []string
-	conn    net.Conn
-	mu      sync.Mutex
-	closed  bool
+	dialer     *utils.SOCKS5Dialer
+	targets    []string
+	conn       net.Conn
+	mu         sync.Mutex
+	closed     bool
+	httpClient *http.Client
+	provider   Provider
+	directTCP  bool
 }
 
 // NewLatencyProber creates a prober using the provided SOCKS5 dialer.
@@ -44,6 +48,18 @@ func NewLatencyProber(dialer *utils.SOCKS5Dialer) *LatencyProber {
 	return &LatencyProber{
 		dialer:  dialer,
 		targets: defaultDNSTargets,
+	}
+}
+
+// NewDirectLatencyProber creates a prober for direct (non-SOCKS5) tests.
+// When provider and client are non-nil, it measures HTTP RTT to the actual remote endpoint
+// using provider.GetPingRequest, falling back to direct TCP DNS probing if HTTP ping fails.
+func NewDirectLatencyProber(client *http.Client, provider Provider) *LatencyProber {
+	return &LatencyProber{
+		httpClient: client,
+		provider:   provider,
+		targets:    defaultDNSTargets,
+		directTCP:  true,
 	}
 }
 
@@ -65,7 +81,7 @@ func (p *LatencyProber) getConn(ctx context.Context) (net.Conn, error) {
 	if p.closed {
 		return nil, fmt.Errorf("prober is closed")
 	}
-	if p.dialer == nil {
+	if p.dialer == nil && !p.directTCP {
 		return nil, fmt.Errorf("nil SOCKS5 dialer")
 	}
 
@@ -77,7 +93,13 @@ func (p *LatencyProber) getConn(ctx context.Context) (net.Conn, error) {
 		default:
 		}
 
-		conn, err := p.dialer.Dial("tcp", target)
+		var conn net.Conn
+		var err error
+		if p.dialer != nil {
+			conn, err = p.dialer.Dial("tcp", target)
+		} else {
+			conn, err = (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "tcp", target)
+		}
 		if err == nil {
 			p.conn = conn
 			return p.conn, nil
@@ -88,14 +110,29 @@ func (p *LatencyProber) getConn(ctx context.Context) (net.Conn, error) {
 	return nil, fmt.Errorf("failed to connect to latency anycast targets: %w", lastErr)
 }
 
-// Probe executes a single RTT probe over the persistent connection.
+// Probe executes a single RTT probe. For direct probers with a provider, it measures
+// HTTP RTT via provider.GetPingRequest and falls back to direct TCP DNS probing on failure.
 func (p *LatencyProber) Probe(ctx context.Context, timeout time.Duration) (time.Duration, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
 	if timeout <= 0 {
 		timeout = 2 * time.Second
 	}
+
+	if p.provider != nil && p.httpClient != nil {
+		p.mu.Lock()
+		closed := p.closed
+		p.mu.Unlock()
+		if closed {
+			return 0, fmt.Errorf("prober is closed")
+		}
+		if rtt, err := p.probeHTTP(ctx, timeout); err == nil {
+			return rtt, nil
+		} else if !p.directTCP {
+			return 0, err
+		}
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
 
 	conn, err := p.getConn(ctx)
 	if err != nil {
@@ -131,6 +168,29 @@ func (p *LatencyProber) Probe(ctx context.Context, timeout time.Duration) (time.
 		return 0, err
 	}
 
+	return time.Since(start), nil
+}
+
+func (p *LatencyProber) probeHTTP(ctx context.Context, timeout time.Duration) (time.Duration, error) {
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	req, err := p.provider.GetPingRequest(probeCtx, p.httpClient)
+	if err != nil {
+		return 0, err
+	}
+
+	start := time.Now()
+	resp, err := p.httpClient.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	_, _ = io.CopyN(io.Discard, resp.Body, 64)
+	resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
+		return 0, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
 	return time.Since(start), nil
 }
 
