@@ -2,6 +2,7 @@ package relayspeed
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"net"
 	"net/http"
@@ -59,8 +60,9 @@ func RunSpeed(
 	return runSpeedWithClient(ctx, client, prober, provider, alias, opts, start, progressCb)
 }
 
-// NewDirectHTTPClient returns an HTTP client configured for direct outbound speed tests
-// without using environment proxy variables.
+// NewDirectHTTPClient returns an HTTP/1.1-only client configured for direct outbound speed tests
+// without using environment proxy variables. HTTP/2 is disabled so multi-thread tests open
+// independent TCP sockets instead of multiplexing onto one connection.
 func NewDirectHTTPClient() *http.Client {
 	transport := &http.Transport{
 		Proxy: nil,
@@ -68,7 +70,9 @@ func NewDirectHTTPClient() *http.Client {
 			Timeout:   10 * time.Second,
 			KeepAlive: 30 * time.Second,
 		}).DialContext,
-		ForceAttemptHTTP2:     true,
+		ForceAttemptHTTP2:     false,
+		TLSNextProto:          make(map[string]func(authority string, c *tls.Conn) http.RoundTripper),
+		DisableCompression:    true,
 		MaxIdleConns:          32,
 		MaxIdleConnsPerHost:   16,
 		IdleConnTimeout:       30 * time.Second,
@@ -102,7 +106,12 @@ func RunDirectSpeed(
 
 	start := time.Now()
 	client := NewDirectHTTPClient()
-	prober := NewDirectLatencyProber(client, provider)
+	defer client.CloseIdleConnections()
+
+	probeClient := NewDirectHTTPClient()
+	defer probeClient.CloseIdleConnections()
+
+	prober := NewDirectLatencyProber(probeClient, provider)
 	defer prober.Close()
 
 	return runSpeedWithClient(ctx, client, prober, provider, label, opts, start, progressCb)

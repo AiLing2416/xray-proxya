@@ -263,6 +263,16 @@ func TestAutoSelectIntlRegions(t *testing.T) {
 }
 
 func TestDirectLatencyProberAndRunDirectSpeed(t *testing.T) {
+	dc := NewDirectHTTPClient()
+	tr, ok := dc.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("expected *http.Transport, got %T", dc.Transport)
+	}
+	if tr.ForceAttemptHTTP2 || tr.TLSNextProto == nil || !tr.DisableCompression {
+		t.Fatalf("expected HTTP/1.1-only transport with DisableCompression, got ForceAttemptHTTP2=%v TLSNextProto=%v DisableCompression=%v",
+			tr.ForceAttemptHTTP2, tr.TLSNextProto != nil, tr.DisableCompression)
+	}
+
 	payload := bytes.Repeat([]byte("Z"), 512*1024)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Range") == "bytes=0-0" {
