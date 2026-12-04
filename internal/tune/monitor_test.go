@@ -408,6 +408,30 @@ func TestAggregateSocketTick_SocketChurnNoUnderflow(t *testing.T) {
 	}
 }
 
+func TestAggregateSocketTick_IgnoresIdleBackgroundSocket(t *testing.T) {
+	prev := indexSockets([]SocketMetrics{
+		// Idle background keep-alive socket with low MinRTT (1ms) and huge stale DeliveryRate (50 MB/s).
+		{LocalPort: 443, RemoteIP: "10.0.0.2", RemotePort: 40000, BytesAcked: 1000, BytesReceived: 500, SegsOut: 10, RTTMicros: 1_000, MinRTTMicros: 1_000, DeliveryRate: 50_000_000},
+		// Active speedtest socket.
+		{LocalPort: 443, RemoteIP: "8.8.8.8", RemotePort: 50000, BytesAcked: 1_000_000, BytesReceived: 10_000, SegsOut: 1000, RTTMicros: 150_000, MinRTTMicros: 140_000, DeliveryRate: 2_000_000},
+	})
+	curr := []SocketMetrics{
+		{LocalPort: 443, RemoteIP: "10.0.0.2", RemotePort: 40000, BytesAcked: 1000, BytesReceived: 500, SegsOut: 10, RTTMicros: 1_000, MinRTTMicros: 1_000, DeliveryRate: 50_000_000},
+		{LocalPort: 443, RemoteIP: "8.8.8.8", RemotePort: 50000, BytesAcked: 3_000_000, BytesReceived: 10_000, SegsOut: 2500, RTTMicros: 150_000, MinRTTMicros: 140_000, RTTVarMicros: 5_000, DeliveryRate: 2_000_000},
+	}
+
+	agg := aggregateSocketTick(curr, prev, 1.0)
+	if agg.deliveryBps != 16_000_000 {
+		t.Fatalf("expected deliveryBps=16000000 (excluding idle socket), got %v", agg.deliveryBps)
+	}
+	if agg.minRTTMs != 140.0 {
+		t.Fatalf("expected minRTTMs=140.0 (excluding idle 1ms socket), got %v", agg.minRTTMs)
+	}
+	if agg.avgRTTMs != 150.0 {
+		t.Fatalf("expected avgRTTMs=150.0 (excluding idle 1ms socket), got %v", agg.avgRTTMs)
+	}
+}
+
 func TestQueryPortSockets_LinuxLoopback(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("linux-only live netlink test")

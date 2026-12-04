@@ -441,10 +441,36 @@ func aggregateSocketTick(curr []SocketMetrics, prev map[socketKey]SocketMetrics,
 	var agg tickAggregate
 	agg.minRTTMs = math.MaxFloat64
 
-	var rttSum float64
-	var rttCount int
-	var rttVarSum float64
-	var rttVarCount int
+	type rttAccum struct {
+		rttSum   float64
+		rttCount int
+		minRTTMs float64
+		varSum   float64
+		varCount int
+	}
+	activeRTT := rttAccum{minRTTMs: math.MaxFloat64}
+	idleRTT := rttAccum{minRTTMs: math.MaxFloat64}
+
+	addRTT := func(acc *rttAccum, s SocketMetrics) {
+		if s.RTTMicros > 0 {
+			ms := float64(s.RTTMicros) / 1000.0
+			acc.rttSum += ms
+			acc.rttCount++
+			if s.MinRTTMicros > 0 {
+				minMs := float64(s.MinRTTMicros) / 1000.0
+				if minMs < acc.minRTTMs {
+					acc.minRTTMs = minMs
+				}
+			} else if ms < acc.minRTTMs {
+				acc.minRTTMs = ms
+			}
+		}
+		if s.RTTVarMicros > 0 {
+			acc.varSum += float64(s.RTTVarMicros) / 1000.0
+			acc.varCount++
+		}
+	}
+
 	var deliverySumBytesPerSec uint64
 
 	for _, s := range curr {
@@ -453,46 +479,46 @@ func aggregateSocketTick(curr []SocketMetrics, prev map[socketKey]SocketMetrics,
 			RemoteIP:   s.RemoteIP,
 			RemotePort: s.RemotePort,
 		}
+		var dDown, dUp, dRetrans, dSegs, dBusy, dSndbuf, dRwnd uint64
 		p, ok := prev[k]
 		if !ok {
-			agg.deltaDownBytes += s.BytesAcked
-			agg.deltaUpBytes += s.BytesReceived
-			agg.deltaRetrans += uint64(s.TotalRetrans)
-			agg.deltaSegsOut += uint64(s.SegsOut)
-			agg.deltaBusyUs += s.BusyTimeUs
-			agg.deltaSndbufUs += s.SndbufLimUs
-			agg.deltaRwndUs += s.RwndLimitedUs
+			dDown = s.BytesAcked
+			dUp = s.BytesReceived
+			dRetrans = uint64(s.TotalRetrans)
+			dSegs = uint64(s.SegsOut)
+			dBusy = s.BusyTimeUs
+			dSndbuf = s.SndbufLimUs
+			dRwnd = s.RwndLimitedUs
 		} else {
-			agg.deltaDownBytes += safeDelta(s.BytesAcked, p.BytesAcked)
-			agg.deltaUpBytes += safeDelta(s.BytesReceived, p.BytesReceived)
-			agg.deltaRetrans += safeDelta(uint64(s.TotalRetrans), uint64(p.TotalRetrans))
-			agg.deltaSegsOut += safeDelta(uint64(s.SegsOut), uint64(p.SegsOut))
-			agg.deltaBusyUs += safeDelta(s.BusyTimeUs, p.BusyTimeUs)
-			agg.deltaSndbufUs += safeDelta(s.SndbufLimUs, p.SndbufLimUs)
-			agg.deltaRwndUs += safeDelta(s.RwndLimitedUs, p.RwndLimitedUs)
+			dDown = safeDelta(s.BytesAcked, p.BytesAcked)
+			dUp = safeDelta(s.BytesReceived, p.BytesReceived)
+			dRetrans = safeDelta(uint64(s.TotalRetrans), uint64(p.TotalRetrans))
+			dSegs = safeDelta(uint64(s.SegsOut), uint64(p.SegsOut))
+			dBusy = safeDelta(s.BusyTimeUs, p.BusyTimeUs)
+			dSndbuf = safeDelta(s.SndbufLimUs, p.SndbufLimUs)
+			dRwnd = safeDelta(s.RwndLimitedUs, p.RwndLimitedUs)
 		}
 
-		deliverySumBytesPerSec += s.DeliveryRate
+		agg.deltaDownBytes += dDown
+		agg.deltaUpBytes += dUp
+		agg.deltaRetrans += dRetrans
+		agg.deltaSegsOut += dSegs
+		agg.deltaBusyUs += dBusy
+		agg.deltaSndbufUs += dSndbuf
+		agg.deltaRwndUs += dRwnd
 
-		if s.RTTMicros > 0 {
-			ms := float64(s.RTTMicros) / 1000.0
-			rttSum += ms
-			rttCount++
-			agg.hasRTT = true
-			if s.MinRTTMicros > 0 {
-				minMs := float64(s.MinRTTMicros) / 1000.0
-				if minMs < agg.minRTTMs {
-					agg.minRTTMs = minMs
-				}
-			} else if ms < agg.minRTTMs {
-				agg.minRTTMs = ms
-			}
+		sockActive := (dDown+dUp) > 0 || dSegs > 0
+		if sockActive {
+			deliverySumBytesPerSec += s.DeliveryRate
+			addRTT(&activeRTT, s)
+		} else {
+			addRTT(&idleRTT, s)
 		}
-		if s.RTTVarMicros > 0 {
-			rttVarSum += float64(s.RTTVarMicros) / 1000.0
-			rttVarCount++
-			agg.hasRTTVar = true
-		}
+	}
+
+	chosenRTT := activeRTT
+	if chosenRTT.rttCount == 0 {
+		chosenRTT = idleRTT
 	}
 
 	if dtSec > 0 {
@@ -500,11 +526,14 @@ func aggregateSocketTick(curr []SocketMetrics, prev map[socketKey]SocketMetrics,
 		agg.upBps = float64(agg.deltaUpBytes) * 8.0 / dtSec
 	}
 	agg.deliveryBps = float64(deliverySumBytesPerSec) * 8.0
-	if rttCount > 0 {
-		agg.avgRTTMs = rttSum / float64(rttCount)
+	if chosenRTT.rttCount > 0 {
+		agg.hasRTT = true
+		agg.avgRTTMs = chosenRTT.rttSum / float64(chosenRTT.rttCount)
+		agg.minRTTMs = chosenRTT.minRTTMs
 	}
-	if rttVarCount > 0 {
-		agg.avgRTTVarMs = rttVarSum / float64(rttVarCount)
+	if chosenRTT.varCount > 0 {
+		agg.hasRTTVar = true
+		agg.avgRTTVarMs = chosenRTT.varSum / float64(chosenRTT.varCount)
 	}
 	if agg.deltaSegsOut > 0 {
 		agg.retransPct = clampPct(float64(agg.deltaRetrans) / float64(agg.deltaSegsOut) * 100.0)
