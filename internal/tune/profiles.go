@@ -9,6 +9,7 @@ type Profile struct {
 	Name        string    `json:"name"`
 	Description string    `json:"description"`
 	Settings    []Setting `json:"settings"`
+	Custom      bool      `json:"custom,omitempty"`
 }
 
 var profiles = []Profile{
@@ -121,14 +122,17 @@ var profiles = []Profile{
 }
 
 func Profiles() []Profile {
-	out := make([]Profile, len(profiles))
-	copy(out, profiles)
+	custom, _ := LoadCustomProfiles()
+	out := make([]Profile, 0, len(profiles)+len(custom))
+	out = append(out, profiles...)
+	out = append(out, custom...)
 	return out
 }
 
 func ProfileNames() []string {
-	out := make([]string, 0, len(profiles))
-	for _, profile := range profiles {
+	all := Profiles()
+	out := make([]string, 0, len(all))
+	for _, profile := range all {
 		out = append(out, profile.Name)
 	}
 	return out
@@ -138,6 +142,14 @@ func GetProfile(name string) (Profile, bool) {
 	for _, profile := range profiles {
 		if profile.Name == name {
 			return profile, true
+		}
+	}
+	custom, err := LoadCustomProfiles()
+	if err == nil {
+		for _, profile := range custom {
+			if profile.Name == name {
+				return profile, true
+			}
 		}
 	}
 	return Profile{}, false
