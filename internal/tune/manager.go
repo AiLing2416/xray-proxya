@@ -3,6 +3,7 @@ package tune
 import (
 	"errors"
 	"fmt"
+	"os/exec"
 	"slices"
 	"strings"
 	"time"
@@ -11,6 +12,7 @@ import (
 var (
 	readSysctlFn  = ReadSysctl
 	writeSysctlFn = WriteSysctl
+	modprobeFn    = func(name string) error { return exec.Command("modprobe", name).Run() }
 )
 
 type DiffEntry struct {
@@ -125,6 +127,11 @@ func ApplyProfile(profile Profile) (*RuntimeState, error) {
 			state.Entries = append(state.Entries, entry)
 			continue
 		}
+		if setting.Key == "net.ipv4.tcp_congestion_control" && target == "bbr" {
+			if reg := newModuleRegistryFn(); reg != nil && reg.Inspect("tcp_bbr").Status == ModuleStatusAvailable {
+				_ = modprobeFn("tcp_bbr")
+			}
+		}
 		if err := writeSysctlFn(setting.Key, target); err != nil {
 			if errors.Is(err, ErrUnsupported) {
 				entry.Status = "unsupported"
@@ -235,6 +242,10 @@ func ShowDataForKeys() ShowData {
 		"net.core.netdev_max_backlog",
 		"net.core.rmem_max",
 		"net.core.wmem_max",
+		"net.ipv4.tcp_rmem",
+		"net.ipv4.tcp_wmem",
+		"net.ipv4.tcp_notsent_lowat",
+		"net.ipv4.tcp_slow_start_after_idle",
 	}
 	values := make([]DiffEntry, 0, len(keys))
 	for _, key := range keys {
