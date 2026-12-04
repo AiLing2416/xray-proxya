@@ -45,12 +45,12 @@ var (
 var tuneAutoCmd = &cobra.Command{
 	Use:     "auto",
 	Aliases: []string{"smart", "wizard", "bench"},
-	Short:   "Run 3-stage intelligent route diagnosis, passive TCP_INFO monitoring, and safe runtime tuning",
+	Short:   "Run 3-stage intelligent route diagnosis, passive TCP/UDP monitoring, and safe runtime tuning",
 	Long: `Execute a 3-stage intelligent kernel tuning workflow:
   Stage 1: Local/nearest speedtest (machine exit ceiling via relayspeed)
   Stage 2: Cross-region international speedtest (curated Looking Glass + Ookla search with failover)
-  Stage 3: User-confirmed passive Linux kernel telemetry (INET_DIAG / TCP_INFO + SNMP) on Xray port(s)
-           with automatic idle-cooldown stop, route tier classification, candidate tuning,
+  Stage 3: User-confirmed passive Linux kernel telemetry (INET_DIAG / TCP_INFO + UDP/NIC fallback + SNMP)
+           on Xray port(s) with automatic idle-cooldown stop, route tier classification, candidate tuning,
            before/after comparison, and persistent custom profile saving.`,
 	Args: cobra.NoArgs,
 	RunE: runTuneAuto,
@@ -60,7 +60,7 @@ func init() {
 	f := tuneAutoCmd.Flags()
 	f.StringSliceVarP(&tuneAutoRegions, "region", "r", nil, "Stage 2 international regions (us-west, us-east, eu, ap-jp, ap-sg, or auto)")
 	f.StringSliceVar(&tuneAutoOoklaSearch, "ookla-search", nil, "Stage 2 Ookla city search terms (e.g. 'Los Angeles,Frankfurt')")
-	f.StringSliceVarP(&tuneAutoPorts, "port", "p", nil, "Override Xray TCP port(s) for Stage 3 passive monitoring")
+	f.StringSliceVarP(&tuneAutoPorts, "port", "p", nil, "Override Xray TCP port(s) for Stage 3 passive monitoring (UDP/NIC fallback stays enabled)")
 	f.DurationVar(&tuneAutoCooldown, "cooldown", 4*time.Second, "Stage 3 idle cooldown before automatically stopping monitor")
 	f.IntVar(&tuneAutoDuration, "duration", 6, "Per-test duration in seconds for Stage 1 and Stage 2")
 	f.DurationVar(&tuneAutoWaitTimeout, "wait-timeout", 120*time.Second, "Stage 3 maximum wait for initial proxy traffic")
@@ -151,21 +151,21 @@ func runTuneAuto(cmd *cobra.Command, args []string) error {
 	}
 
 	// ── Stage 3: User-Confirmed Passive Kernel Monitoring ───────────────────
-	var ports []uint16
+	var tcpPorts, udpPorts []uint16
 	if !tuneAutoSkipStage3 {
 		var err error
-		ports, err = resolveMonitorPorts(tuneAutoPorts)
+		tcpPorts, udpPorts, err = resolveMonitorPorts(tuneAutoPorts)
 		if err != nil {
 			return err
 		}
 
 		runS3 := true
 		if !tuneAutoJSON {
-			fmt.Fprintf(out, "\n%s\n", ui.Cyan("▶ Stage 3/3: Passive Linux Kernel Telemetry (INET_DIAG / TCP_INFO)", colorEnabled))
-			portDesc := formatPortList(ports)
+			fmt.Fprintf(out, "\n%s\n", ui.Cyan("▶ Stage 3/3: Passive Linux Kernel Telemetry (INET_DIAG / TCP_INFO + UDP/NIC)", colorEnabled))
+			portDesc := formatMonitorPorts(tcpPorts, udpPorts)
 			fmt.Fprintln(out, ui.Callout(
 				"Stage 3 Ready — Run a Speedtest Through Your Proxy",
-				fmt.Sprintf("Monitored Xray TCP port(s): %s", portDesc),
+				fmt.Sprintf("Monitored Xray port(s): %s", portDesc),
 				fmt.Sprintf("Auto-stop cooldown: %s of idle traffic after active ramp-up", tuneAutoCooldown),
 				"After pressing Enter, run any speedtest (fast.com / speedtest.net / cloudflare)",
 				"via your proxy client. Monitoring stops automatically once traffic finishes.",
@@ -183,7 +183,7 @@ func runTuneAuto(cmd *cobra.Command, args []string) error {
 		}
 
 		if runS3 {
-			summary, err := executeStage3Monitor(ctx, ports, tuneAutoCooldown, tuneAutoWaitTimeout, out, isTTY, !tuneAutoJSON)
+			summary, err := executeStage3Monitor(ctx, tcpPorts, udpPorts, tuneAutoCooldown, tuneAutoWaitTimeout, out, isTTY, !tuneAutoJSON)
 			if err != nil {
 				if !tuneAutoJSON {
 					fmt.Fprintln(out, ui.Warning(fmt.Sprintf("Stage 3 monitor failed: %v", err)))
@@ -254,7 +254,7 @@ func runTuneAuto(cmd *cobra.Command, args []string) error {
 	}
 
 	// ── Interactive Apply / Re-Test Comparison / Save / Rollback Loop ───────
-	return runInteractiveTuneLoop(ctx, reader, out, colorEnabled, isTTY, diag, candidates, baselineS3, ports)
+	return runInteractiveTuneLoop(ctx, reader, out, colorEnabled, isTTY, diag, candidates, baselineS3, tcpPorts, udpPorts)
 }
 
 func runStage1Local(ctx context.Context, dur int, out io.Writer, verbose bool) (*tune.Stage1Summary, string, error) {
@@ -459,7 +459,8 @@ func runStage2Intl(
 
 func executeStage3Monitor(
 	ctx context.Context,
-	ports []uint16,
+	tcpPorts []uint16,
+	udpPorts []uint16,
 	cooldown time.Duration,
 	waitTimeout time.Duration,
 	out io.Writer,
@@ -467,31 +468,22 @@ func executeStage3Monitor(
 	verbose bool,
 ) (*tune.MonitorSummary, error) {
 	cfg := tune.MonitorConfig{
-		Ports:             ports,
+		Ports:             tcpPorts,
+		UDPPorts:          udpPorts,
 		SampleInterval:    time.Second,
 		CooldownDuration:  cooldown,
 		WaitTimeout:       waitTimeout,
 		MaxActiveDuration: 120 * time.Second,
 	}
 
+	portDesc := formatMonitorPorts(tcpPorts, udpPorts)
 	var lastPrintedLine bool
 	onTick := func(tick tune.MonitorTick) {
 		if !verbose {
 			return
 		}
-		var line string
-		switch tick.State {
-		case tune.MonitorStateWaiting:
-			line = fmt.Sprintf("  ⏳ Waiting for proxy traffic on %s... (%ds elapsed, %d socket(s))",
-				formatPortList(ports), int(tick.Elapsed.Seconds()), tick.ActiveSockets)
-		case tune.MonitorStateActive:
-			line = fmt.Sprintf("  📡 Active [%d sock]: ↓ %s | ↑ %s | RTT %.1fms | Retrans %.2f%% | SndBufLim %.1f%%",
-				tick.ActiveSockets, formatMbps(tick.DownBps), formatMbps(tick.UpBps),
-				tick.AvgRTTMs, tick.RetransRatePct, tick.SndbufLimitedPct)
-		case tune.MonitorStateCooldown:
-			line = fmt.Sprintf("  ⏸  Traffic idle — stopping in %ds... (↓ %s | ↑ %s)",
-				int(math.Ceil(tick.CooldownRem.Seconds())), formatMbps(tick.DownBps), formatMbps(tick.UpBps))
-		default:
+		line := formatStage3TickLine(tick, portDesc)
+		if line == "" {
 			return
 		}
 		if isTTY {
@@ -509,6 +501,35 @@ func executeStage3Monitor(
 	return summary, err
 }
 
+func formatStage3TickLine(tick tune.MonitorTick, portDesc string) string {
+	switch tick.State {
+	case tune.MonitorStateWaiting:
+		return fmt.Sprintf("  ⏳ Waiting for proxy traffic on %s... (%ds elapsed, %d TCP sock)",
+			portDesc, int(tick.Elapsed.Seconds()), tick.ActiveSockets)
+	case tune.MonitorStateActive:
+		trLabel := formatTransportLabel(tick.Transport)
+		if trLabel == "-" {
+			trLabel = "TCP"
+		}
+		if tick.Transport == "udp/nic" {
+			return fmt.Sprintf("  📡 Active [%s]: ↓ %s | ↑ %s | UDP %d pkt/s (NIC telemetry)",
+				trLabel, formatMbps(tick.DownBps), formatMbps(tick.UpBps), tick.UDPPackets)
+		}
+		return fmt.Sprintf("  📡 Active [%s | %d sock]: ↓ %s | ↑ %s | RTT %.1fms | Retrans %.2f%% | SndBufLim %.1f%%",
+			trLabel, tick.ActiveSockets, formatMbps(tick.DownBps), formatMbps(tick.UpBps),
+			tick.AvgRTTMs, tick.RetransRatePct, tick.SndbufLimitedPct)
+	case tune.MonitorStateCooldown:
+		if trLabel := formatTransportLabel(tick.Transport); trLabel != "-" {
+			return fmt.Sprintf("  ⏸  Traffic idle [%s] — stopping in %ds... (↓ %s | ↑ %s)",
+				trLabel, int(math.Ceil(tick.CooldownRem.Seconds())), formatMbps(tick.DownBps), formatMbps(tick.UpBps))
+		}
+		return fmt.Sprintf("  ⏸  Traffic idle — stopping in %ds... (↓ %s | ↑ %s)",
+			int(math.Ceil(tick.CooldownRem.Seconds())), formatMbps(tick.DownBps), formatMbps(tick.UpBps))
+	default:
+		return ""
+	}
+}
+
 func runInteractiveTuneLoop(
 	ctx context.Context,
 	reader *bufio.Reader,
@@ -518,7 +539,8 @@ func runInteractiveTuneLoop(
 	diag tune.Diagnosis,
 	candidates []tune.TuneCandidate,
 	baselineS3 *tune.Stage3Metrics,
-	ports []uint16,
+	tcpPorts []uint16,
+	udpPorts []uint16,
 ) error {
 	var appliedCandidate *tune.TuneCandidate
 	var appliedOnce bool
@@ -602,11 +624,11 @@ func runInteractiveTuneLoop(
 			}
 			reAns := strings.ToLower(strings.TrimSpace(reLine))
 			if reAns == "" || reAns == "y" || reAns == "yes" {
-				if len(ports) == 0 {
-					ports, _ = resolveMonitorPorts(tuneAutoPorts)
+				if len(tcpPorts) == 0 && len(udpPorts) == 0 {
+					tcpPorts, udpPorts, _ = resolveMonitorPorts(tuneAutoPorts)
 				}
 				fmt.Fprintf(out, "\n%s\n", ui.Cyan("▶ Re-running Stage 3 passive monitoring — start your proxy speedtest now...", colorEnabled))
-				afterSum, monErr := executeStage3Monitor(ctx, ports, tuneAutoCooldown, tuneAutoWaitTimeout, out, isTTY, true)
+				afterSum, monErr := executeStage3Monitor(ctx, tcpPorts, udpPorts, tuneAutoCooldown, tuneAutoWaitTimeout, out, isTTY, true)
 				if monErr != nil {
 					fmt.Fprintln(out, ui.Warning(fmt.Sprintf("Stage 3 re-test failed: %v", monErr)))
 				} else if afterSum != nil {
@@ -723,20 +745,31 @@ func countEntryStatuses(entries []tune.RuntimeEntry) (applied, ok, failed int) {
 	return applied, ok, failed
 }
 
-// discoverXrayTCPPorts returns active external Xray TCP listening ports from
-// UserConfig.Presets, explicitly excluding loopback helper ports (api,
-// test-socks, pathd-socks, dns-in, sub, skin) and UDP-only presets (hysteria2).
-func discoverXrayTCPPorts() []uint16 {
+// discoverXrayPorts returns active external Xray TCP and UDP listening ports
+// from UserConfig.Presets, explicitly excluding loopback/helper ports (api,
+// test-socks, sub, guest-sub, skin).
+func discoverXrayPorts() (tcpPorts []uint16, udpPorts []uint16) {
 	cfg, err := config.LoadConfig()
 	if err != nil || cfg == nil {
-		return nil
+		return nil, nil
 	}
-	return discoverXrayTCPPortsFromConfig(cfg)
+	return discoverXrayPortsFromConfig(cfg)
+}
+
+// discoverXrayTCPPorts returns active external Xray TCP listening ports.
+func discoverXrayTCPPorts() []uint16 {
+	tcpPorts, _ := discoverXrayPorts()
+	return tcpPorts
 }
 
 func discoverXrayTCPPortsFromConfig(cfg *config.UserConfig) []uint16 {
+	tcpPorts, _ := discoverXrayPortsFromConfig(cfg)
+	return tcpPorts
+}
+
+func discoverXrayPortsFromConfig(cfg *config.UserConfig) (tcpPorts []uint16, udpPorts []uint16) {
 	if cfg == nil {
-		return nil
+		return nil, nil
 	}
 	excluded := map[int]bool{
 		cfg.APIInbound:   true,
@@ -745,33 +778,40 @@ func discoverXrayTCPPortsFromConfig(cfg *config.UserConfig) []uint16 {
 		cfg.GuestSubPort: true,
 		cfg.SkinPort:     true,
 	}
-	seen := make(map[uint16]bool)
-	var ports []uint16
+	seenTCP := make(map[uint16]bool)
+	seenUDP := make(map[uint16]bool)
 	for _, m := range cfg.Presets {
 		if !m.Enabled || m.Port <= 0 || m.Port > 65535 {
-			continue
-		}
-		if m.Mode == config.ModeHysteria2 {
 			continue
 		}
 		if excluded[m.Port] {
 			continue
 		}
 		p := uint16(m.Port)
-		if !seen[p] {
-			seen[p] = true
-			ports = append(ports, p)
+		if m.Mode == config.ModeHysteria2 {
+			if !seenUDP[p] {
+				seenUDP[p] = true
+				udpPorts = append(udpPorts, p)
+			}
+			continue
+		}
+		if !seenTCP[p] {
+			seenTCP[p] = true
+			tcpPorts = append(tcpPorts, p)
 		}
 	}
-	sort.Slice(ports, func(i, j int) bool { return ports[i] < ports[j] })
-	return ports
+	sort.Slice(tcpPorts, func(i, j int) bool { return tcpPorts[i] < tcpPorts[j] })
+	sort.Slice(udpPorts, func(i, j int) bool { return udpPorts[i] < udpPorts[j] })
+	return tcpPorts, udpPorts
 }
 
-func resolveMonitorPorts(portArgs []string) ([]uint16, error) {
+func resolveMonitorPorts(portArgs []string) ([]uint16, []uint16, error) {
 	if len(portArgs) > 0 {
-		return parsePortList(portArgs)
+		ports, err := parsePortList(portArgs)
+		return ports, nil, err
 	}
-	return discoverXrayTCPPorts(), nil
+	tcpPorts, udpPorts := discoverXrayPorts()
+	return tcpPorts, udpPorts, nil
 }
 
 func parsePortList(args []string) ([]uint16, error) {
@@ -840,6 +880,7 @@ func monitorSummaryToStage3Metrics(s *tune.MonitorSummary) *tune.Stage3Metrics {
 		return nil
 	}
 	return &tune.Stage3Metrics{
+		Transport:        s.Transport,
 		AvgDownBps:       s.AvgDownBps,
 		PeakDownBps:      s.PeakDownBps,
 		AvgUpBps:         s.AvgUpBps,
@@ -957,15 +998,24 @@ func renderStage3Table(title string, s *tune.MonitorSummary, colorEnabled bool) 
 	t.SetStyle(ui.StyleRounded)
 	t.SetAlignments(ui.AlignLeft, ui.AlignRight)
 
-	t.AddRow("Monitored Port(s)", formatPortList(s.Ports))
+	t.AddRow("Monitored Port(s)", formatMonitorPorts(s.Ports, s.UDPPorts))
+	t.AddRow("Active Transport", formatTransportLabel(s.Transport))
 	t.AddRow("Active Duration / Peak Sockets", fmt.Sprintf("%s / %d", s.ActiveDuration.Round(100*time.Millisecond), s.PeakSockets))
 	t.AddRow("Download (Avg / Peak)", fmt.Sprintf("%s / %s", formatMbps(s.AvgDownBps), formatMbps(s.PeakDownBps)))
 	t.AddRow("Upload (Avg / Peak)", fmt.Sprintf("%s / %s", formatMbps(s.AvgUpBps), formatMbps(s.PeakUpBps)))
+	if s.UDPPackets > 0 || s.Transport == "udp/nic" {
+		t.AddRow("UDP Datagrams", strconv.FormatUint(s.UDPPackets, 10))
+	}
 	t.AddRow("Kernel Delivery Rate", formatMbps(s.DeliveryRateBps))
 	t.AddRow("RTT (Min / Avg / P95)", fmt.Sprintf("%s / %s / %s", formatMs(s.MinRTTMs), formatMs(s.AvgRTTMs), formatMs(s.P95RTTMs)))
 	t.AddRow("Jitter (RTTVar)", formatMs(s.JitterMs))
-	t.AddRow("Retrans Rate (Socket / SNMP)", fmt.Sprintf("%.2f%% / %.2f%%", s.RetransRatePct, s.SNMPRetransRatePct))
-	t.AddRow("sndbuf_limited / rwnd_limited", fmt.Sprintf("%.1f%% / %.1f%%", s.SndbufLimitedPct, s.RwndLimitedPct))
+	if s.Transport == "udp/nic" {
+		t.AddRow("Retrans Rate (Socket / SNMP)", "-")
+		t.AddRow("sndbuf_limited / rwnd_limited", "-")
+	} else {
+		t.AddRow("Retrans Rate (Socket / SNMP)", fmt.Sprintf("%.2f%% / %.2f%%", s.RetransRatePct, s.SNMPRetransRatePct))
+		t.AddRow("sndbuf_limited / rwnd_limited", fmt.Sprintf("%.1f%% / %.1f%%", s.SndbufLimitedPct, s.RwndLimitedPct))
+	}
 	t.AddRow("Stop Reason", s.StopReason)
 	return t.Render()
 }
@@ -1106,6 +1156,33 @@ func formatPortList(ports []uint16) string {
 		parts[i] = strconv.Itoa(int(p))
 	}
 	return "[" + strings.Join(parts, ", ") + "]"
+}
+
+func formatMonitorPorts(tcpPorts, udpPorts []uint16) string {
+	var parts []string
+	if len(tcpPorts) > 0 {
+		parts = append(parts, "TCP "+formatPortList(tcpPorts))
+	}
+	if len(udpPorts) > 0 {
+		parts = append(parts, "UDP "+formatPortList(udpPorts))
+	}
+	if len(parts) == 0 {
+		return "all non-loopback sockets (NIC fallback enabled)"
+	}
+	return strings.Join(parts, ", ") + " (NIC fallback enabled)"
+}
+
+func formatTransportLabel(transport string) string {
+	switch strings.ToLower(strings.TrimSpace(transport)) {
+	case "tcp":
+		return "TCP"
+	case "udp/nic":
+		return "UDP/NIC"
+	case "mixed":
+		return "MIXED"
+	default:
+		return "-"
+	}
 }
 
 func formatPctDelta(before, after float64, higherIsBetter bool, colorEnabled bool) string {

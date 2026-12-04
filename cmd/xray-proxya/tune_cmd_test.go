@@ -34,6 +34,100 @@ func TestDiscoverXrayTCPPortsFromConfig(t *testing.T) {
 	}
 }
 
+func TestDiscoverXrayPortsFromConfig(t *testing.T) {
+	cfg := &config.UserConfig{
+		APIInbound:   10085,
+		TestInbound:  10808,
+		SubPort:      8443,
+		GuestSubPort: 8444,
+		SkinPort:     8080,
+		Presets: []config.ModeInfo{
+			{Mode: config.ModeVLESSVision, Enabled: true, Port: 443},
+			{Mode: config.ModeHysteria2, Enabled: true, Port: 443},      // shared port with TCP
+			{Mode: config.ModeHysteria2, Enabled: true, Port: 8445},     // extra UDP port
+			{Mode: config.ModeHysteria2, Enabled: false, Port: 9443},    // disabled UDP
+			{Mode: config.ModeVLESSReality, Enabled: true, Port: 7701},
+			{Mode: config.ModeHysteria2, Enabled: true, Port: 8080},     // collides with SkinPort helper
+		},
+	}
+
+	gotTCP, gotUDP := discoverXrayPortsFromConfig(cfg)
+	wantTCP := []uint16{443, 7701}
+	wantUDP := []uint16{443, 8445}
+	if !slices.Equal(gotTCP, wantTCP) {
+		t.Fatalf("discoverXrayPortsFromConfig() TCP = %v, want %v", gotTCP, wantTCP)
+	}
+	if !slices.Equal(gotUDP, wantUDP) {
+		t.Fatalf("discoverXrayPortsFromConfig() UDP = %v, want %v", gotUDP, wantUDP)
+	}
+
+	hy2Only := &config.UserConfig{
+		Presets: []config.ModeInfo{
+			{Mode: config.ModeHysteria2, Enabled: true, Port: 443},
+		},
+	}
+	tcpOnly, udpOnly := discoverXrayPortsFromConfig(hy2Only)
+	if len(tcpOnly) != 0 || !slices.Equal(udpOnly, []uint16{443}) {
+		t.Fatalf("Hysteria2-only discovery = TCP %v UDP %v, want [] [443]", tcpOnly, udpOnly)
+	}
+
+	nilTCP, nilUDP := discoverXrayPortsFromConfig(nil)
+	if nilTCP != nil || nilUDP != nil {
+		t.Fatalf("nil config discovery = TCP %v UDP %v, want nil nil", nilTCP, nilUDP)
+	}
+}
+
+func TestFormatMonitorPortsAndTickLine(t *testing.T) {
+	if got := formatMonitorPorts([]uint16{443}, []uint16{443}); got != "TCP [443], UDP [443] (NIC fallback enabled)" {
+		t.Fatalf("formatMonitorPorts dual = %q", got)
+	}
+	if got := formatMonitorPorts([]uint16{443, 7701}, nil); got != "TCP [443, 7701] (NIC fallback enabled)" {
+		t.Fatalf("formatMonitorPorts tcp-only = %q", got)
+	}
+	if got := formatMonitorPorts(nil, []uint16{443}); got != "UDP [443] (NIC fallback enabled)" {
+		t.Fatalf("formatMonitorPorts udp-only = %q", got)
+	}
+	if got := formatMonitorPorts(nil, nil); got != "all non-loopback sockets (NIC fallback enabled)" {
+		t.Fatalf("formatMonitorPorts empty = %q", got)
+	}
+
+	tcpTick := formatStage3TickLine(tune.MonitorTick{
+		State:            tune.MonitorStateActive,
+		Transport:        "tcp",
+		ActiveSockets:    2,
+		DownBps:          150_000_000,
+		UpBps:            20_000_000,
+		AvgRTTMs:         120.5,
+		RetransRatePct:   0.25,
+		SndbufLimitedPct: 12.0,
+	}, "TCP [443], UDP [443] (NIC fallback enabled)")
+	if !strings.Contains(tcpTick, "[TCP | 2 sock]") || !strings.Contains(tcpTick, "RTT 120.5ms") {
+		t.Fatalf("unexpected TCP tick line: %q", tcpTick)
+	}
+
+	udpTick := formatStage3TickLine(tune.MonitorTick{
+		State:      tune.MonitorStateActive,
+		Transport:  "udp/nic",
+		DownBps:    220_000_000,
+		UpBps:      18_000_000,
+		UDPPackets: 14500,
+	}, "TCP [443], UDP [443] (NIC fallback enabled)")
+	if !strings.Contains(udpTick, "[UDP/NIC]") || !strings.Contains(udpTick, "UDP 14500 pkt/s") {
+		t.Fatalf("unexpected UDP/NIC tick line: %q", udpTick)
+	}
+
+	coolTick := formatStage3TickLine(tune.MonitorTick{
+		State:       tune.MonitorStateCooldown,
+		Transport:   "udp/nic",
+		CooldownRem: 2 * time.Second,
+		DownBps:     100_000,
+		UpBps:       50_000,
+	}, "UDP [443] (NIC fallback enabled)")
+	if !strings.Contains(coolTick, "[UDP/NIC]") || !strings.Contains(coolTick, "stopping in 2s") {
+		t.Fatalf("unexpected cooldown tick line: %q", coolTick)
+	}
+}
+
 func TestParsePortList(t *testing.T) {
 	got, err := parsePortList([]string{"7701, 443", "443", "8443"})
 	if err != nil {
@@ -80,6 +174,7 @@ func TestMonitorSummaryToStage3Metrics(t *testing.T) {
 		t.Fatalf("expected nil for nil summary")
 	}
 	sum := &tune.MonitorSummary{
+		Transport:        "udp/nic",
 		AvgDownBps:       220_000_000,
 		PeakDownBps:      310_000_000,
 		AvgUpBps:         40_000_000,
@@ -94,7 +189,7 @@ func TestMonitorSummaryToStage3Metrics(t *testing.T) {
 		RwndLimitedPct:   1.2,
 	}
 	m := monitorSummaryToStage3Metrics(sum)
-	if m.AvgDownBps != sum.AvgDownBps || m.SndbufLimitedPct != sum.SndbufLimitedPct || m.P95RTTMs != sum.P95RTTMs {
+	if m.Transport != "udp/nic" || m.AvgDownBps != sum.AvgDownBps || m.SndbufLimitedPct != sum.SndbufLimitedPct || m.P95RTTMs != sum.P95RTTMs {
 		t.Fatalf("monitorSummaryToStage3Metrics mismatch: %+v", m)
 	}
 }
@@ -137,6 +232,8 @@ func TestUnicodeTableRenderers(t *testing.T) {
 
 	s3Sum := &tune.MonitorSummary{
 		Ports:            []uint16{443},
+		UDPPorts:         []uint16{443},
+		Transport:        "tcp",
 		ActiveDuration:   12 * time.Second,
 		PeakSockets:      4,
 		AvgDownBps:       180_000_000,
@@ -151,8 +248,25 @@ func TestUnicodeTableRenderers(t *testing.T) {
 		StopReason:       "cooldown",
 	}
 	tbl3 := renderStage3Table("Stage 3", s3Sum, false)
-	if !strings.Contains(tbl3, "╭") || !strings.Contains(tbl3, "180.0 Mbps") || !strings.Contains(tbl3, "28.0%") {
+	if !strings.Contains(tbl3, "╭") || !strings.Contains(tbl3, "TCP [443], UDP [443]") || !strings.Contains(tbl3, "Active Transport") || !strings.Contains(tbl3, "180.0 Mbps") || !strings.Contains(tbl3, "28.0%") {
 		t.Fatalf("unexpected Stage 3 table:\n%s", tbl3)
+	}
+
+	s3UDPSum := &tune.MonitorSummary{
+		Ports:          []uint16{443},
+		UDPPorts:       []uint16{443},
+		Transport:      "udp/nic",
+		UDPPackets:     42000,
+		ActiveDuration: 10 * time.Second,
+		AvgDownBps:     210_000_000,
+		PeakDownBps:    260_000_000,
+		AvgUpBps:       35_000_000,
+		PeakUpBps:      45_000_000,
+		StopReason:     "cooldown",
+	}
+	tbl3UDP := renderStage3Table("Stage 3 UDP", s3UDPSum, false)
+	if !strings.Contains(tbl3UDP, "UDP/NIC") || !strings.Contains(tbl3UDP, "UDP Datagrams") || !strings.Contains(tbl3UDP, "42000") || !strings.Contains(tbl3UDP, "210.0 Mbps") {
+		t.Fatalf("unexpected Stage 3 UDP table:\n%s", tbl3UDP)
 	}
 
 	caps := tune.HostCapabilities{
