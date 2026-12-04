@@ -75,16 +75,37 @@ var tuneShowCmd = &cobra.Command{
 var tuneProfilesCmd = &cobra.Command{
 	Use:     "profiles",
 	Aliases: []string{"list", "ls"},
-	Short:   "List available kernel tuning profiles",
+	Short:   "List available kernel tuning profiles (built-in and saved custom)",
 	Args:    cobra.NoArgs,
 	Run: func(cmd *cobra.Command, args []string) {
-		t := ui.NewTable("PROFILE", "DESCRIPTION")
+		colorEnabled := ui.IsColorEnabled()
+		t := ui.NewTable("PROFILE", "SOURCE", "DESCRIPTION")
+		t.SetAlignment(1, ui.AlignCenter)
 		for _, profile := range tune.Profiles() {
-			t.AddRow(profile.Name, profile.Description)
+			source := ui.Gray("built-in", colorEnabled)
+			if profile.Custom {
+				source = ui.Cyan("custom", colorEnabled)
+			}
+			t.AddRow(profile.Name, source, profile.Description)
 		}
 		fmt.Println()
 		fmt.Print(t.Render())
 		fmt.Println()
+	},
+}
+
+var tuneDeleteCmd = &cobra.Command{
+	Use:     "delete <profile>",
+	Aliases: []string{"rm", "remove"},
+	Short:   "Delete a saved custom tuning profile",
+	Args:    cobra.ExactArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		name := args[0]
+		if err := tune.DeleteCustomProfile(name); err != nil {
+			return err
+		}
+		fmt.Println(ui.Success(fmt.Sprintf("Deleted custom profile '%s'.", name)))
+		return nil
 	},
 }
 
@@ -245,10 +266,23 @@ func init() {
 		return tune.ProfileNames(), cobra.ShellCompDirectiveNoFileComp
 	}
 
+	customProfileCompletion := func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+		customs, err := tune.LoadCustomProfiles()
+		if err != nil {
+			return nil, cobra.ShellCompDirectiveNoFileComp
+		}
+		names := make([]string, 0, len(customs))
+		for _, p := range customs {
+			names = append(names, p.Name)
+		}
+		return names, cobra.ShellCompDirectiveNoFileComp
+	}
+
 	tuneDiffCmd.ValidArgsFunction = profileCompletion
 	tuneUseCmd.ValidArgsFunction = profileCompletion
 	tuneVerifyCmd.ValidArgsFunction = profileCompletion
+	tuneDeleteCmd.ValidArgsFunction = customProfileCompletion
 
-	tuneCmd.AddCommand(tuneShowCmd, tuneProfilesCmd, tuneDiffCmd, tuneUseCmd, tuneVerifyCmd, tuneRollbackCmd)
+	tuneCmd.AddCommand(tuneShowCmd, tuneProfilesCmd, tuneDiffCmd, tuneUseCmd, tuneVerifyCmd, tuneRollbackCmd, tuneDeleteCmd, tuneAutoCmd)
 	rootCmd.AddCommand(tuneCmd)
 }
