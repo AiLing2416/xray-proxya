@@ -73,6 +73,7 @@ const (
 // MonitorConfig configures the Stage 3 passive traffic monitor.
 type MonitorConfig struct {
 	Ports              []uint16
+	UDPPorts           []uint16
 	SampleInterval     time.Duration
 	ActiveThresholdBps float64
 	IdleThresholdBps   float64
@@ -121,6 +122,7 @@ type MonitorTick struct {
 // MonitorSummary holds aggregated Stage 3 passive telemetry results.
 type MonitorSummary struct {
 	Ports              []uint16      `json:"ports"`
+	UDPPorts           []uint16      `json:"udp_ports,omitempty"`
 	ActiveDuration     time.Duration `json:"active_duration"`
 	PeakSockets        int           `json:"peak_sockets"`
 	TotalDownBytes     uint64        `json:"total_down_bytes"`
@@ -185,16 +187,22 @@ func runPassiveMonitor(ctx context.Context, cfg MonitorConfig, onTick func(Monit
 	cfg = cfg.withDefaults()
 
 	summary := &MonitorSummary{
-		Ports: append([]uint16(nil), cfg.Ports...),
+		Ports:    append([]uint16(nil), cfg.Ports...),
+		UDPPorts: append([]uint16(nil), cfg.UDPPorts...),
 	}
+
+	skipTCPQuery := len(cfg.Ports) == 0 && len(cfg.UDPPorts) > 0
 
 	// Capture baseline socket counters so pre-existing connections don't cause
 	// a spike on the first tick.
-	baselineSockets, err := deps.querySockets(cfg.Ports)
-	if err != nil {
-		return nil, err
+	var prevSockets map[socketKey]SocketMetrics
+	if !skipTCPQuery {
+		baselineSockets, err := deps.querySockets(cfg.Ports)
+		if err != nil {
+			return nil, err
+		}
+		prevSockets = indexSockets(baselineSockets)
 	}
-	prevSockets := indexSockets(baselineSockets)
 
 	var snmpStart SNMPTcpStats
 	var hasSNMPStart bool
@@ -293,7 +301,7 @@ func runPassiveMonitor(ctx context.Context, cfg MonitorConfig, onTick func(Monit
 			summary.SndbufLimitedPct = clampPct(float64(totalSndbufLimUs) / float64(totalBusyUs) * 100.0)
 			summary.RwndLimitedPct = clampPct(float64(totalRwndLimUs) / float64(totalBusyUs) * 100.0)
 		}
-		if hasSNMPStart {
+		if hasSNMPStart && sawTCP {
 			if snmpEnd, err := deps.readSNMP(); err == nil {
 				dOut := safeDelta(snmpEnd.OutSegs, snmpStart.OutSegs)
 				dRetrans := safeDelta(snmpEnd.RetransSegs, snmpStart.RetransSegs)
@@ -326,14 +334,18 @@ func runPassiveMonitor(ctx context.Context, cfg MonitorConfig, onTick func(Monit
 			lastTickTime = now
 			dtSec := dt.Seconds()
 
-			currList, err := deps.querySockets(cfg.Ports)
-			if err != nil {
-				return finalize("error"), err
+			var currList []SocketMetrics
+			var tickAgg tickAggregate
+			if !skipTCPQuery {
+				var err error
+				currList, err = deps.querySockets(cfg.Ports)
+				if err != nil {
+					return finalize("error"), err
+				}
+				currMap := indexSockets(currList)
+				tickAgg = aggregateSocketTick(currList, prevSockets, dtSec)
+				prevSockets = currMap
 			}
-			currMap := indexSockets(currList)
-
-			tickAgg := aggregateSocketTick(currList, prevSockets, dtSec)
-			prevSockets = currMap
 
 			var hasNIC bool
 			var nicDeltaTx, nicDeltaRx uint64
@@ -371,6 +383,23 @@ func runPassiveMonitor(ctx context.Context, cfg MonitorConfig, onTick func(Monit
 			tickAgg.deltaUpBytes = effUpBytes
 			tickAgg.downBps = effDownBps
 			tickAgg.upBps = effUpBps
+			if tickTransport == "udp/nic" {
+				// Prevent idle TCP sockets from poisoning RTT/retrans/delivery metrics
+				// when this tick is attributed to UDP/NIC traffic.
+				tickAgg.hasRTT = false
+				tickAgg.hasRTTVar = false
+				tickAgg.avgRTTMs = 0
+				tickAgg.minRTTMs = 0
+				tickAgg.avgRTTVarMs = 0
+				tickAgg.deliveryBps = 0
+				tickAgg.deltaRetrans = 0
+				tickAgg.deltaSegsOut = 0
+				tickAgg.deltaBusyUs = 0
+				tickAgg.deltaSndbufUs = 0
+				tickAgg.deltaRwndUs = 0
+				tickAgg.retransPct = 0
+				tickAgg.sndbufPct = 0
+			}
 
 			recordTick := func() {
 				switch tickTransport {
@@ -711,14 +740,6 @@ func resolveTickChannel(
 	nicActivityBps := math.Max(nicDownBps, nicUpBps)
 
 	if tcpTotalBps >= cfg.ActiveThresholdBps {
-		if hasNIC && udpDeltaPkts > 0 && nicActivityBps >= tcpTotalBps+cfg.ActiveThresholdBps {
-			return maxUint64(tcpAgg.deltaDownBytes, nicDeltaTx),
-				maxUint64(tcpAgg.deltaUpBytes, nicDeltaRx),
-				math.Max(tcpAgg.downBps, nicDownBps),
-				math.Max(tcpAgg.upBps, nicUpBps),
-				math.Max(tcpTotalBps, nicActivityBps),
-				"mixed"
-		}
 		return tcpAgg.deltaDownBytes, tcpAgg.deltaUpBytes, tcpAgg.downBps, tcpAgg.upBps, tcpTotalBps, "tcp"
 	}
 
@@ -756,7 +777,10 @@ func isExcludedNetDev(iface string) bool {
 	if iface == "" || iface == "lo" {
 		return true
 	}
-	for _, prefix := range []string{"docker", "veth", "virbr", "br-", "vnet"} {
+	for _, prefix := range []string{
+		"docker", "veth", "virbr", "br-", "vnet",
+		"tun", "tap", "proxya", "ifb", "wg", "tailscale", "dummy", "cni", "flannel", "cali",
+	} {
 		if strings.HasPrefix(iface, prefix) {
 			return true
 		}
@@ -822,6 +846,37 @@ func parseSNMPUdpStats(r io.Reader) (SNMPUdpStats, error) {
 		InDatagrams:  vals["InDatagrams"],
 		OutDatagrams: vals["OutDatagrams"],
 	}, nil
+}
+
+func parseSNMP6UdpStats(r io.Reader) (SNMPUdpStats, error) {
+	scanner := bufio.NewScanner(r)
+	var stats SNMPUdpStats
+	var matched bool
+	for scanner.Scan() {
+		fields := strings.Fields(scanner.Text())
+		if len(fields) < 2 {
+			continue
+		}
+		switch fields[0] {
+		case "Udp6InDatagrams":
+			if v, err := strconv.ParseUint(fields[1], 10, 64); err == nil {
+				stats.InDatagrams = v
+				matched = true
+			}
+		case "Udp6OutDatagrams":
+			if v, err := strconv.ParseUint(fields[1], 10, 64); err == nil {
+				stats.OutDatagrams = v
+				matched = true
+			}
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return SNMPUdpStats{}, err
+	}
+	if !matched {
+		return SNMPUdpStats{}, errors.New("snmp6 Udp6 counters not found")
+	}
+	return stats, nil
 }
 
 func parseSNMPSection(r io.Reader, prefix string) (map[string]uint64, error) {

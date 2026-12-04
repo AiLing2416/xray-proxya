@@ -68,6 +68,7 @@ type Stage2RegionSummary struct {
 
 // Stage3Metrics captures passive kernel TCP_INFO + throughput aggregates.
 type Stage3Metrics struct {
+	Transport        string  `json:"transport,omitempty"`
 	AvgDownBps       float64 `json:"avg_down_bps"`
 	PeakDownBps      float64 `json:"peak_down_bps"`
 	AvgUpBps         float64 `json:"avg_up_bps"`

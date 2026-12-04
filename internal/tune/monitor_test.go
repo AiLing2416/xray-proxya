@@ -530,18 +530,36 @@ func TestParseNetDevStatsAndSNMPUdpStats(t *testing.T) {
     lo: 99999999 1000    0    0    0     0          0         0 99999999 1000    0    0    0     0       0          0
   eth0:1000000 500    0    0    0     0          0         0 2000000 600    0    0    0     0       0          0
   ens3:  500000  200    0    0    0     0          0         0  700000  300    0    0    0     0       0          0
+venet0:  100000   50    0    0    0     0          0         0  200000   60    0    0    0     0       0          0
 docker0: 111111   10    0    0    0     0          0         0  222222   20    0    0    0     0       0          0
 vethabc: 333333   30    0    0    0     0          0         0  444444   40    0    0    0     0       0          0
 virbr0:  555555   50    0    0    0     0          0         0  666666   60    0    0    0     0       0          0
 br-1234: 777777   70    0    0    0     0          0         0  888888   80    0    0    0     0       0          0
  vnet0:  999999   90    0    0    0     0          0         0  111111   11    0    0    0     0       0          0
+  tun0:  111111   10    0    0    0     0          0         0  111111   10    0    0    0     0       0          0
+proxya-tun: 222222 20 0    0    0     0          0         0  222222   20    0    0    0     0       0          0
+   wg0:  333333   30    0    0    0     0          0         0  333333   30    0    0    0     0       0          0
+  ifb0:  444444   40    0    0    0     0          0         0  444444   40    0    0    0     0       0          0
+tailscale0: 555555 50 0    0    0     0          0         0  555555   50    0    0    0     0       0          0
 `
 	nd, err := parseNetDevStats(strings.NewReader(netDevSample))
 	if err != nil {
 		t.Fatalf("parseNetDevStats failed: %v", err)
 	}
-	if nd.RxBytes != 1_500_000 || nd.TxBytes != 2_700_000 {
-		t.Fatalf("unexpected NetDevStats: %+v (want Rx=1500000, Tx=2700000)", nd)
+	if nd.RxBytes != 1_600_000 || nd.TxBytes != 2_900_000 {
+		t.Fatalf("unexpected NetDevStats: %+v (want Rx=1600000, Tx=2900000)", nd)
+	}
+
+	const snmp6Sample = `Ip6InReceives 100
+Udp6InDatagrams 4200
+Udp6OutDatagrams 3800
+`
+	udp6, err := parseSNMP6UdpStats(strings.NewReader(snmp6Sample))
+	if err != nil {
+		t.Fatalf("parseSNMP6UdpStats failed: %v", err)
+	}
+	if udp6.InDatagrams != 4200 || udp6.OutDatagrams != 3800 {
+		t.Fatalf("unexpected SNMP6 UDP stats: %+v", udp6)
 	}
 
 	const snmpSample = `Ip: Forwarding DefaultTTL
@@ -767,5 +785,242 @@ func TestRunPassiveMonitor_MixedMode(t *testing.T) {
 	}
 	if summary.AvgRTTMs != 40.0 {
 		t.Fatalf("expected AvgRTTMs=40.0 from TCP sample, got %v", summary.AvgRTTMs)
+	}
+}
+
+func TestRunPassiveMonitor_UDPNIC_IgnoresIdleTCPRTT(t *testing.T) {
+	clk := newFakeClock()
+
+	// Idle established TCP/443 socket with 2ms RTT must NOT poison UDP/NIC Summary RTT or SNMP retrans.
+	idleTCP := []SocketMetrics{
+		{LocalPort: 443, RemoteIP: "10.0.0.5", RemotePort: 41000, State: 1, BytesAcked: 5000, RTTMicros: 2_000, MinRTTMicros: 2_000, DeliveryRate: 10_000_000},
+	}
+	netDevSnaps := []NetDevStats{
+		{RxBytes: 0, TxBytes: 0},
+		{RxBytes: 1_500_000, TxBytes: 1_500_000}, // 12 Mbps UDP/NIC
+		{RxBytes: 1_500_000, TxBytes: 1_500_000},
+		{RxBytes: 1_500_000, TxBytes: 1_500_000},
+	}
+	snmpSnaps := []SNMPTcpStats{
+		{OutSegs: 100, RetransSegs: 0},
+		{OutSegs: 120, RetransSegs: 2},
+		{OutSegs: 200, RetransSegs: 10}, // unrelated background TCP retrans
+	}
+
+	ndIdx, snmpIdx := 0, 0
+	deps := clk.depsWithNetDev(
+		func([]uint16) ([]SocketMetrics, error) { return idleTCP, nil },
+		func() (SNMPTcpStats, error) {
+			s := snmpSnaps[snmpIdx]
+			if snmpIdx < len(snmpSnaps)-1 {
+				snmpIdx++
+			}
+			return s, nil
+		},
+		func() (NetDevStats, error) {
+			s := netDevSnaps[ndIdx]
+			if ndIdx < len(netDevSnaps)-1 {
+				ndIdx++
+			}
+			return s, nil
+		},
+		func() (SNMPUdpStats, error) { return SNMPUdpStats{InDatagrams: 100, OutDatagrams: 100}, nil },
+	)
+
+	cfg := MonitorConfig{
+		Ports:              []uint16{443},
+		SampleInterval:     time.Second,
+		ActiveThresholdBps: 500_000,
+		IdleThresholdBps:   200_000,
+		CooldownDuration:   2 * time.Second,
+		WaitTimeout:        10 * time.Second,
+	}
+
+	doneCh := make(chan struct{})
+	var summary *MonitorSummary
+	var runErr error
+	go func() {
+		defer close(doneCh)
+		summary, runErr = runPassiveMonitor(context.Background(), cfg, nil, deps)
+	}()
+
+	for i := 0; i < 4; i++ {
+		clk.advance(time.Second)
+	}
+	<-doneCh
+
+	if runErr != nil {
+		t.Fatalf("unexpected error: %v", runErr)
+	}
+	if summary.Transport != "udp/nic" {
+		t.Fatalf("expected Transport=udp/nic, got %q", summary.Transport)
+	}
+	if summary.AvgRTTMs != 0 || summary.MinRTTMs != 0 {
+		t.Fatalf("expected AvgRTTMs=0 and MinRTTMs=0 for udp/nic with idle TCP socket, got avg=%v min=%v", summary.AvgRTTMs, summary.MinRTTMs)
+	}
+	if summary.SNMPRetransRatePct != 0 {
+		t.Fatalf("expected SNMPRetransRatePct=0 when sawTCP=false, got %v", summary.SNMPRetransRatePct)
+	}
+}
+
+func TestRunPassiveMonitor_UDPPortsOnly_SkipsTCPQuery(t *testing.T) {
+	clk := newFakeClock()
+	queryCalled := false
+
+	netDevSnaps := []NetDevStats{
+		{RxBytes: 0, TxBytes: 0},
+		{RxBytes: 1_250_000, TxBytes: 1_250_000}, // 10 Mbps
+		{RxBytes: 1_250_000, TxBytes: 1_250_000},
+		{RxBytes: 1_250_000, TxBytes: 1_250_000},
+	}
+	ndIdx := 0
+	deps := monitorDeps{
+		querySockets: func([]uint16) ([]SocketMetrics, error) {
+			queryCalled = true
+			return nil, nil
+		},
+		readSNMP: func() (SNMPTcpStats, error) { return SNMPTcpStats{}, nil },
+		readNetDev: func() (NetDevStats, error) {
+			s := netDevSnaps[ndIdx]
+			if ndIdx < len(netDevSnaps)-1 {
+				ndIdx++
+			}
+			clk.mu.Lock()
+			isBaseline := !clk.baseline
+			clk.baseline = true
+			clk.mu.Unlock()
+			if !isBaseline {
+				clk.ackCh <- struct{}{}
+			}
+			return s, nil
+		},
+		readSNMPUdp: func() (SNMPUdpStats, error) { return SNMPUdpStats{}, nil },
+		now: func() time.Time {
+			clk.mu.Lock()
+			defer clk.mu.Unlock()
+			return clk.now
+		},
+		newTicker: func(time.Duration) (<-chan time.Time, func()) {
+			close(clk.readyCh)
+			return clk.tickCh, func() {}
+		},
+	}
+
+	cfg := MonitorConfig{
+		UDPPorts:           []uint16{443},
+		SampleInterval:     time.Second,
+		ActiveThresholdBps: 500_000,
+		IdleThresholdBps:   200_000,
+		CooldownDuration:   2 * time.Second,
+		WaitTimeout:        10 * time.Second,
+	}
+
+	doneCh := make(chan struct{})
+	var summary *MonitorSummary
+	var runErr error
+	go func() {
+		defer close(doneCh)
+		summary, runErr = runPassiveMonitor(context.Background(), cfg, nil, deps)
+	}()
+
+	for i := 0; i < 4; i++ {
+		clk.advance(time.Second)
+	}
+	<-doneCh
+
+	if runErr != nil {
+		t.Fatalf("unexpected error: %v", runErr)
+	}
+	if queryCalled {
+		t.Fatalf("expected querySockets to be skipped when Ports is empty and UDPPorts is set")
+	}
+	if summary.Transport != "udp/nic" {
+		t.Fatalf("expected Transport=udp/nic, got %q", summary.Transport)
+	}
+	if len(summary.UDPPorts) != 1 || summary.UDPPorts[0] != 443 {
+		t.Fatalf("expected UDPPorts=[443], got %v", summary.UDPPorts)
+	}
+}
+
+func TestRunPassiveMonitor_TCPPrimaryStrictWithBackgroundUDP(t *testing.T) {
+	clk := newFakeClock()
+
+	// TCP is active at 8 Mbps (1,000,000 B/s), while NIC TX sees 24 Mbps (e.g. in-flight BDP + background)
+	// and a DNS UDP packet occurs. TCP must remain strictly primary ("tcp") and use TCP_INFO bytes.
+	sockSnaps := [][]SocketMetrics{
+		{{LocalPort: 443, RemoteIP: "1.2.3.4", RemotePort: 50000, State: 1, BytesAcked: 0, RTTMicros: 150_000}},
+		{{LocalPort: 443, RemoteIP: "1.2.3.4", RemotePort: 50000, State: 1, BytesAcked: 1_000_000, RTTMicros: 150_000}},
+		{{LocalPort: 443, RemoteIP: "1.2.3.4", RemotePort: 50000, State: 1, BytesAcked: 1_000_000}},
+		{{LocalPort: 443, RemoteIP: "1.2.3.4", RemotePort: 50000, State: 1, BytesAcked: 1_000_000}},
+	}
+	netDevSnaps := []NetDevStats{
+		{RxBytes: 0, TxBytes: 0},
+		{RxBytes: 3_000_000, TxBytes: 3_000_000},
+		{RxBytes: 3_000_000, TxBytes: 3_000_000},
+		{RxBytes: 3_000_000, TxBytes: 3_000_000},
+	}
+	udpSnaps := []SNMPUdpStats{
+		{InDatagrams: 10, OutDatagrams: 10},
+		{InDatagrams: 11, OutDatagrams: 11}, // 1 DNS query/response
+		{InDatagrams: 11, OutDatagrams: 11},
+		{InDatagrams: 11, OutDatagrams: 11},
+	}
+
+	sIdx, ndIdx, uIdx := 0, 0, 0
+	deps := clk.depsWithNetDev(
+		func([]uint16) ([]SocketMetrics, error) {
+			s := sockSnaps[sIdx]
+			if sIdx < len(sockSnaps)-1 {
+				sIdx++
+			}
+			return s, nil
+		},
+		func() (SNMPTcpStats, error) { return SNMPTcpStats{}, nil },
+		func() (NetDevStats, error) {
+			s := netDevSnaps[ndIdx]
+			if ndIdx < len(netDevSnaps)-1 {
+				ndIdx++
+			}
+			return s, nil
+		},
+		func() (SNMPUdpStats, error) {
+			s := udpSnaps[uIdx]
+			if uIdx < len(udpSnaps)-1 {
+				uIdx++
+			}
+			return s, nil
+		},
+	)
+
+	cfg := MonitorConfig{
+		Ports:              []uint16{443},
+		SampleInterval:     time.Second,
+		ActiveThresholdBps: 500_000,
+		IdleThresholdBps:   200_000,
+		CooldownDuration:   2 * time.Second,
+		WaitTimeout:        10 * time.Second,
+	}
+
+	doneCh := make(chan struct{})
+	var summary *MonitorSummary
+	var runErr error
+	go func() {
+		defer close(doneCh)
+		summary, runErr = runPassiveMonitor(context.Background(), cfg, nil, deps)
+	}()
+
+	for i := 0; i < 4; i++ {
+		clk.advance(time.Second)
+	}
+	<-doneCh
+
+	if runErr != nil {
+		t.Fatalf("unexpected error: %v", runErr)
+	}
+	if summary.Transport != "tcp" {
+		t.Fatalf("expected Transport=tcp, got %q", summary.Transport)
+	}
+	if summary.TotalDownBytes != 1_000_000 {
+		t.Fatalf("expected TotalDownBytes=1000000 from TCP_INFO (not NIC), got %d", summary.TotalDownBytes)
 	}
 }
