@@ -10,11 +10,12 @@ import (
 	"xray-proxya/internal/config"
 )
 
-var validProfileNameRe = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
-
-func customProfilesPath() string {
-	return filepath.Join(config.GetConfigDir(), "tune.profiles.json")
-}
+var (
+	validProfileNameRe   = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
+	customProfilesPathFn = func() string {
+		return filepath.Join(config.GetConfigDir(), "tune.profiles.json")
+	}
+)
 
 // IsBuiltinProfile reports whether name matches one of the built-in profiles.
 func IsBuiltinProfile(name string) bool {
@@ -29,7 +30,7 @@ func IsBuiltinProfile(name string) bool {
 // LoadCustomProfiles loads user-saved tuning profiles from disk.
 // If the store file does not exist yet, it returns (nil, nil).
 func LoadCustomProfiles() ([]Profile, error) {
-	data, err := os.ReadFile(customProfilesPath())
+	data, err := os.ReadFile(customProfilesPathFn())
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
@@ -111,7 +112,7 @@ func DeleteCustomProfile(name string) error {
 }
 
 func writeCustomProfilesAtomic(list []Profile) error {
-	path := customProfilesPath()
+	path := customProfilesPathFn()
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err

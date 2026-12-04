@@ -371,6 +371,11 @@ func TestScoreMetrics(t *testing.T) {
 func TestCustomProfilesCRUDAndApplyRollback(t *testing.T) {
 	tempDir := t.TempDir()
 	t.Setenv("XRAY_PROXYA_CONFIG_DIR", tempDir)
+	origPathFn := customProfilesPathFn
+	customProfilesPathFn = func() string {
+		return filepath.Join(tempDir, "tune.profiles.json")
+	}
+	defer func() { customProfilesPathFn = origPathFn }()
 
 	if !IsBuiltinProfile("relay-throughput") {
 		t.Fatalf("expected relay-throughput to be built-in")
