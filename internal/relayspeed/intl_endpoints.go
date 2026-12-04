@@ -91,13 +91,6 @@ var curatedIntlEndpoints = []IntlEndpoint{
 		Provider:    "Vultr",
 		DownloadURL: "https://fra-de-ping.vultr.com/vultr.com.100MB.bin",
 	},
-	{
-		ID:          "ovh-eu",
-		Region:      RegionEU,
-		City:        "Gravelines",
-		Provider:    "OVH",
-		DownloadURL: "https://proof.ovh.net/files/100Mb.dat",
-	},
 	// ap-jp
 	{
 		ID:          "vultr-hnd",

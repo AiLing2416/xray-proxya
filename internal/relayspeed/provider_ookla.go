@@ -441,9 +441,9 @@ func (o *OoklaProvider) fetchXMLServers(ctx context.Context, client *http.Client
 }
 
 func (o *OoklaProvider) probeBestTarget(ctx context.Context, client *http.Client, candidates []*ooklaTarget) (*ooklaTarget, time.Duration) {
-	numProbe := 3
-	if len(candidates) < numProbe {
-		numProbe = len(candidates)
+	numProbe := len(candidates)
+	if numProbe > 8 {
+		numProbe = 8
 	}
 
 	type probeResult struct {
