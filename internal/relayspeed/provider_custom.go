@@ -11,12 +11,18 @@ import (
 
 // CustomProvider allows testing against arbitrary user-provided URLs.
 type CustomProvider struct {
+	displayName string
 	downloadURL string
 	uploadURL   string
 }
 
 // NewCustomProvider initializes a custom speed test provider with user URLs.
 func NewCustomProvider(downloadURL, uploadURL string) (*CustomProvider, error) {
+	return NewNamedCustomProvider("", downloadURL, uploadURL)
+}
+
+// NewNamedCustomProvider initializes a custom speed test provider with a descriptive display name.
+func NewNamedCustomProvider(displayName, downloadURL, uploadURL string) (*CustomProvider, error) {
 	downloadURL = strings.TrimSpace(downloadURL)
 	uploadURL = strings.TrimSpace(uploadURL)
 
@@ -35,6 +41,7 @@ func NewCustomProvider(downloadURL, uploadURL string) (*CustomProvider, error) {
 	}
 
 	return &CustomProvider{
+		displayName: strings.TrimSpace(displayName),
 		downloadURL: downloadURL,
 		uploadURL:   uploadURL,
 	}, nil
@@ -45,6 +52,9 @@ func (c *CustomProvider) ID() string {
 }
 
 func (c *CustomProvider) DisplayName() string {
+	if c.displayName != "" {
+		return c.displayName
+	}
 	return "Custom Link"
 }
 

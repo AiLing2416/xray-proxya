@@ -54,6 +54,8 @@ type Options struct {
 	Threads           int
 	CustomDownloadURL string
 	CustomUploadURL   string
+	OoklaSearch       string
+	OoklaServerID     string
 	Auto              bool
 	FixedSize         bool
 }

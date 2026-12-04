@@ -50,7 +50,25 @@ type ooklaXMLServer struct {
 	Host    string `xml:"host,attr"`
 }
 
+// OoklaOptions configures server selection for OoklaProvider.
+type OoklaOptions struct {
+	Search   string
+	ServerID string
+}
+
+// OoklaServerInfo describes the selected Ookla speedtest server.
+type OoklaServerInfo struct {
+	ID       string
+	Name     string
+	Sponsor  string
+	Country  string
+	CC       string
+	Host     string
+	Distance float64
+}
+
 type ooklaTarget struct {
+	ID         string
 	BaseURL    string
 	UploadURL  string
 	LatencyURL string
@@ -58,14 +76,45 @@ type ooklaTarget struct {
 	Sponsor    string
 	Country    string
 	CC         string
+	Host       string
 	Distance   float64
 }
 
 type OoklaProvider struct {
 	mu         sync.Mutex
+	opts       OoklaOptions
+	apiURL     string // optional override for testing
 	targets    []*ooklaTarget
 	primary    *ooklaTarget
 	targetTime time.Time
+}
+
+// NewOoklaProvider creates an OoklaProvider configured with the given options.
+func NewOoklaProvider(opts OoklaOptions) *OoklaProvider {
+	return &OoklaProvider{
+		opts: OoklaOptions{
+			Search:   strings.TrimSpace(opts.Search),
+			ServerID: strings.TrimSpace(opts.ServerID),
+		},
+	}
+}
+
+// SelectedServer returns metadata for the currently selected Ookla server, or nil if not yet resolved.
+func (o *OoklaProvider) SelectedServer() *OoklaServerInfo {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.primary == nil {
+		return nil
+	}
+	return &OoklaServerInfo{
+		ID:       o.primary.ID,
+		Name:     o.primary.Name,
+		Sponsor:  o.primary.Sponsor,
+		Country:  o.primary.Country,
+		CC:       o.primary.CC,
+		Host:     o.primary.Host,
+		Distance: o.primary.Distance,
+	}
 }
 
 func (o *OoklaProvider) ID() string {
@@ -77,6 +126,9 @@ func (o *OoklaProvider) DisplayName() string {
 	defer o.mu.Unlock()
 	if o.primary != nil && o.primary.Sponsor != "" && o.primary.Name != "" {
 		return fmt.Sprintf("Ookla (%s, %s)", o.primary.Sponsor, o.primary.Name)
+	}
+	if o.opts.Search != "" {
+		return fmt.Sprintf("Ookla (%s)", o.opts.Search)
 	}
 	return "Ookla Speedtest"
 }
@@ -193,8 +245,14 @@ func (o *OoklaProvider) getTarget(ctx context.Context, client *http.Client) (*oo
 
 func (o *OoklaProvider) locateServers(ctx context.Context, client *http.Client) error {
 	targets, err := o.fetchJSONServers(ctx, client)
-	if err != nil || len(targets) == 0 {
-		targets, err = o.fetchXMLServers(ctx, client)
+	if (err != nil || len(targets) == 0) && o.apiURL == "" {
+		xmlTargets, xmlErr := o.fetchXMLServers(ctx, client)
+		if xmlErr == nil && len(xmlTargets) > 0 {
+			targets = xmlTargets
+			err = nil
+		} else if err == nil {
+			err = xmlErr
+		}
 	}
 	if err != nil {
 		return fmt.Errorf("locate ookla servers: %w", err)
@@ -205,7 +263,7 @@ func (o *OoklaProvider) locateServers(ctx context.Context, client *http.Client) 
 
 	// Probe top candidates (up to 3) using lightweight HEAD latency.txt to select lowest RTT server as primary
 	primary := targets[0]
-	if len(targets) > 1 {
+	if len(targets) > 1 && o.opts.ServerID == "" {
 		bestTarget, bestRTT := o.probeBestTarget(ctx, client, targets)
 		if bestTarget != nil && bestRTT > 0 {
 			primary = bestTarget
@@ -257,8 +315,30 @@ func (o *OoklaProvider) resolveTargetUploadURL(ctx context.Context, client *http
 	}
 }
 
+func (o *OoklaProvider) serversEndpointURL() (string, error) {
+	base := ooklaServersAPI
+	if o.apiURL != "" {
+		base = o.apiURL
+	}
+	if o.opts.Search == "" {
+		return base, nil
+	}
+	u, err := url.Parse(base)
+	if err != nil {
+		return "", err
+	}
+	q := u.Query()
+	q.Set("search", o.opts.Search)
+	u.RawQuery = q.Encode()
+	return u.String(), nil
+}
+
 func (o *OoklaProvider) fetchJSONServers(ctx context.Context, client *http.Client) ([]*ooklaTarget, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ooklaServersAPI, nil)
+	endpoint, err := o.serversEndpointURL()
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -286,11 +366,22 @@ func (o *OoklaProvider) fetchJSONServers(ctx context.Context, client *http.Clien
 		if s.URL == "" {
 			continue
 		}
-		target := parseOoklaTarget(s.URL, s.Name, s.Sponsor, s.Country, s.CC, s.Distance, s.HTTPSFunctional == 1)
+		if o.opts.ServerID != "" {
+			if s.ID == o.opts.ServerID {
+				targets = append(targets, parseOoklaTargetWithMeta(s.ID, s.URL, s.Name, s.Sponsor, s.Country, s.CC, s.Host, s.Distance, s.HTTPSFunctional == 1))
+				break
+			}
+			continue
+		}
+		target := parseOoklaTargetWithMeta(s.ID, s.URL, s.Name, s.Sponsor, s.Country, s.CC, s.Host, s.Distance, s.HTTPSFunctional == 1)
 		targets = append(targets, target)
 		if len(targets) >= limit {
 			break
 		}
+	}
+
+	if o.opts.ServerID != "" && len(targets) == 0 {
+		return nil, fmt.Errorf("ookla server ID %q not found", o.opts.ServerID)
 	}
 
 	return targets, nil
@@ -320,11 +411,26 @@ func (o *OoklaProvider) fetchXMLServers(ctx context.Context, client *http.Client
 
 	var targets []*ooklaTarget
 	limit := 8
+	searchLower := strings.ToLower(o.opts.Search)
 	for _, s := range settings.Servers {
 		if s.URL == "" {
 			continue
 		}
-		target := parseOoklaTarget(s.URL, s.Name, s.Sponsor, s.Country, s.CC, 0, false)
+		if o.opts.ServerID != "" {
+			if s.ID == o.opts.ServerID {
+				targets = append(targets, parseOoklaTargetWithMeta(s.ID, s.URL, s.Name, s.Sponsor, s.Country, s.CC, s.Host, 0, false))
+				break
+			}
+			continue
+		}
+		if searchLower != "" {
+			if !strings.Contains(strings.ToLower(s.Name), searchLower) &&
+				!strings.Contains(strings.ToLower(s.Country), searchLower) &&
+				!strings.Contains(strings.ToLower(s.Sponsor), searchLower) {
+				continue
+			}
+		}
+		target := parseOoklaTargetWithMeta(s.ID, s.URL, s.Name, s.Sponsor, s.Country, s.CC, s.Host, 0, false)
 		targets = append(targets, target)
 		if len(targets) >= limit {
 			break
@@ -392,6 +498,13 @@ func (o *OoklaProvider) probeBestTarget(ctx context.Context, client *http.Client
 	}
 
 	return bestTarget, minRTT
+}
+
+func parseOoklaTargetWithMeta(id, rawURL, name, sponsor, country, cc, host string, distance float64, httpsFunctional bool) *ooklaTarget {
+	t := parseOoklaTarget(rawURL, name, sponsor, country, cc, distance, httpsFunctional)
+	t.ID = id
+	t.Host = host
+	return t
 }
 
 func parseOoklaTarget(rawURL, name, sponsor, country, cc string, distance float64, httpsFunctional bool) *ooklaTarget {
