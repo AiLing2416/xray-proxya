@@ -258,7 +258,8 @@ func runTuneAuto(cmd *cobra.Command, args []string) error {
 }
 
 func runStage1Local(ctx context.Context, dur int, out io.Writer, verbose bool) (*tune.Stage1Summary, string, error) {
-	prov := relayspeed.NewOoklaProvider(relayspeed.OoklaOptions{})
+	ooklaProv := relayspeed.NewOoklaProvider(relayspeed.OoklaOptions{})
+	var prov relayspeed.Provider = ooklaProv
 
 	if verbose {
 		fmt.Fprintf(out, "  • Local single-stream download (%ds)...\n", dur)
@@ -268,11 +269,22 @@ func runStage1Local(ctx context.Context, dur int, out io.Writer, verbose bool) (
 		DurationSeconds: dur,
 		Threads:         1,
 	}, nil)
-	if err != nil {
-		return nil, "", err
-	}
-	if singleRes.Error != "" && singleRes.Download == nil {
-		return nil, "", errors.New(singleRes.Error)
+	if err != nil || (singleRes != nil && singleRes.Error != "" && singleRes.Download == nil) {
+		if verbose {
+			fmt.Fprintf(out, "  • Nearest Ookla unavailable; falling back to Cloudflare edge (%ds)...\n", dur)
+		}
+		prov = &relayspeed.CloudflareProvider{}
+		singleRes, err = relayspeed.RunDirectSpeed(ctx, prov, "local-cf-1t", relayspeed.Options{
+			Direction:       relayspeed.DirectionDownload,
+			DurationSeconds: dur,
+			Threads:         1,
+		}, nil)
+		if err != nil {
+			return nil, "", err
+		}
+		if singleRes.Error != "" && singleRes.Download == nil {
+			return nil, "", errors.New(singleRes.Error)
+		}
 	}
 
 	if verbose {
@@ -313,9 +325,11 @@ func runStage1Local(ctx context.Context, dur int, out io.Writer, verbose bool) (
 	}
 
 	var cc string
-	if info := prov.SelectedServer(); info != nil {
-		cc = strings.ToUpper(strings.TrimSpace(info.CC))
-		summary.CountryCode = cc
+	if prov == ooklaProv {
+		if info := ooklaProv.SelectedServer(); info != nil {
+			cc = strings.ToUpper(strings.TrimSpace(info.CC))
+			summary.CountryCode = cc
+		}
 	}
 	return summary, cc, nil
 }

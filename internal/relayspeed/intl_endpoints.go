@@ -85,6 +85,13 @@ var curatedIntlEndpoints = []IntlEndpoint{
 		DownloadURL: "https://fsn1-speed.hetzner.com/100MB.bin",
 	},
 	{
+		ID:          "hetzner-nbg",
+		Region:      RegionEU,
+		City:        "Nuremberg",
+		Provider:    "Hetzner",
+		DownloadURL: "https://nbg1-speed.hetzner.com/100MB.bin",
+	},
+	{
 		ID:          "vultr-fra",
 		Region:      RegionEU,
 		City:        "Frankfurt",
