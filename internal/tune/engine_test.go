@@ -742,4 +742,30 @@ func TestScoreRelayGroup(t *testing.T) {
 			t.Fatalf("expected hy2-node to violate guardrail")
 		}
 	})
+
+	t.Run("prefers_relayspeed_stream_goodput_over_window_avg", func(t *testing.T) {
+		// Even when Telemetry.AvgDownBps is identical (mixed 1t/4t window), SingleDownBps
+		// improvement (50 -> 150 Mbps) must be rewarded via 0.4*Single + 0.6*Multi.
+		base := []RelayBenchmarkResult{
+			{
+				Alias:         "dmit",
+				SingleDownBps: 50e6,
+				MultiDownBps:  200e6,
+				Telemetry:     &Stage3Metrics{AvgDownBps: 180e6, MinRTTMs: 140, P95RTTMs: 160, RetransRatePct: 0.4},
+			},
+		}
+		cand := []RelayBenchmarkResult{
+			{
+				Alias:         "dmit",
+				SingleDownBps: 150e6,
+				MultiDownBps:  200e6,
+				Telemetry:     &Stage3Metrics{AvgDownBps: 180e6, MinRTTMs: 140, P95RTTMs: 160, RetransRatePct: 0.4},
+			},
+		}
+		res := ScoreRelayGroup(base, cand, diag)
+		// Base goodput = 0.4*50 + 0.6*200 = 140 Mbps; Cand goodput = 0.4*150 + 0.6*200 = 180 Mbps => +28.57%
+		if res.Aggregate.ThroughputGainPct < 28.0 || res.Aggregate.ThroughputGainPct > 29.0 {
+			t.Fatalf("expected ThroughputGainPct ~28.57%% from weighted stream goodput, got %.2f", res.Aggregate.ThroughputGainPct)
+		}
+	})
 }

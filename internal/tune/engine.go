@@ -824,11 +824,25 @@ func relayToStage1Summary(r RelayBenchmarkResult) *Stage1Summary {
 	}
 }
 
+func relayGoodputBps(r RelayBenchmarkResult) float64 {
+	switch {
+	case r.SingleDownBps > 0 && r.MultiDownBps > 0:
+		return 0.4*r.SingleDownBps + 0.6*r.MultiDownBps
+	case r.MultiDownBps > 0:
+		return r.MultiDownBps
+	case r.SingleDownBps > 0:
+		return r.SingleDownBps
+	default:
+		return 0
+	}
+}
+
 func relayResultToStage3Metrics(r RelayBenchmarkResult) *Stage3Metrics {
+	gp := relayGoodputBps(r)
 	if r.Telemetry != nil {
 		cp := *r.Telemetry
-		if cp.AvgDownBps <= 0 && r.MultiDownBps > 0 {
-			cp.AvgDownBps = r.MultiDownBps
+		if gp > 0 {
+			cp.AvgDownBps = gp
 		}
 		if cp.PeakDownBps <= 0 {
 			cp.PeakDownBps = math.Max(r.MultiDownBps, r.SingleDownBps)
@@ -844,12 +858,12 @@ func relayResultToStage3Metrics(r RelayBenchmarkResult) *Stage3Metrics {
 		}
 		return &cp
 	}
-	if r.MultiDownBps <= 0 && r.SingleDownBps <= 0 && r.UploadBps <= 0 {
+	if gp <= 0 && r.UploadBps <= 0 {
 		return nil
 	}
 	return &Stage3Metrics{
 		Transport:   r.Transport,
-		AvgDownBps:  r.MultiDownBps,
+		AvgDownBps:  gp,
 		PeakDownBps: math.Max(r.MultiDownBps, r.SingleDownBps),
 		AvgUpBps:    r.UploadBps,
 		MinRTTMs:    r.IdleRTTMs,

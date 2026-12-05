@@ -212,10 +212,12 @@ func runWindowMonitor(ctx context.Context, cfg WindowMonitorConfig, onTick func(
 
 	hintLower := strings.ToLower(strings.TrimSpace(cfg.TransportHint))
 	skipTCPQuery := hintLower == "hysteria2" || hintLower == "udp"
+	tcpHintOnly := hintLower == "tcp"
 	if skipTCPQuery && cfg.RemotePort > 0 {
 		summary.Ports = nil
 		summary.UDPPorts = []uint16{cfg.RemotePort}
 	}
+	const windowActiveThresholdBps = 200_000.0 // 200 kbps: filter SSH/control/idle_ping chatter
 
 	var prevSockets map[socketKey]SocketMetrics
 	if !skipTCPQuery {
@@ -327,12 +329,11 @@ func runWindowMonitor(ctx context.Context, cfg WindowMonitorConfig, onTick func(
 
 		var tickTransport string
 		tcpActivity := tickAgg.deltaDownBytes + tickAgg.deltaUpBytes
+		nicPeakBps := math.Max(nicDownBps, nicUpBps)
 		if !skipTCPQuery && (tcpActivity > 0 || tickAgg.deltaSegsOut > 0) {
 			tickTransport = "tcp"
-			sawTCP = true
-		} else if hasNIC && (nicDeltaRx > 0 || nicDeltaTx > 0 || udpDeltaPkts > 0) {
+		} else if !tcpHintOnly && hasNIC && ((skipTCPQuery && nicPeakBps >= windowActiveThresholdBps) || (!skipTCPQuery && nicPeakBps >= windowActiveThresholdBps && udpDeltaPkts >= 5)) {
 			tickTransport = "udp/nic"
-			sawUDPNIC = true
 			tickAgg.deltaDownBytes = nicDeltaRx
 			tickAgg.deltaUpBytes = nicDeltaTx
 			tickAgg.downBps = nicDownBps
@@ -353,13 +354,24 @@ func runWindowMonitor(ctx context.Context, cfg WindowMonitorConfig, onTick func(
 			tickAgg.sndbufPct = 0
 		}
 
-		summary.UDPPackets += udpDeltaPkts
-		recordActiveTick(
-			summary, dt, currList, tickAgg,
-			&totalRetrans, &totalSegsOut, &totalBusyUs,
-			&totalSndbufLimUs, &totalRwndLimUs, &deliveryRateSum,
-			&rttSamplesMs, &rttVarSamplesMs, &minRTTMs,
-		)
+		if len(currList) > summary.PeakSockets {
+			summary.PeakSockets = len(currList)
+		}
+		if (tickAgg.downBps + tickAgg.upBps) >= windowActiveThresholdBps {
+			switch tickTransport {
+			case "tcp":
+				sawTCP = true
+			case "udp/nic":
+				sawUDPNIC = true
+			}
+			summary.UDPPackets += udpDeltaPkts
+			recordActiveTick(
+				summary, dt, currList, tickAgg,
+				&totalRetrans, &totalSegsOut, &totalBusyUs,
+				&totalSndbufLimUs, &totalRwndLimUs, &deliveryRateSum,
+				&rttSamplesMs, &rttVarSamplesMs, &minRTTMs,
+			)
+		}
 
 		return len(currList), tickAgg, tickTransport, udpDeltaPkts, nil
 	}

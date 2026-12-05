@@ -1252,3 +1252,92 @@ func TestRunWindowMonitor_UDPNIC_Hysteria2(t *testing.T) {
 		t.Fatalf("expected AvgRTTMs=0 for udp/nic, got %v", summary.AvgRTTMs)
 	}
 }
+
+func TestRunWindowMonitor_TCP_IgnoresSSHBackgroundAndIdleStartup(t *testing.T) {
+	clk := newFakeClock()
+
+	// Tick 1: StartTestSession startup (0 TCP sockets, +500B SSH background on NIC, 1 UDP DNS packet).
+	// Tick 2: Active TCP download (+2,000,000 B = 16 Mbps) + 500B SSH background.
+	// Tick 3: Active TCP download (+4,000,000 B = 32 Mbps) + 500B SSH background.
+	sockSnaps := [][]SocketMetrics{
+		nil, // baseline
+		nil, // Tick 1: startup gap before Xray opens outbound TCP socket
+		{{LocalPort: 51234, RemoteIP: "203.0.113.10", RemotePort: 443, State: 1, BytesReceived: 2_000_000, BytesAcked: 50_000, SegsOut: 500, RTTMicros: 120_000, MinRTTMicros: 110_000, DeliveryRate: 2_000_000}},
+		{{LocalPort: 51234, RemoteIP: "203.0.113.10", RemotePort: 443, State: 1, BytesReceived: 6_000_000, BytesAcked: 150_000, SegsOut: 1500, RTTMicros: 130_000, MinRTTMicros: 110_000, DeliveryRate: 4_000_000}},
+	}
+	netDevSnaps := []NetDevStats{
+		{RxBytes: 1000, TxBytes: 1000},
+		{RxBytes: 1500, TxBytes: 1500},         // Tick 1: +500B SSH chatter
+		{RxBytes: 2_002_000, TxBytes: 52_000},  // Tick 2: TCP + 500B SSH
+		{RxBytes: 6_002_500, TxBytes: 152_500}, // Tick 3: TCP + 500B SSH
+	}
+	udpSnaps := []SNMPUdpStats{
+		{InDatagrams: 10, OutDatagrams: 10},
+		{InDatagrams: 11, OutDatagrams: 11}, // 1 DNS pkt during startup
+		{InDatagrams: 11, OutDatagrams: 11},
+		{InDatagrams: 11, OutDatagrams: 11},
+	}
+
+	sIdx, ndIdx, udpIdx := 0, 0, 0
+	deps := clk.windowDeps(
+		func([]net.IP, uint16) ([]SocketMetrics, error) {
+			s := sockSnaps[sIdx]
+			if sIdx < len(sockSnaps)-1 {
+				sIdx++
+			}
+			return s, nil
+		},
+		func() (SNMPTcpStats, error) { return SNMPTcpStats{}, nil },
+		func() (NetDevStats, error) {
+			s := netDevSnaps[ndIdx]
+			if ndIdx < len(netDevSnaps)-1 {
+				ndIdx++
+			}
+			return s, nil
+		},
+		func() (SNMPUdpStats, error) {
+			s := udpSnaps[udpIdx]
+			if udpIdx < len(udpSnaps)-1 {
+				udpIdx++
+			}
+			return s, nil
+		},
+	)
+
+	cfg := WindowMonitorConfig{
+		RemoteIPs:      []net.IP{net.ParseIP("203.0.113.10")},
+		RemotePort:     443,
+		SampleInterval: time.Second,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	doneCh := make(chan struct{})
+	var summary *MonitorSummary
+	var runErr error
+	go func() {
+		defer close(doneCh)
+		summary, runErr = runWindowMonitor(ctx, cfg, nil, deps)
+	}()
+
+	clk.advance(time.Second)
+	clk.advance(time.Second)
+	clk.advance(time.Second)
+	cancel()
+	<-doneCh
+
+	if runErr != nil {
+		t.Fatalf("unexpected error: %v", runErr)
+	}
+	if summary.Transport != "tcp" {
+		t.Fatalf("expected Transport=tcp (SSH/DNS chatter must not flip to mixed), got %q", summary.Transport)
+	}
+	if summary.SamplesCount != 2 {
+		t.Fatalf("expected SamplesCount=2 (idle startup tick must not dilute), got %d", summary.SamplesCount)
+	}
+	if summary.AvgDownBps != 24_000_000 {
+		t.Fatalf("expected undiluted AvgDownBps=24000000, got %v", summary.AvgDownBps)
+	}
+	if summary.DeliveryRateBps != 24_000_000 {
+		t.Fatalf("expected undiluted DeliveryRateBps=24000000, got %v", summary.DeliveryRateBps)
+	}
+}
