@@ -114,6 +114,37 @@ type ScoreResult struct {
 	Notes             []string `json:"notes"`
 }
 
+// RelayBenchmarkResult captures per-relay speedtest and kernel telemetry results
+// for pure relay/gateway line-tuning mode.
+type RelayBenchmarkResult struct {
+	Alias         string         `json:"alias"`
+	TargetAddr    string         `json:"target_addr"`
+	TargetPort    uint16         `json:"target_port"`
+	Transport     string         `json:"transport,omitempty"`
+	SingleDownBps float64        `json:"single_down_bps"`
+	MultiDownBps  float64        `json:"multi_down_bps"`
+	UploadBps     float64        `json:"upload_bps"`
+	IdleRTTMs     float64        `json:"idle_rtt_ms"`
+	LoadRTTMs     float64        `json:"load_rtt_ms"`
+	Telemetry     *Stage3Metrics `json:"telemetry,omitempty"`
+	Diagnosis     Diagnosis      `json:"diagnosis,omitempty"`
+	Error         string         `json:"error,omitempty"`
+}
+
+// RelayScoreEntry pairs a relay alias with its individual ScoreResult.
+type RelayScoreEntry struct {
+	Alias string      `json:"alias"`
+	Score ScoreResult `json:"score"`
+}
+
+// MultiRelayScoreResult aggregates per-relay scores and guardrail checks
+// across one or more tuned relay lines.
+type MultiRelayScoreResult struct {
+	Aggregate          ScoreResult       `json:"aggregate"`
+	PerRelay           []RelayScoreEntry `json:"per_relay"`
+	AnyGuardrailBroken bool              `json:"any_guardrail_broken"`
+}
+
 var (
 	readMemTotalBytesFn = readMemTotalBytes
 	newModuleRegistryFn = NewModuleRegistry
@@ -651,4 +682,255 @@ func roundUpMiB(bytes uint64) uint64 {
 		return mib
 	}
 	return ((bytes + mib - 1) / mib) * mib
+}
+
+// ClassifyRelayGroup diagnoses one or more relay lines in Pure Relay Mode.
+// For a single relay, it returns that relay's exact BDP and tier.
+// For multiple relays, it uses the peak BDP across relays for buffer sizing
+// (clamped to RAM cap) while applying worst-line retrans/jitter guardrails.
+func ClassifyRelayGroup(caps HostCapabilities, results []RelayBenchmarkResult) Diagnosis {
+	safeCap := caps.MaxSafeBufBytes
+	if safeCap == 0 {
+		safeCap = 4 * mib
+	}
+	minBuf := 4 * mib
+	if safeCap < minBuf {
+		minBuf = safeCap
+	}
+
+	var valid []RelayBenchmarkResult
+	for _, r := range results {
+		if r.Error == "" {
+			valid = append(valid, r)
+		}
+	}
+	if len(valid) == 0 {
+		return Diagnosis{
+			Tier:              Tier1Premium,
+			TierLabel:         "Tier 1 (No Valid Relay Benchmarks)",
+			Bottlenecks:       []string{"no valid relay benchmark results"},
+			EstimatedBDPBytes: 64 * 1024,
+			TargetBufBytes:    minBuf,
+			TuningPotential:   "low",
+			Summary:           fmt.Sprintf("No valid relay benchmarks | Target buf %d MiB (RAM cap %d MiB)", minBuf/mib, safeCap/mib),
+		}
+	}
+
+	if len(valid) == 1 {
+		return classifySingleRelay(caps, valid[0])
+	}
+
+	var peakBDP uint64
+	var maxRTTMs float64
+	var hasCongested, hasTier2Plus, hasTier2 bool
+	var bottlenecks []string
+	seenHostBottleneck := make(map[string]bool)
+
+	for _, r := range valid {
+		d := classifySingleRelay(caps, r)
+		if d.EstimatedBDPBytes > peakBDP {
+			peakBDP = d.EstimatedBDPBytes
+		}
+		s1 := relayToStage1Summary(r)
+		if rtt := estimatePathRTTMs(s1, nil, r.Telemetry); rtt > maxRTTMs {
+			maxRTTMs = rtt
+		}
+
+		switch d.Tier {
+		case Tier3Congested:
+			hasCongested = true
+		case Tier2Plus:
+			hasTier2Plus = true
+		case Tier2HighBDP:
+			hasTier2 = true
+		}
+
+		for _, b := range d.Bottlenecks {
+			if strings.HasPrefix(b, "CC is ") || strings.HasPrefix(b, "qdisc is ") {
+				if !seenHostBottleneck[b] {
+					seenHostBottleneck[b] = true
+					bottlenecks = append(bottlenecks, b)
+				}
+				continue
+			}
+			bottlenecks = append(bottlenecks, fmt.Sprintf("[%s] %s", r.Alias, b))
+		}
+	}
+
+	targetBuf := roundUpMiB(peakBDP * 2)
+	if targetBuf < minBuf {
+		targetBuf = minBuf
+	}
+	if targetBuf > safeCap {
+		targetBuf = safeCap
+	}
+
+	var tier RouteTier
+	var label, potential string
+	switch {
+	case hasCongested:
+		tier = Tier3Congested
+		label = "Tier 3 (Congested / Lossy Line Guardrail)"
+		potential = "limited"
+		// Avoid overly aggressive buffers when any line in the group is severely congested/lossy.
+		const congestedMaxBuf = 8 * mib
+		if targetBuf > congestedMaxBuf {
+			targetBuf = congestedMaxBuf
+		}
+		if targetBuf < minBuf {
+			targetBuf = minBuf
+		}
+		bottlenecks = append(bottlenecks, fmt.Sprintf("worst-line congestion guardrail active (target buf capped at %d MiB)", targetBuf/mib))
+	case hasTier2Plus:
+		tier = Tier2Plus
+		label = "Tier 2+ (High-Potential / Tunable Bottleneck)"
+		potential = "high"
+	case hasTier2:
+		tier = Tier2HighBDP
+		label = "Tier 2 (High-BDP Cross-Region)"
+		potential = "moderate"
+	default:
+		tier = Tier1Premium
+		label = "Tier 1 (Premium / Well-Optimized)"
+		potential = "low"
+	}
+
+	summary := fmt.Sprintf("%s | %d relays | Peak BDP ~%.2f MiB (max RTT %.0fms) | Target buf %d MiB (RAM cap %d MiB) | Potential: %s",
+		label, len(valid), float64(peakBDP)/float64(mib), maxRTTMs, targetBuf/mib, safeCap/mib, potential)
+
+	return Diagnosis{
+		Tier:              tier,
+		TierLabel:         label,
+		Bottlenecks:       bottlenecks,
+		EstimatedBDPBytes: peakBDP,
+		TargetBufBytes:    targetBuf,
+		TuningPotential:   potential,
+		Summary:           summary,
+	}
+}
+
+func classifySingleRelay(caps HostCapabilities, r RelayBenchmarkResult) Diagnosis {
+	return ClassifyRoute(caps, relayToStage1Summary(r), nil, r.Telemetry)
+}
+
+func relayToStage1Summary(r RelayBenchmarkResult) *Stage1Summary {
+	return &Stage1Summary{
+		Provider:      r.Alias,
+		SingleDownBps: r.SingleDownBps,
+		MultiDownBps:  r.MultiDownBps,
+		UploadBps:     r.UploadBps,
+		IdleRTTMs:     r.IdleRTTMs,
+		LoadRTTMs:     r.LoadRTTMs,
+	}
+}
+
+func relayResultToStage3Metrics(r RelayBenchmarkResult) *Stage3Metrics {
+	if r.Telemetry != nil {
+		cp := *r.Telemetry
+		if cp.AvgDownBps <= 0 && r.MultiDownBps > 0 {
+			cp.AvgDownBps = r.MultiDownBps
+		}
+		if cp.PeakDownBps <= 0 {
+			cp.PeakDownBps = math.Max(r.MultiDownBps, r.SingleDownBps)
+		}
+		if cp.AvgUpBps <= 0 && r.UploadBps > 0 {
+			cp.AvgUpBps = r.UploadBps
+		}
+		if cp.MinRTTMs <= 0 && r.IdleRTTMs > 0 {
+			cp.MinRTTMs = r.IdleRTTMs
+		}
+		if cp.P95RTTMs <= 0 && r.LoadRTTMs > 0 {
+			cp.P95RTTMs = r.LoadRTTMs
+		}
+		return &cp
+	}
+	if r.MultiDownBps <= 0 && r.SingleDownBps <= 0 && r.UploadBps <= 0 {
+		return nil
+	}
+	return &Stage3Metrics{
+		Transport:   r.Transport,
+		AvgDownBps:  r.MultiDownBps,
+		PeakDownBps: math.Max(r.MultiDownBps, r.SingleDownBps),
+		AvgUpBps:    r.UploadBps,
+		MinRTTMs:    r.IdleRTTMs,
+		P95RTTMs:    r.LoadRTTMs,
+	}
+}
+
+// ScoreRelayGroup scores a candidate run across one or more relays against
+// their corresponding baseline benchmarks and checks per-relay guardrails.
+func ScoreRelayGroup(baseline, candidate []RelayBenchmarkResult, diag Diagnosis) MultiRelayScoreResult {
+	baseByAlias := make(map[string]RelayBenchmarkResult, len(baseline))
+	for _, b := range baseline {
+		if b.Error == "" {
+			baseByAlias[b.Alias] = b
+		}
+	}
+
+	perRelay := make([]RelayScoreEntry, 0, len(candidate))
+	var anyBroken bool
+	var sumTotal, sumTP, sumRetrans, sumBloat, sumSndbuf, sumGain float64
+	var notes []string
+
+	for _, c := range candidate {
+		if c.Error != "" {
+			anyBroken = true
+			sr := ScoreResult{
+				GuardrailViolated: true,
+				Notes:             []string{"benchmark error: " + c.Error},
+			}
+			perRelay = append(perRelay, RelayScoreEntry{Alias: c.Alias, Score: sr})
+			notes = append(notes, fmt.Sprintf("[%s] benchmark error: %s", c.Alias, c.Error))
+			continue
+		}
+
+		var baseM *Stage3Metrics
+		if b, ok := baseByAlias[c.Alias]; ok {
+			baseM = relayResultToStage3Metrics(b)
+		}
+		candM := relayResultToStage3Metrics(c)
+		sr := ScoreMetrics(baseM, candM, diag)
+		if sr.GuardrailViolated {
+			anyBroken = true
+		}
+		for _, n := range sr.Notes {
+			notes = append(notes, fmt.Sprintf("[%s] %s", c.Alias, n))
+		}
+		perRelay = append(perRelay, RelayScoreEntry{Alias: c.Alias, Score: sr})
+
+		sumTotal += sr.TotalScore
+		sumTP += sr.ThroughputScore
+		sumRetrans += sr.RetransPenalty
+		sumBloat += sr.BloatPenalty
+		sumSndbuf += sr.SndbufPenalty
+		sumGain += sr.ThroughputGainPct
+	}
+
+	if len(perRelay) == 0 {
+		return MultiRelayScoreResult{
+			Aggregate: ScoreResult{
+				GuardrailViolated: true,
+				Notes:             []string{"no relay results to score"},
+			},
+			AnyGuardrailBroken: true,
+		}
+	}
+
+	n := float64(len(perRelay))
+	agg := ScoreResult{
+		TotalScore:        math.Round((sumTotal/n)*100) / 100,
+		ThroughputScore:   math.Round((sumTP/n)*100) / 100,
+		RetransPenalty:    math.Round((sumRetrans/n)*100) / 100,
+		BloatPenalty:      math.Round((sumBloat/n)*100) / 100,
+		SndbufPenalty:     math.Round((sumSndbuf/n)*100) / 100,
+		ThroughputGainPct: math.Round((sumGain/n)*100) / 100,
+		GuardrailViolated: anyBroken,
+		Notes:             notes,
+	}
+
+	return MultiRelayScoreResult{
+		Aggregate:          agg,
+		PerRelay:           perRelay,
+		AnyGuardrailBroken: anyBroken,
+	}
 }

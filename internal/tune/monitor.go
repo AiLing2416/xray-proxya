@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"sort"
 	"strconv"
 	"strings"
@@ -153,25 +154,264 @@ type socketKey struct {
 }
 
 type monitorDeps struct {
-	querySockets func(ports []uint16) ([]SocketMetrics, error)
-	readSNMP     func() (SNMPTcpStats, error)
-	readNetDev   func() (NetDevStats, error)
-	readSNMPUdp  func() (SNMPUdpStats, error)
-	now          func() time.Time
-	newTicker    func(d time.Duration) (<-chan time.Time, func())
+	querySockets       func(ports []uint16) ([]SocketMetrics, error)
+	queryRemoteSockets func(remoteIPs []net.IP, remotePort uint16) ([]SocketMetrics, error)
+	readSNMP           func() (SNMPTcpStats, error)
+	readNetDev         func() (NetDevStats, error)
+	readSNMPUdp        func() (SNMPUdpStats, error)
+	now                func() time.Time
+	newTicker          func(d time.Duration) (<-chan time.Time, func())
 }
 
 func defaultMonitorDeps() monitorDeps {
 	return monitorDeps{
-		querySockets: QueryPortSockets,
-		readSNMP:     ReadSNMPTcpStats,
-		readNetDev:   ReadNetDevStats,
-		readSNMPUdp:  ReadSNMPUdpStats,
-		now:          time.Now,
+		querySockets:       QueryPortSockets,
+		queryRemoteSockets: QueryRemoteSockets,
+		readSNMP:           ReadSNMPTcpStats,
+		readNetDev:         ReadNetDevStats,
+		readSNMPUdp:        ReadSNMPUdpStats,
+		now:                time.Now,
 		newTicker: func(d time.Duration) (<-chan time.Time, func()) {
 			t := time.NewTicker(d)
 			return t.C, t.Stop
 		},
+	}
+}
+
+// WindowMonitorConfig configures an active-window telemetry sampler that starts
+// sampling immediately until ctx is cancelled (e.g., while relayspeed.RunSpeed runs).
+type WindowMonitorConfig struct {
+	RemoteIPs      []net.IP
+	RemotePort     uint16
+	TransportHint  string // e.g. "hysteria2" or "udp" skips TCP socket queries
+	SampleInterval time.Duration
+}
+
+func (c WindowMonitorConfig) withDefaults() WindowMonitorConfig {
+	if c.SampleInterval <= 0 {
+		c.SampleInterval = 500 * time.Millisecond
+	}
+	return c
+}
+
+// RunWindowMonitor immediately samples outbound TCP_INFO (for RemoteIPs:RemotePort)
+// as well as /proc/net/dev and UDP SNMP counters until ctx is cancelled.
+// Unlike RunPassiveMonitor, it does not wait for ramp-up or cooldown; ctx cancellation
+// is the normal stop signal and returns (summary, nil).
+func RunWindowMonitor(ctx context.Context, cfg WindowMonitorConfig, onTick func(MonitorTick)) (*MonitorSummary, error) {
+	return runWindowMonitor(ctx, cfg, onTick, defaultMonitorDeps())
+}
+
+func runWindowMonitor(ctx context.Context, cfg WindowMonitorConfig, onTick func(MonitorTick), deps monitorDeps) (*MonitorSummary, error) {
+	cfg = cfg.withDefaults()
+
+	summary := &MonitorSummary{}
+	if cfg.RemotePort > 0 {
+		summary.Ports = []uint16{cfg.RemotePort}
+	}
+
+	hintLower := strings.ToLower(strings.TrimSpace(cfg.TransportHint))
+	skipTCPQuery := hintLower == "hysteria2" || hintLower == "udp"
+	if skipTCPQuery && cfg.RemotePort > 0 {
+		summary.Ports = nil
+		summary.UDPPorts = []uint16{cfg.RemotePort}
+	}
+
+	var prevSockets map[socketKey]SocketMetrics
+	if !skipTCPQuery {
+		baselineSockets, err := deps.queryRemoteSockets(cfg.RemoteIPs, cfg.RemotePort)
+		if err != nil {
+			return nil, err
+		}
+		prevSockets = indexSockets(baselineSockets)
+	}
+
+	var snmpStart SNMPTcpStats
+	var hasSNMPStart bool
+	if deps.readSNMP != nil {
+		if st, err := deps.readSNMP(); err == nil {
+			snmpStart = st
+			hasSNMPStart = true
+		}
+	}
+
+	var prevNetDev NetDevStats
+	var hasPrevNetDev bool
+	if deps.readNetDev != nil {
+		if nd, err := deps.readNetDev(); err == nil {
+			prevNetDev = nd
+			hasPrevNetDev = true
+		}
+	}
+
+	var prevSNMPUdp SNMPUdpStats
+	var hasPrevSNMPUdp bool
+	if deps.readSNMPUdp != nil {
+		if u, err := deps.readSNMPUdp(); err == nil {
+			prevSNMPUdp = u
+			hasPrevSNMPUdp = true
+		}
+	}
+
+	startTime := deps.now()
+	lastTickTime := startTime
+
+	var sawTCP bool
+	var sawUDPNIC bool
+	var totalRetrans uint64
+	var totalSegsOut uint64
+	var totalBusyUs uint64
+	var totalSndbufLimUs uint64
+	var totalRwndLimUs uint64
+	var deliveryRateSum float64
+	var rttSamplesMs []float64
+	var rttVarSamplesMs []float64
+	minRTTMs := math.MaxFloat64
+
+	tickCh, stopTicker := deps.newTicker(cfg.SampleInterval)
+	defer stopTicker()
+
+	sampleOnce := func(now time.Time) (int, tickAggregate, string, uint64, error) {
+		dt := now.Sub(lastTickTime)
+		if dt <= 0 {
+			dt = cfg.SampleInterval
+		}
+		lastTickTime = now
+		dtSec := dt.Seconds()
+
+		var currList []SocketMetrics
+		var tickAgg tickAggregate
+		if !skipTCPQuery {
+			var err error
+			currList, err = deps.queryRemoteSockets(cfg.RemoteIPs, cfg.RemotePort)
+			if err != nil {
+				return 0, tickAggregate{}, "", 0, err
+			}
+			currMap := indexSockets(currList)
+			tickAgg = aggregateSocketTick(currList, prevSockets, dtSec)
+			prevSockets = currMap
+			// Outbound client/gateway direction: BytesReceived is download, BytesAcked is upload.
+			tickAgg.deltaDownBytes, tickAgg.deltaUpBytes = tickAgg.deltaUpBytes, tickAgg.deltaDownBytes
+			tickAgg.downBps, tickAgg.upBps = tickAgg.upBps, tickAgg.downBps
+		}
+
+		var hasNIC bool
+		var nicDeltaRx, nicDeltaTx uint64
+		var nicDownBps, nicUpBps float64
+		if deps.readNetDev != nil {
+			if nd, err := deps.readNetDev(); err == nil {
+				if hasPrevNetDev {
+					nicDeltaRx = safeDelta(nd.RxBytes, prevNetDev.RxBytes)
+					nicDeltaTx = safeDelta(nd.TxBytes, prevNetDev.TxBytes)
+					// Outbound client/gateway direction: RxBytes is download, TxBytes is upload.
+					nicDownBps = float64(nicDeltaRx) * 8.0 / dtSec
+					nicUpBps = float64(nicDeltaTx) * 8.0 / dtSec
+					hasNIC = true
+				}
+				prevNetDev = nd
+				hasPrevNetDev = true
+			}
+		}
+
+		var udpDeltaPkts uint64
+		if deps.readSNMPUdp != nil {
+			if u, err := deps.readSNMPUdp(); err == nil {
+				if hasPrevSNMPUdp {
+					udpDeltaPkts = safeDelta(u.InDatagrams, prevSNMPUdp.InDatagrams) +
+						safeDelta(u.OutDatagrams, prevSNMPUdp.OutDatagrams)
+				}
+				prevSNMPUdp = u
+				hasPrevSNMPUdp = true
+			}
+		}
+
+		var tickTransport string
+		tcpActivity := tickAgg.deltaDownBytes + tickAgg.deltaUpBytes
+		if !skipTCPQuery && (tcpActivity > 0 || tickAgg.deltaSegsOut > 0) {
+			tickTransport = "tcp"
+			sawTCP = true
+		} else if hasNIC && (nicDeltaRx > 0 || nicDeltaTx > 0 || udpDeltaPkts > 0) {
+			tickTransport = "udp/nic"
+			sawUDPNIC = true
+			tickAgg.deltaDownBytes = nicDeltaRx
+			tickAgg.deltaUpBytes = nicDeltaTx
+			tickAgg.downBps = nicDownBps
+			tickAgg.upBps = nicUpBps
+			// Prevent idle TCP sockets from poisoning RTT/retrans/delivery metrics.
+			tickAgg.hasRTT = false
+			tickAgg.hasRTTVar = false
+			tickAgg.avgRTTMs = 0
+			tickAgg.minRTTMs = 0
+			tickAgg.avgRTTVarMs = 0
+			tickAgg.deliveryBps = 0
+			tickAgg.deltaRetrans = 0
+			tickAgg.deltaSegsOut = 0
+			tickAgg.deltaBusyUs = 0
+			tickAgg.deltaSndbufUs = 0
+			tickAgg.deltaRwndUs = 0
+			tickAgg.retransPct = 0
+			tickAgg.sndbufPct = 0
+		}
+
+		summary.UDPPackets += udpDeltaPkts
+		recordActiveTick(
+			summary, dt, currList, tickAgg,
+			&totalRetrans, &totalSegsOut, &totalBusyUs,
+			&totalSndbufLimUs, &totalRwndLimUs, &deliveryRateSum,
+			&rttSamplesMs, &rttVarSamplesMs, &minRTTMs,
+		)
+
+		return len(currList), tickAgg, tickTransport, udpDeltaPkts, nil
+	}
+
+	finalize := func(reason string) *MonitorSummary {
+		return finalizeMonitorSummary(
+			summary, reason, sawTCP, sawUDPNIC, skipTCPQuery,
+			totalRetrans, totalSegsOut, totalBusyUs, totalSndbufLimUs, totalRwndLimUs,
+			deliveryRateSum, rttSamplesMs, rttVarSamplesMs, minRTTMs,
+			hasSNMPStart, snmpStart, deps.readSNMP,
+		)
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			now := deps.now()
+			if now.Sub(lastTickTime) >= 50*time.Millisecond {
+				_, _, _, _, _ = sampleOnce(now)
+			}
+			s := finalize("completed")
+			if onTick != nil {
+				onTick(MonitorTick{
+					State:      MonitorStateDone,
+					Elapsed:    now.Sub(startTime),
+					Transport:  s.Transport,
+					UDPPackets: s.UDPPackets,
+				})
+			}
+			return s, nil
+
+		case <-tickCh:
+			now := deps.now()
+			activeSockets, tickAgg, tickTransport, udpDeltaPkts, err := sampleOnce(now)
+			if err != nil {
+				return finalize("error"), err
+			}
+			if onTick != nil {
+				onTick(MonitorTick{
+					State:            MonitorStateActive,
+					Elapsed:          now.Sub(startTime),
+					ActiveSockets:    activeSockets,
+					DownBps:          tickAgg.downBps,
+					UpBps:            tickAgg.upBps,
+					AvgRTTMs:         tickAgg.avgRTTMs,
+					RetransRatePct:   tickAgg.retransPct,
+					SndbufLimitedPct: tickAgg.sndbufPct,
+					Transport:        tickTransport,
+					UDPPackets:       udpDeltaPkts,
+				})
+			}
+		}
 	}
 }
 
@@ -251,66 +491,12 @@ func runPassiveMonitor(ctx context.Context, cfg MonitorConfig, onTick func(Monit
 	defer stopTicker()
 
 	finalize := func(reason string) *MonitorSummary {
-		summary.StopReason = reason
-		switch {
-		case sawTCP && sawUDPNIC:
-			summary.Transport = "mixed"
-		case sawTCP:
-			summary.Transport = "tcp"
-		case sawUDPNIC:
-			summary.Transport = "udp/nic"
-		}
-		if summary.ActiveDuration > 0 {
-			secs := summary.ActiveDuration.Seconds()
-			summary.AvgDownBps = float64(summary.TotalDownBytes) * 8.0 / secs
-			summary.AvgUpBps = float64(summary.TotalUpBytes) * 8.0 / secs
-		}
-		if summary.SamplesCount > 0 {
-			summary.DeliveryRateBps = deliveryRateSum / float64(summary.SamplesCount)
-		}
-		if len(rttSamplesMs) > 0 {
-			var sum float64
-			for _, v := range rttSamplesMs {
-				sum += v
-			}
-			summary.AvgRTTMs = sum / float64(len(rttSamplesMs))
-			sorted := append([]float64(nil), rttSamplesMs...)
-			sort.Float64s(sorted)
-			idx := int(math.Ceil(0.95*float64(len(sorted)))) - 1
-			if idx < 0 {
-				idx = 0
-			}
-			summary.P95RTTMs = sorted[idx]
-		}
-		if minRTTMs < math.MaxFloat64 {
-			summary.MinRTTMs = minRTTMs
-		}
-		if len(rttVarSamplesMs) > 0 {
-			var sum float64
-			for _, v := range rttVarSamplesMs {
-				sum += v
-			}
-			summary.JitterMs = sum / float64(len(rttVarSamplesMs))
-		} else if len(rttSamplesMs) > 1 {
-			summary.JitterMs = stdDev(rttSamplesMs, summary.AvgRTTMs)
-		}
-		if totalSegsOut > 0 {
-			summary.RetransRatePct = clampPct(float64(totalRetrans) / float64(totalSegsOut) * 100.0)
-		}
-		if totalBusyUs > 0 {
-			summary.SndbufLimitedPct = clampPct(float64(totalSndbufLimUs) / float64(totalBusyUs) * 100.0)
-			summary.RwndLimitedPct = clampPct(float64(totalRwndLimUs) / float64(totalBusyUs) * 100.0)
-		}
-		if hasSNMPStart && sawTCP {
-			if snmpEnd, err := deps.readSNMP(); err == nil {
-				dOut := safeDelta(snmpEnd.OutSegs, snmpStart.OutSegs)
-				dRetrans := safeDelta(snmpEnd.RetransSegs, snmpStart.RetransSegs)
-				if dOut > 0 {
-					summary.SNMPRetransRatePct = clampPct(float64(dRetrans) / float64(dOut) * 100.0)
-				}
-			}
-		}
-		return summary
+		return finalizeMonitorSummary(
+			summary, reason, sawTCP, sawUDPNIC, false,
+			totalRetrans, totalSegsOut, totalBusyUs, totalSndbufLimUs, totalRwndLimUs,
+			deliveryRateSum, rttSamplesMs, rttVarSamplesMs, minRTTMs,
+			hasSNMPStart, snmpStart, deps.readSNMP,
+		)
 	}
 
 	for {
@@ -617,6 +803,82 @@ func aggregateSocketTick(curr []SocketMetrics, prev map[socketKey]SocketMetrics,
 		agg.sndbufPct = clampPct(float64(agg.deltaSndbufUs) / float64(agg.deltaBusyUs) * 100.0)
 	}
 	return agg
+}
+
+func finalizeMonitorSummary(
+	summary *MonitorSummary,
+	reason string,
+	sawTCP, sawUDPNIC, defaultUDPNIC bool,
+	totalRetrans, totalSegsOut, totalBusyUs, totalSndbufLimUs, totalRwndLimUs uint64,
+	deliveryRateSum float64,
+	rttSamplesMs, rttVarSamplesMs []float64,
+	minRTTMs float64,
+	hasSNMPStart bool,
+	snmpStart SNMPTcpStats,
+	readSNMP func() (SNMPTcpStats, error),
+) *MonitorSummary {
+	summary.StopReason = reason
+	switch {
+	case sawTCP && sawUDPNIC:
+		summary.Transport = "mixed"
+	case sawTCP:
+		summary.Transport = "tcp"
+	case sawUDPNIC:
+		summary.Transport = "udp/nic"
+	case defaultUDPNIC:
+		summary.Transport = "udp/nic"
+	}
+	if summary.ActiveDuration > 0 {
+		secs := summary.ActiveDuration.Seconds()
+		summary.AvgDownBps = float64(summary.TotalDownBytes) * 8.0 / secs
+		summary.AvgUpBps = float64(summary.TotalUpBytes) * 8.0 / secs
+	}
+	if summary.SamplesCount > 0 {
+		summary.DeliveryRateBps = deliveryRateSum / float64(summary.SamplesCount)
+	}
+	if len(rttSamplesMs) > 0 {
+		var sum float64
+		for _, v := range rttSamplesMs {
+			sum += v
+		}
+		summary.AvgRTTMs = sum / float64(len(rttSamplesMs))
+		sorted := append([]float64(nil), rttSamplesMs...)
+		sort.Float64s(sorted)
+		idx := int(math.Ceil(0.95*float64(len(sorted)))) - 1
+		if idx < 0 {
+			idx = 0
+		}
+		summary.P95RTTMs = sorted[idx]
+	}
+	if minRTTMs < math.MaxFloat64 {
+		summary.MinRTTMs = minRTTMs
+	}
+	if len(rttVarSamplesMs) > 0 {
+		var sum float64
+		for _, v := range rttVarSamplesMs {
+			sum += v
+		}
+		summary.JitterMs = sum / float64(len(rttVarSamplesMs))
+	} else if len(rttSamplesMs) > 1 {
+		summary.JitterMs = stdDev(rttSamplesMs, summary.AvgRTTMs)
+	}
+	if totalSegsOut > 0 {
+		summary.RetransRatePct = clampPct(float64(totalRetrans) / float64(totalSegsOut) * 100.0)
+	}
+	if totalBusyUs > 0 {
+		summary.SndbufLimitedPct = clampPct(float64(totalSndbufLimUs) / float64(totalBusyUs) * 100.0)
+		summary.RwndLimitedPct = clampPct(float64(totalRwndLimUs) / float64(totalBusyUs) * 100.0)
+	}
+	if hasSNMPStart && sawTCP && readSNMP != nil {
+		if snmpEnd, err := readSNMP(); err == nil {
+			dOut := safeDelta(snmpEnd.OutSegs, snmpStart.OutSegs)
+			dRetrans := safeDelta(snmpEnd.RetransSegs, snmpStart.RetransSegs)
+			if dOut > 0 {
+				summary.SNMPRetransRatePct = clampPct(float64(dRetrans) / float64(dOut) * 100.0)
+			}
+		}
+	}
+	return summary
 }
 
 func recordActiveTick(

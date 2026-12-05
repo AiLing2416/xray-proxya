@@ -557,3 +557,189 @@ func TestClassifyRoute_UDPNIC_RTTFallbackForBDP(t *testing.T) {
 		t.Fatalf("expected TargetBufBytes >= 16 MiB, got %d", diag.TargetBufBytes)
 	}
 }
+
+func TestClassifyRelayGroup(t *testing.T) {
+	caps := HostCapabilities{
+		TotalRAMBytes:       2 * gib,
+		CPUCores:            2,
+		AvailableCC:         []string{"cubic", "bbr"},
+		CurrentCC:           "cubic",
+		CurrentQdisc:        "fq_codel",
+		SupportsQdiscSysctl: true,
+		HasBBR:              true,
+		HasFQ:               true,
+		MaxSafeBufBytes:     32 * mib,
+	}
+
+	t.Run("single_relay_tier2_plus", func(t *testing.T) {
+		results := []RelayBenchmarkResult{
+			{
+				Alias:         "dmit",
+				TargetAddr:    "1.2.3.4",
+				TargetPort:    443,
+				Transport:     "tcp",
+				SingleDownBps: 80e6,
+				MultiDownBps:  280e6,
+				IdleRTTMs:     150,
+				Telemetry: &Stage3Metrics{
+					AvgDownBps:       250e6,
+					PeakDownBps:      300e6,
+					MinRTTMs:         148,
+					AvgRTTMs:         155,
+					P95RTTMs:         180,
+					RetransRatePct:   0.3,
+					SndbufLimitedPct: 18.0,
+				},
+			},
+		}
+		diag := ClassifyRelayGroup(caps, results)
+		if diag.Tier != Tier2Plus {
+			t.Fatalf("expected Tier2Plus, got %s (%s)", diag.Tier, diag.Summary)
+		}
+		if diag.EstimatedBDPBytes < 4*mib {
+			t.Fatalf("expected BDP >= 4 MiB, got %d", diag.EstimatedBDPBytes)
+		}
+		if diag.TargetBufBytes < 8*mib || diag.TargetBufBytes > 32*mib {
+			t.Fatalf("unexpected TargetBufBytes: %d", diag.TargetBufBytes)
+		}
+	})
+
+	t.Run("multi_relay_peak_bdp_and_ram_cap", func(t *testing.T) {
+		smallCaps := caps
+		smallCaps.MaxSafeBufBytes = 16 * mib
+
+		results := []RelayBenchmarkResult{
+			{
+				Alias:         "hk",
+				SingleDownBps: 200e6,
+				MultiDownBps:  220e6,
+				IdleRTTMs:     30,
+				Telemetry:     &Stage3Metrics{AvgDownBps: 210e6, MinRTTMs: 30, P95RTTMs: 38, RetransRatePct: 0.1},
+			},
+			{
+				Alias:         "us-west",
+				SingleDownBps: 150e6,
+				MultiDownBps:  600e6,
+				IdleRTTMs:     160,
+				Telemetry:     &Stage3Metrics{AvgDownBps: 550e6, PeakDownBps: 600e6, MinRTTMs: 160, P95RTTMs: 185, RetransRatePct: 0.4},
+			},
+		}
+		diag := ClassifyRelayGroup(smallCaps, results)
+		if diag.Tier != Tier2Plus {
+			t.Fatalf("expected Tier2Plus, got %s", diag.Tier)
+		}
+		// Peak BDP from us-west: 600Mbps * 160ms = 12MB (~11.4 MiB) -> 2*BDP clamped to 16 MiB RAM cap.
+		if diag.EstimatedBDPBytes < 10*mib {
+			t.Fatalf("expected peak BDP >= 10 MiB from us-west, got %d", diag.EstimatedBDPBytes)
+		}
+		if diag.TargetBufBytes != 16*mib {
+			t.Fatalf("expected TargetBufBytes clamped to 16 MiB RAM cap, got %d", diag.TargetBufBytes)
+		}
+	})
+
+	t.Run("multi_relay_worst_line_congestion_guardrail", func(t *testing.T) {
+		results := []RelayBenchmarkResult{
+			{
+				Alias:         "us-fast",
+				SingleDownBps: 300e6,
+				MultiDownBps:  600e6,
+				IdleRTTMs:     150,
+				Telemetry:     &Stage3Metrics{AvgDownBps: 550e6, MinRTTMs: 150, P95RTTMs: 170, RetransRatePct: 0.2},
+			},
+			{
+				Alias:         "lossy-line",
+				SingleDownBps: 40e6,
+				MultiDownBps:  60e6,
+				IdleRTTMs:     180,
+				Telemetry:     &Stage3Metrics{AvgDownBps: 50e6, MinRTTMs: 180, P95RTTMs: 320, JitterMs: 42, RetransRatePct: 4.5},
+			},
+		}
+		diag := ClassifyRelayGroup(caps, results)
+		if diag.Tier != Tier3Congested {
+			t.Fatalf("expected Tier3Congested due to lossy-line guardrail, got %s", diag.Tier)
+		}
+		if diag.TargetBufBytes > 8*mib {
+			t.Fatalf("expected TargetBufBytes capped at <= 8 MiB under congestion guardrail, got %d", diag.TargetBufBytes)
+		}
+	})
+}
+
+func TestScoreRelayGroup(t *testing.T) {
+	diag := Diagnosis{Tier: Tier2Plus}
+
+	baseline := []RelayBenchmarkResult{
+		{
+			Alias:        "dmit",
+			MultiDownBps: 150e6,
+			IdleRTTMs:    140,
+			Telemetry:    &Stage3Metrics{AvgDownBps: 150e6, MinRTTMs: 140, P95RTTMs: 165, RetransRatePct: 0.4, SndbufLimitedPct: 20},
+		},
+		{
+			Alias:        "hy2-node",
+			Transport:    "hysteria2",
+			MultiDownBps: 100e6,
+			IdleRTTMs:    120,
+			LoadRTTMs:    145,
+			// No TCP_INFO Telemetry (UDP/Hysteria2 fallback)
+		},
+	}
+
+	t.Run("all_relays_improve_no_guardrail_violation", func(t *testing.T) {
+		cand := []RelayBenchmarkResult{
+			{
+				Alias:        "dmit",
+				MultiDownBps: 300e6,
+				IdleRTTMs:    140,
+				Telemetry:    &Stage3Metrics{AvgDownBps: 300e6, MinRTTMs: 140, P95RTTMs: 160, RetransRatePct: 0.5, SndbufLimitedPct: 0},
+			},
+			{
+				Alias:        "hy2-node",
+				Transport:    "hysteria2",
+				MultiDownBps: 150e6,
+				IdleRTTMs:    120,
+				LoadRTTMs:    140,
+			},
+		}
+		res := ScoreRelayGroup(baseline, cand, diag)
+		if res.AnyGuardrailBroken || res.Aggregate.GuardrailViolated {
+			t.Fatalf("unexpected guardrail violation: %+v", res)
+		}
+		if len(res.PerRelay) != 2 {
+			t.Fatalf("expected 2 per-relay scores, got %d", len(res.PerRelay))
+		}
+		// dmit +100%, hy2-node +50% => avg +75%
+		if res.Aggregate.ThroughputGainPct < 70 || res.Aggregate.ThroughputGainPct > 80 {
+			t.Fatalf("expected aggregate ThroughputGainPct ~75%%, got %.2f", res.Aggregate.ThroughputGainPct)
+		}
+		if res.Aggregate.TotalScore <= 150 {
+			t.Fatalf("expected high aggregate TotalScore > 150, got %.2f", res.Aggregate.TotalScore)
+		}
+	})
+
+	t.Run("one_relay_violates_retrans_guardrail", func(t *testing.T) {
+		cand := []RelayBenchmarkResult{
+			{
+				Alias:        "dmit",
+				MultiDownBps: 300e6,
+				IdleRTTMs:    140,
+				Telemetry:    &Stage3Metrics{AvgDownBps: 300e6, MinRTTMs: 140, P95RTTMs: 160, RetransRatePct: 0.5},
+			},
+			{
+				Alias:        "hy2-node",
+				MultiDownBps: 120e6,
+				IdleRTTMs:    120,
+				Telemetry:    &Stage3Metrics{AvgDownBps: 120e6, MinRTTMs: 120, P95RTTMs: 150, RetransRatePct: 9.0},
+			},
+		}
+		res := ScoreRelayGroup(baseline, cand, diag)
+		if !res.AnyGuardrailBroken || !res.Aggregate.GuardrailViolated {
+			t.Fatalf("expected AnyGuardrailBroken=true when hy2-node violates retrans guardrail")
+		}
+		if res.PerRelay[0].Score.GuardrailViolated {
+			t.Fatalf("did not expect dmit to violate guardrail")
+		}
+		if !res.PerRelay[1].Score.GuardrailViolated {
+			t.Fatalf("expected hy2-node to violate guardrail")
+		}
+	})
+}

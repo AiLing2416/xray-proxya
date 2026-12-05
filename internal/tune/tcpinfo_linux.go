@@ -20,6 +20,8 @@ const (
 	nlAttrHeaderSize = 4
 )
 
+type socketFilterFn func(localPort, remotePort uint16, remoteIP net.IP) bool
+
 // QueryPortSockets queries the Linux kernel via NETLINK_SOCK_DIAG for active
 // established TCP sockets on the given local ports (both AF_INET and AF_INET6).
 // If ports is empty, it returns all established non-loopback TCP sockets.
@@ -29,6 +31,58 @@ func QueryPortSockets(ports []uint16) ([]SocketMetrics, error) {
 		portSet[p] = struct{}{}
 	}
 
+	return querySocketsWithFilter(func(localPort, _ uint16, remoteIP net.IP) bool {
+		if len(portSet) > 0 {
+			_, ok := portSet[localPort]
+			return ok
+		}
+		return !remoteIP.IsLoopback()
+	})
+}
+
+// QueryRemoteSockets queries the Linux kernel via NETLINK_SOCK_DIAG for active
+// established TCP sockets matching the given remote IPs and remote port (both
+// AF_INET and AF_INET6, including IPv4-mapped IPv6 ::ffff:x.x.x.x).
+// If remotePort is 0, any remote port matches. If remoteIPs is empty, all
+// non-loopback remote IPs match.
+func QueryRemoteSockets(remoteIPs []net.IP, remotePort uint16) ([]SocketMetrics, error) {
+	targets := normalizeIPList(remoteIPs)
+	return querySocketsWithFilter(func(_, rPort uint16, remoteIP net.IP) bool {
+		if remotePort > 0 && rPort != remotePort {
+			return false
+		}
+		if len(targets) > 0 {
+			return matchRemoteIP(remoteIP, targets)
+		}
+		return !remoteIP.IsLoopback()
+	})
+}
+
+func normalizeIPList(ips []net.IP) []net.IP {
+	out := make([]net.IP, 0, len(ips))
+	for _, ip := range ips {
+		if len(ip) == 0 {
+			continue
+		}
+		if v4 := ip.To4(); v4 != nil {
+			out = append(out, v4)
+		} else {
+			out = append(out, ip)
+		}
+	}
+	return out
+}
+
+func matchRemoteIP(remoteIP net.IP, targets []net.IP) bool {
+	for _, t := range targets {
+		if remoteIP.Equal(t) {
+			return true
+		}
+	}
+	return false
+}
+
+func querySocketsWithFilter(filter socketFilterFn) ([]SocketMetrics, error) {
 	fd, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_RAW|unix.SOCK_CLOEXEC, unix.NETLINK_SOCK_DIAG)
 	if err != nil {
 		return nil, err
@@ -45,7 +99,7 @@ func QueryPortSockets(ports []uint16) ([]SocketMetrics, error) {
 	var out []SocketMetrics
 	families := []uint8{unix.AF_INET, unix.AF_INET6}
 	for i, family := range families {
-		sockets, err := queryFamilySockets(fd, family, uint32(i+1), portSet)
+		sockets, err := queryFamilySockets(fd, family, uint32(i+1), filter)
 		if err != nil {
 			// Gracefully skip AF_INET6 on IPv6-disabled hosts.
 			if family == unix.AF_INET6 && (errors.Is(err, unix.EAFNOSUPPORT) || errors.Is(err, unix.ENOENT)) {
@@ -58,7 +112,7 @@ func QueryPortSockets(ports []uint16) ([]SocketMetrics, error) {
 	return out, nil
 }
 
-func queryFamilySockets(fd int, family uint8, seq uint32, portSet map[uint16]struct{}) ([]SocketMetrics, error) {
+func queryFamilySockets(fd int, family uint8, seq uint32, filter socketFilterFn) ([]SocketMetrics, error) {
 	req := buildInetDiagReq(family, seq)
 	if err := unix.Sendto(fd, req, 0, &unix.SockaddrNetlink{Family: unix.AF_NETLINK}); err != nil {
 		return nil, err
@@ -98,7 +152,7 @@ func queryFamilySockets(fd int, family uint8, seq uint32, portSet map[uint16]str
 				}
 				done = true
 			case unix.SOCK_DIAG_BY_FAMILY:
-				sm, ok := parseInetDiagMsg(m.Data, portSet)
+				sm, ok := parseInetDiagMsg(m.Data, filter)
 				if ok {
 					out = append(out, sm)
 				}
@@ -137,7 +191,7 @@ func buildInetDiagReq(family uint8, seq uint32) []byte {
 	return buf
 }
 
-func parseInetDiagMsg(data []byte, portSet map[uint16]struct{}) (SocketMetrics, bool) {
+func parseInetDiagMsg(data []byte, filter socketFilterFn) (SocketMetrics, bool) {
 	if len(data) < inetDiagMsgSize {
 		return SocketMetrics{}, false
 	}
@@ -151,12 +205,6 @@ func parseInetDiagMsg(data []byte, portSet map[uint16]struct{}) (SocketMetrics, 
 	localPort := binary.BigEndian.Uint16(data[4:6])
 	remotePort := binary.BigEndian.Uint16(data[6:8])
 
-	if len(portSet) > 0 {
-		if _, ok := portSet[localPort]; !ok {
-			return SocketMetrics{}, false
-		}
-	}
-
 	var remoteIP net.IP
 	switch family {
 	case unix.AF_INET:
@@ -167,7 +215,7 @@ func parseInetDiagMsg(data []byte, portSet map[uint16]struct{}) (SocketMetrics, 
 		return SocketMetrics{}, false
 	}
 
-	if len(portSet) == 0 && remoteIP.IsLoopback() {
+	if filter != nil && !filter(localPort, remotePort, remoteIP) {
 		return SocketMetrics{}, false
 	}
 

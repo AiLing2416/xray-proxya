@@ -1024,3 +1024,231 @@ func TestRunPassiveMonitor_TCPPrimaryStrictWithBackgroundUDP(t *testing.T) {
 		t.Fatalf("expected TotalDownBytes=1000000 from TCP_INFO (not NIC), got %d", summary.TotalDownBytes)
 	}
 }
+
+func (c *fakeClock) windowDeps(
+	remoteQueryFn func([]net.IP, uint16) ([]SocketMetrics, error),
+	snmpFn func() (SNMPTcpStats, error),
+	netDevFn func() (NetDevStats, error),
+	snmpUdpFn func() (SNMPUdpStats, error),
+) monitorDeps {
+	return monitorDeps{
+		queryRemoteSockets: func(ips []net.IP, port uint16) ([]SocketMetrics, error) {
+			res, err := remoteQueryFn(ips, port)
+			c.mu.Lock()
+			isBaseline := !c.baseline
+			c.baseline = true
+			c.mu.Unlock()
+			if !isBaseline {
+				c.ackCh <- struct{}{}
+			}
+			return res, err
+		},
+		readSNMP:    snmpFn,
+		readNetDev:  netDevFn,
+		readSNMPUdp: snmpUdpFn,
+		now: func() time.Time {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			return c.now
+		},
+		newTicker: func(time.Duration) (<-chan time.Time, func()) {
+			close(c.readyCh)
+			return c.tickCh, func() {}
+		},
+	}
+}
+
+func TestRunWindowMonitor_TCPOutbound(t *testing.T) {
+	clk := newFakeClock()
+
+	// Outbound client/gateway socket downloading from remote relay 203.0.113.10:443:
+	// BytesReceived = download, BytesAcked = upload.
+	sockSnaps := [][]SocketMetrics{
+		{{LocalPort: 51234, RemoteIP: "203.0.113.10", RemotePort: 443, State: 1, BytesReceived: 0, BytesAcked: 0, SegsOut: 10, TotalRetrans: 0, BusyTimeUs: 100_000}},
+		{{LocalPort: 51234, RemoteIP: "203.0.113.10", RemotePort: 443, State: 1, BytesReceived: 2_000_000, BytesAcked: 100_000, SegsOut: 1010, TotalRetrans: 5, BusyTimeUs: 1_100_000, SndbufLimUs: 110_000, RTTMicros: 120_000, MinRTTMicros: 110_000, RTTVarMicros: 4_000, DeliveryRate: 2_000_000}},
+		{{LocalPort: 51234, RemoteIP: "203.0.113.10", RemotePort: 443, State: 1, BytesReceived: 6_000_000, BytesAcked: 300_000, SegsOut: 3010, TotalRetrans: 15, BusyTimeUs: 2_100_000, SndbufLimUs: 210_000, RTTMicros: 140_000, MinRTTMicros: 110_000, RTTVarMicros: 6_000, DeliveryRate: 4_000_000}},
+	}
+	snmpSnaps := []SNMPTcpStats{
+		{OutSegs: 100, RetransSegs: 1},
+		{OutSegs: 3100, RetransSegs: 16},
+	}
+
+	sIdx, snmpIdx := 0, 0
+	deps := clk.windowDeps(
+		func([]net.IP, uint16) ([]SocketMetrics, error) {
+			s := sockSnaps[sIdx]
+			if sIdx < len(sockSnaps)-1 {
+				sIdx++
+			}
+			return s, nil
+		},
+		func() (SNMPTcpStats, error) {
+			st := snmpSnaps[snmpIdx]
+			if snmpIdx < len(snmpSnaps)-1 {
+				snmpIdx++
+			}
+			return st, nil
+		},
+		nil,
+		nil,
+	)
+
+	cfg := WindowMonitorConfig{
+		RemoteIPs:      []net.IP{net.ParseIP("203.0.113.10")},
+		RemotePort:     443,
+		SampleInterval: time.Second,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var ticks []MonitorTick
+	doneCh := make(chan struct{})
+	var summary *MonitorSummary
+	var runErr error
+
+	go func() {
+		defer close(doneCh)
+		summary, runErr = runWindowMonitor(ctx, cfg, func(tk MonitorTick) {
+			ticks = append(ticks, tk)
+		}, deps)
+	}()
+
+	clk.advance(time.Second)
+	clk.advance(time.Second)
+	cancel()
+	<-doneCh
+
+	if runErr != nil {
+		t.Fatalf("unexpected error: %v", runErr)
+	}
+	if summary.StopReason != "completed" {
+		t.Fatalf("expected StopReason=completed, got %q", summary.StopReason)
+	}
+	if summary.Transport != "tcp" {
+		t.Fatalf("expected Transport=tcp, got %q", summary.Transport)
+	}
+	if summary.SamplesCount != 2 {
+		t.Fatalf("expected SamplesCount=2, got %d", summary.SamplesCount)
+	}
+	if summary.TotalDownBytes != 6_000_000 {
+		t.Fatalf("expected TotalDownBytes=6000000 (BytesReceived), got %d", summary.TotalDownBytes)
+	}
+	if summary.TotalUpBytes != 300_000 {
+		t.Fatalf("expected TotalUpBytes=300000 (BytesAcked), got %d", summary.TotalUpBytes)
+	}
+	if summary.AvgDownBps != 24_000_000 {
+		t.Fatalf("expected AvgDownBps=24000000, got %v", summary.AvgDownBps)
+	}
+	if summary.PeakDownBps != 32_000_000 {
+		t.Fatalf("expected PeakDownBps=32000000, got %v", summary.PeakDownBps)
+	}
+	if summary.MinRTTMs != 110.0 || summary.AvgRTTMs != 130.0 {
+		t.Fatalf("unexpected RTT: min=%v avg=%v", summary.MinRTTMs, summary.AvgRTTMs)
+	}
+	if summary.RetransRatePct < 0.49 || summary.RetransRatePct > 0.51 {
+		t.Fatalf("unexpected RetransRatePct: %v", summary.RetransRatePct)
+	}
+	if len(ticks) < 3 || ticks[0].State != MonitorStateActive || ticks[len(ticks)-1].State != MonitorStateDone {
+		t.Fatalf("unexpected tick sequence: %+v", ticks)
+	}
+}
+
+func TestRunWindowMonitor_UDPNIC_Hysteria2(t *testing.T) {
+	clk := newFakeClock()
+
+	netDevSnaps := []NetDevStats{
+		{RxBytes: 100_000, TxBytes: 10_000},
+		{RxBytes: 2_100_000, TxBytes: 110_000}, // +2MB RX = 16 Mbps down, +100KB TX = 800 kbps up
+		{RxBytes: 5_100_000, TxBytes: 210_000}, // +3MB RX = 24 Mbps down, +100KB TX = 800 kbps up
+	}
+	udpSnaps := []SNMPUdpStats{
+		{InDatagrams: 1000, OutDatagrams: 500},
+		{InDatagrams: 2500, OutDatagrams: 1000},
+		{InDatagrams: 4500, OutDatagrams: 1500},
+	}
+
+	ndIdx, udpIdx := 0, 0
+	tcpQueried := false
+	deps := monitorDeps{
+		queryRemoteSockets: func([]net.IP, uint16) ([]SocketMetrics, error) {
+			tcpQueried = true
+			return nil, nil
+		},
+		readSNMP: func() (SNMPTcpStats, error) { return SNMPTcpStats{}, nil },
+		readNetDev: func() (NetDevStats, error) {
+			s := netDevSnaps[ndIdx]
+			if ndIdx < len(netDevSnaps)-1 {
+				ndIdx++
+			}
+			clk.mu.Lock()
+			isBase := !clk.baseline
+			clk.baseline = true
+			clk.mu.Unlock()
+			if !isBase {
+				clk.ackCh <- struct{}{}
+			}
+			return s, nil
+		},
+		readSNMPUdp: func() (SNMPUdpStats, error) {
+			s := udpSnaps[udpIdx]
+			if udpIdx < len(udpSnaps)-1 {
+				udpIdx++
+			}
+			return s, nil
+		},
+		now: func() time.Time {
+			clk.mu.Lock()
+			defer clk.mu.Unlock()
+			return clk.now
+		},
+		newTicker: func(time.Duration) (<-chan time.Time, func()) {
+			close(clk.readyCh)
+			return clk.tickCh, func() {}
+		},
+	}
+
+	cfg := WindowMonitorConfig{
+		RemoteIPs:      []net.IP{net.ParseIP("203.0.113.20")},
+		RemotePort:     443,
+		TransportHint:  "hysteria2",
+		SampleInterval: time.Second,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	doneCh := make(chan struct{})
+	var summary *MonitorSummary
+	var runErr error
+	go func() {
+		defer close(doneCh)
+		summary, runErr = runWindowMonitor(ctx, cfg, nil, deps)
+	}()
+
+	clk.advance(time.Second)
+	clk.advance(time.Second)
+	cancel()
+	<-doneCh
+
+	if runErr != nil {
+		t.Fatalf("unexpected error: %v", runErr)
+	}
+	if tcpQueried {
+		t.Fatalf("expected TCP socket query to be skipped for TransportHint=hysteria2")
+	}
+	if summary.Transport != "udp/nic" {
+		t.Fatalf("expected Transport=udp/nic, got %q", summary.Transport)
+	}
+	if summary.TotalDownBytes != 5_000_000 {
+		t.Fatalf("expected TotalDownBytes=5000000 (NIC RxBytes), got %d", summary.TotalDownBytes)
+	}
+	if summary.TotalUpBytes != 200_000 {
+		t.Fatalf("expected TotalUpBytes=200000 (NIC TxBytes), got %d", summary.TotalUpBytes)
+	}
+	if summary.PeakDownBps != 24_000_000 {
+		t.Fatalf("expected PeakDownBps=24000000, got %v", summary.PeakDownBps)
+	}
+	if summary.UDPPackets != 4500 {
+		t.Fatalf("expected UDPPackets=4500, got %d", summary.UDPPackets)
+	}
+	if summary.AvgRTTMs != 0 {
+		t.Fatalf("expected AvgRTTMs=0 for udp/nic, got %v", summary.AvgRTTMs)
+	}
+}
