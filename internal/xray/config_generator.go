@@ -7,8 +7,10 @@ import (
 	"net/url"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"xray-proxya/internal/config"
+	"xray-proxya/internal/pathd"
 	"xray-proxya/pkg/utils"
 )
 
@@ -423,6 +425,38 @@ func buildSniffingConfig(userCfg *config.UserConfig) map[string]interface{} {
 		"metadataOnly": true,
 		"routeOnly":    true,
 	}
+}
+
+// buildServerPathdDirectRule returns a targeted loopback direct rule for a
+// Server's configured PathLink listener so authenticated non-guest clients can
+// reach pathd without relaxing the general loopback SSRF guard.
+func buildServerPathdDirectRule(userCfg *config.UserConfig) (map[string]interface{}, bool) {
+	if userCfg == nil || userCfg.Role != config.RoleServer || strings.TrimSpace(userCfg.Path.Token) == "" {
+		return nil, false
+	}
+	listen := strings.TrimSpace(userCfg.Path.Listen)
+	if listen == "" {
+		listen = pathd.DefaultListenAddress
+	}
+	host, port, err := net.SplitHostPort(listen)
+	if err != nil {
+		return nil, false
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return nil, false
+	}
+	portNum, err := strconv.Atoi(port)
+	if err != nil || portNum < 1 || portNum > 65535 {
+		return nil, false
+	}
+	return map[string]interface{}{
+		"type":        "field",
+		"network":     "tcp",
+		"ip":          []string{ip.String()},
+		"port":        strconv.Itoa(portNum),
+		"outboundTag": "direct",
+	}, true
 }
 
 func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, testTarget string) ([]byte, error) {
@@ -1028,13 +1062,27 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 	}
 	rules = append(rules, buildDNSOutboundRoutingRulesWithHosts(selectedDNSAlias, selectedDNSServers, buildDNSHosts(userCfg, isGateway))...)
 
-	// Block inbound loopback access (127.0.0.0/8, ::1/128) to prevent SSRF to local services such as APIInbound
-	rules = append(rules, map[string]interface{}{"type": "field", "ip": []string{"127.0.0.0/8", "::1/128"}, "outboundTag": "blocked"})
+	// Guests are isolated from private and loopback targets before PathLink and
+	// chained-relay rules so untrusted guests cannot reach pathd or next-hop private networks.
+	var guestUsers []string
+	for _, guest := range userCfg.Guests {
+		if guest.Enabled {
+			guestUsers = append(guestUsers, guestUserEmail(guest.Alias))
+		}
+	}
+	if len(guestUsers) > 0 {
+		rules = append(rules, map[string]interface{}{
+			"type":        "field",
+			"user":        guestUsers,
+			"ip":          privateIPCIDRsCopy(),
+			"outboundTag": "blocked",
+		})
+	}
 
 	// Only an outbound explicitly opted into private targets may route its
-	// relay user before the private-IP guard. This supports chained relays to
-	// a next-hop loopback service (such as remote pathd) without exposing a
-	// next-hop private network to every relay link by default.
+	// relay user before the loopback and private-IP guards. This supports
+	// chained relays to a next-hop loopback service (such as remote pathd)
+	// without exposing local loopback or next-hop private networks to every relay link.
 	for _, co := range userCfg.CustomOutbounds {
 		if !co.Enabled || !co.AllowPrivateTargets {
 			continue
@@ -1045,6 +1093,13 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 			"outboundTag": "outbound-" + co.Alias,
 		})
 	}
+
+	if pathdRule, ok := buildServerPathdDirectRule(userCfg); ok {
+		rules = append(rules, pathdRule)
+	}
+
+	// Block inbound loopback access (127.0.0.0/8, ::1/128) to prevent SSRF to local services such as APIInbound
+	rules = append(rules, map[string]interface{}{"type": "field", "ip": []string{"127.0.0.0/8", "::1/128"}, "outboundTag": "blocked"})
 
 	allowPrivateByAlias := make(map[string]bool)
 	for _, co := range userCfg.CustomOutbounds {
@@ -1098,21 +1153,7 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 		}
 	}
 
-	// Guests are isolated from private network targets before the generic private-IP -> direct rule.
-	var guestUsers []string
-	for _, guest := range userCfg.Guests {
-		if guest.Enabled {
-			guestUsers = append(guestUsers, guestUserEmail(guest.Alias))
-		}
-	}
-	if len(guestUsers) > 0 {
-		rules = append(rules, map[string]interface{}{
-			"type":        "field",
-			"user":        guestUsers,
-			"ip":          privateIPCIDRsCopy(),
-			"outboundTag": "blocked",
-		})
-	}
+	// Route authenticated guest outbound traffic (private targets already blocked above).
 	for _, guest := range userCfg.Guests {
 		if !guest.Enabled {
 			continue

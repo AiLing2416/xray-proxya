@@ -2307,3 +2307,134 @@ func TestGenerateXrayJSONGatewayDNSMode(t *testing.T) {
 		t.Fatal("port 53 -> dns-out rule must be retained when dns_mode=local")
 	}
 }
+
+func TestGenerateXrayJSON_ServerPathLinkRoutingPrecedence(t *testing.T) {
+	cfg := &config.UserConfig{
+		UUID:       "11111111-2222-3333-4444-555555555555",
+		Role:       config.RoleServer,
+		APIInbound: 10085,
+		Path: config.PathConfig{
+			Listen: "127.0.0.1:2828",
+			Token:  "secret-path-token",
+		},
+		CustomOutbounds: []config.CustomOutbound{
+			{
+				Alias:               "hop-private",
+				Enabled:             true,
+				UserUUID:            "22222222-3333-4444-5555-666666666666",
+				AllowPrivateTargets: true,
+				Config:              map[string]interface{}{"protocol": "freedom"},
+			},
+			{
+				Alias:               "hop-public",
+				Enabled:             true,
+				UserUUID:            "33333333-4444-5555-6666-777777777777",
+				AllowPrivateTargets: false,
+				Config:              map[string]interface{}{"protocol": "freedom"},
+			},
+		},
+		Guests: []config.GuestConfig{
+			{
+				Alias:   "alice",
+				UUID:    "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+				Enabled: true,
+			},
+		},
+	}
+
+	parsed := generateAndDecodeXrayConfig(t, cfg, "")
+	rules := getMap(t, parsed, "routing")["rules"].([]interface{})
+
+	idxGuestBlock := -1
+	idxPrivateRelayUser := -1
+	idxPathdDirect := -1
+	idxLoopbackBlock := -1
+	idxGuestRoute := -1
+	idxPrivateCIDRDirect := -1
+	idxPublicRelayUser := -1
+
+	for i, raw := range rules {
+		rule, _ := raw.(map[string]interface{})
+		outbound, _ := rule["outboundTag"].(string)
+		switch {
+		case outbound == "blocked" && containsString(rule["user"], "guest-alice") && containsString(rule["ip"], "127.0.0.0/8"):
+			idxGuestBlock = i
+		case outbound == "outbound-hop-private" && containsString(rule["user"], "relay-hop-private"):
+			idxPrivateRelayUser = i
+		case outbound == "direct" && rule["network"] == "tcp" && rule["port"] == "2828" && containsString(rule["ip"], "127.0.0.1"):
+			idxPathdDirect = i
+		case outbound == "blocked" && rule["user"] == nil && containsString(rule["ip"], "127.0.0.0/8") && containsString(rule["ip"], "::1/128"):
+			ips, _ := rule["ip"].([]interface{})
+			if len(ips) == 2 {
+				idxLoopbackBlock = i
+			}
+		case outbound == "direct" && containsString(rule["user"], "guest-alice"):
+			idxGuestRoute = i
+		case outbound == "direct" && rule["user"] == nil && containsString(rule["ip"], "10.0.0.0/8") && containsString(rule["ip"], "127.0.0.0/8"):
+			idxPrivateCIDRDirect = i
+		case outbound == "outbound-hop-public" && containsString(rule["user"], "relay-hop-public"):
+			idxPublicRelayUser = i
+		}
+	}
+
+	if idxGuestBlock < 0 || idxPrivateRelayUser < 0 || idxPathdDirect < 0 || idxLoopbackBlock < 0 || idxGuestRoute < 0 || idxPrivateCIDRDirect < 0 || idxPublicRelayUser < 0 {
+		t.Fatalf("missing expected rules: guestBlock=%d privateRelayUser=%d pathdDirect=%d loopbackBlock=%d guestRoute=%d privateCIDR=%d publicRelayUser=%d",
+			idxGuestBlock, idxPrivateRelayUser, idxPathdDirect, idxLoopbackBlock, idxGuestRoute, idxPrivateCIDRDirect, idxPublicRelayUser)
+	}
+	if !(idxGuestBlock < idxPrivateRelayUser && idxPrivateRelayUser < idxPathdDirect && idxPathdDirect < idxLoopbackBlock && idxLoopbackBlock < idxGuestRoute && idxGuestRoute < idxPrivateCIDRDirect && idxPrivateCIDRDirect < idxPublicRelayUser) {
+		t.Fatalf("unexpected rule order: guestBlock=%d < privateRelayUser=%d < pathdDirect=%d < loopbackBlock=%d < guestRoute=%d < privateCIDR=%d < publicRelayUser=%d",
+			idxGuestBlock, idxPrivateRelayUser, idxPathdDirect, idxLoopbackBlock, idxGuestRoute, idxPrivateCIDRDirect, idxPublicRelayUser)
+	}
+
+	// Custom IPv6 loopback listener and default empty listen address
+	cfg.Path = config.PathConfig{Listen: "[::1]:2929", Token: "secret-path-token"}
+	parsedV6 := generateAndDecodeXrayConfig(t, cfg, "")
+	v6Rules := getMap(t, parsedV6, "routing")["rules"].([]interface{})
+	foundV6Pathd := false
+	for _, raw := range v6Rules {
+		rule, _ := raw.(map[string]interface{})
+		if rule["outboundTag"] == "direct" && rule["network"] == "tcp" && rule["port"] == "2929" && containsString(rule["ip"], "::1") {
+			foundV6Pathd = true
+			break
+		}
+	}
+	if !foundV6Pathd {
+		t.Fatal("expected IPv6 pathd direct rule for [::1]:2929")
+	}
+
+	// Negative cases: missing token, non-loopback listen, or Gateway role must not emit pathd direct rule
+	hasPathdDirectRule := func(c *config.UserConfig) bool {
+		p := generateAndDecodeXrayConfig(t, c, "")
+		for _, raw := range getMap(t, p, "routing")["rules"].([]interface{}) {
+			rule, _ := raw.(map[string]interface{})
+			if rule["outboundTag"] == "direct" && rule["network"] == "tcp" && rule["port"] != nil {
+				return true
+			}
+		}
+		return false
+	}
+
+	cfgNoToken := *cfg
+	cfgNoToken.Path = config.PathConfig{Listen: "127.0.0.1:2828"}
+	if hasPathdDirectRule(&cfgNoToken) {
+		t.Fatal("server without path.token must not emit pathd direct rule")
+	}
+
+	cfgNonLoopback := *cfg
+	cfgNonLoopback.Path = config.PathConfig{Listen: "192.168.1.10:2828", Token: "secret-path-token"}
+	if hasPathdDirectRule(&cfgNonLoopback) {
+		t.Fatal("server with non-loopback path.listen must not emit pathd direct rule")
+	}
+
+	cfgGateway := &config.UserConfig{
+		Role: config.RoleGateway,
+		Path: config.PathConfig{Listen: "127.0.0.1:2828", Token: "secret-path-token"},
+		Gateway: config.GatewayConfig{
+			Mode:  "tproxy",
+			State: "proxy",
+		},
+	}
+	if hasPathdDirectRule(cfgGateway) {
+		t.Fatal("gateway role must not emit server pathd direct rule")
+	}
+}
