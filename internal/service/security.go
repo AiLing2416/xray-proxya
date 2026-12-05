@@ -49,17 +49,25 @@ func DirectRootServiceErrorFor(euid int, sudoUser, sudoUID, sudoCommand string) 
 	return utils.RequireRootShellFor(euid, sudoUser, sudoUID, sudoCommand, "system service")
 }
 
-// ValidateRootManagerBinary ensures the root manager binary matches the canonical path and permissions.
+// ValidateRootManagerBinary ensures the root manager binary matches an allowed canonical path and permissions.
 func ValidateRootManagerBinary() (string, error) {
-	path, err := filepath.EvalSymlinks(xray.GetXrayProxyaPath())
+	return validateRootManagerBinary(xray.GetXrayProxyaPath(), filepath.EvalSymlinks, ValidateRootOwnedExecutable)
+}
+
+func validateRootManagerBinary(rawPath string, evalSymlinks func(string) (string, error), validateExec func(string) (string, error)) (string, error) {
+	path, err := evalSymlinks(rawPath)
 	if err != nil {
 		return "", fmt.Errorf("resolve manager binary: %w", err)
 	}
 	path = filepath.Clean(path)
-	if path != RootManagerBinary {
-		return "", fmt.Errorf("root service binary must be %s, got %s", RootManagerBinary, path)
+	if !isAllowedRootManagerBinary(path) {
+		return "", fmt.Errorf("root service binary must be %s or %s, got %s", RootManagerBinary, PackagedManagerBinary, path)
 	}
-	return ValidateRootOwnedExecutable(path)
+	return validateExec(path)
+}
+
+func isAllowedRootManagerBinary(path string) bool {
+	return path == RootManagerBinary || path == PackagedManagerBinary
 }
 
 // ValidateRootOwnedExecutable verifies that an executable and its parent directories

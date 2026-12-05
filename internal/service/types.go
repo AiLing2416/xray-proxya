@@ -7,12 +7,13 @@ import (
 )
 
 const (
-	MainUnit           = "xray-proxya.service"
-	GatewayRestoreUnit = "xray-proxya-gateway-restore.service"
-	PathdUnit          = "xray-proxya-pathd.service"
-	SubUnit            = "xray-proxya-sub.service"
-	SubTemplateUnit    = "xray-proxya-sub@.service"
-	RootManagerBinary  = "/root/.local/bin/xray-proxya"
+	MainUnit              = "xray-proxya.service"
+	GatewayRestoreUnit    = "xray-proxya-gateway-restore.service"
+	PathdUnit             = "xray-proxya-pathd.service"
+	SubUnit               = "xray-proxya-sub.service"
+	SubTemplateUnit       = "xray-proxya-sub@.service"
+	RootManagerBinary     = "/root/.local/bin/xray-proxya"
+	PackagedManagerBinary = "/usr/bin/xray-proxya"
 )
 
 // Status represents the complete state of a managed systemd unit.

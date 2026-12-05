@@ -26,7 +26,7 @@ func FindXrayProxyaBinary() (string, error) {
 		filepath.Join(config.GetHomeDir(), ".local", "bin", "xray-proxya"),
 		RootManagerBinary,
 		"/usr/local/bin/xray-proxya",
-		"/usr/bin/xray-proxya",
+		PackagedManagerBinary,
 	}
 	if lp, err := exec.LookPath("xray-proxya"); err == nil {
 		candidates = append([]string{lp}, candidates...)

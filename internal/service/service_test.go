@@ -606,5 +606,127 @@ func TestManagerRestartMainUnitNonSystemdDoesNotDeadlock(t *testing.T) {
 	}
 }
 
+func TestValidateRootManagerBinary(t *testing.T) {
+	t.Run("accepts canonical root manager binary", func(t *testing.T) {
+		validated := ""
+		got, err := validateRootManagerBinary(
+			RootManagerBinary,
+			func(p string) (string, error) { return p, nil },
+			func(p string) (string, error) { validated = p; return p, nil },
+		)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got != RootManagerBinary || validated != RootManagerBinary {
+			t.Fatalf("got (%q, validated=%q), want %q", got, validated, RootManagerBinary)
+		}
+	})
+
+	t.Run("accepts packaged binary path", func(t *testing.T) {
+		validated := ""
+		got, err := validateRootManagerBinary(
+			PackagedManagerBinary,
+			func(p string) (string, error) { return p, nil },
+			func(p string) (string, error) { validated = p; return p, nil },
+		)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got != PackagedManagerBinary || validated != PackagedManagerBinary {
+			t.Fatalf("got (%q, validated=%q), want %q", got, validated, PackagedManagerBinary)
+		}
+	})
+
+	t.Run("accepts symlink resolving to packaged binary", func(t *testing.T) {
+		got, err := validateRootManagerBinary(
+			"/usr/bin/pathd",
+			func(p string) (string, error) { return PackagedManagerBinary, nil },
+			func(p string) (string, error) { return p, nil },
+		)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got != PackagedManagerBinary {
+			t.Fatalf("got %q, want %q", got, PackagedManagerBinary)
+		}
+	})
+
+	t.Run("rejects arbitrary paths", func(t *testing.T) {
+		for _, bad := range []string{
+			"/tmp/xray-proxya",
+			"/usr/local/bin/xray-proxya",
+			"/home/ailing/.local/bin/xray-proxya",
+			"/usr/bin/other-binary",
+		} {
+			validateCalled := false
+			_, err := validateRootManagerBinary(
+				bad,
+				func(p string) (string, error) { return p, nil },
+				func(p string) (string, error) { validateCalled = true; return p, nil },
+			)
+			if err == nil {
+				t.Fatalf("expected error for arbitrary path %q", bad)
+			}
+			if validateCalled {
+				t.Fatalf("validateExec should not be called for rejected path %q", bad)
+			}
+		}
+	})
+
+	t.Run("propagates symlink and executable validation errors", func(t *testing.T) {
+		if _, err := validateRootManagerBinary(
+			PackagedManagerBinary,
+			func(p string) (string, error) { return "", os.ErrNotExist },
+			func(p string) (string, error) { return p, nil },
+		); err == nil {
+			t.Fatal("expected symlink resolution error")
+		}
+
+		if _, err := validateRootManagerBinary(
+			PackagedManagerBinary,
+			func(p string) (string, error) { return p, nil },
+			func(p string) (string, error) { return "", os.ErrPermission },
+		); err == nil {
+			t.Fatal("expected executable validation error")
+		}
+	})
+}
+
+func TestOpenRCAndProcdTemplatesUseAcceptedBinaryPath(t *testing.T) {
+	procdMain := BuildProcdServiceContent(PackagedManagerBinary, "/root/.local/share/xray-proxya", "/root/.local/share/xray-proxya/bin")
+	if !strings.Contains(procdMain, `PROG="/usr/bin/xray-proxya"`) {
+		t.Fatalf("procd main unit did not embed %q:\n%s", PackagedManagerBinary, procdMain)
+	}
+	if strings.Contains(procdMain, RootManagerBinary) {
+		t.Fatalf("procd main unit unexpectedly referenced %q:\n%s", RootManagerBinary, procdMain)
+	}
+
+	procdSub := BuildProcdSubServiceContent(PackagedManagerBinary, "/root/.local/share/xray-proxya", "/root/.local/share/xray-proxya/bin")
+	if !strings.Contains(procdSub, `PROG="/usr/bin/xray-proxya"`) {
+		t.Fatalf("procd sub unit did not embed %q:\n%s", PackagedManagerBinary, procdSub)
+	}
+	if strings.Contains(procdSub, RootManagerBinary) {
+		t.Fatalf("procd sub unit unexpectedly referenced %q:\n%s", RootManagerBinary, procdSub)
+	}
+
+	openrcMain := BuildOpenRCServiceContent(PackagedManagerBinary, "/root/.local/share/xray-proxya", "/root/.local/share/xray-proxya/bin")
+	if !strings.Contains(openrcMain, `command="/usr/bin/xray-proxya"`) {
+		t.Fatalf("openrc main unit did not embed %q:\n%s", PackagedManagerBinary, openrcMain)
+	}
+	if strings.Contains(openrcMain, RootManagerBinary) {
+		t.Fatalf("openrc main unit unexpectedly referenced %q:\n%s", RootManagerBinary, openrcMain)
+	}
+
+	openrcSub := BuildOpenRCSubServiceContent(PackagedManagerBinary, "/root/.local/share/xray-proxya", "/root/.local/share/xray-proxya/bin")
+	for _, want := range []string{`command="/usr/bin/xray-proxya"`, `"/usr/bin/xray-proxya" sub validate`} {
+		if !strings.Contains(openrcSub, want) {
+			t.Fatalf("openrc sub unit missing %q:\n%s", want, openrcSub)
+		}
+	}
+	if strings.Contains(openrcSub, RootManagerBinary) {
+		t.Fatalf("openrc sub unit unexpectedly referenced %q:\n%s", RootManagerBinary, openrcSub)
+	}
+}
+
 
 
