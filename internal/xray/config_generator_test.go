@@ -2256,3 +2256,54 @@ func TestGenerateXrayJSON_RejectsSkinWithMLDSA65(t *testing.T) {
 		}
 	}
 }
+
+func TestGenerateXrayJSONGatewayDNSMode(t *testing.T) {
+	baseCfg := func(dnsMode, dnsListen string) *config.UserConfig {
+		return &config.UserConfig{
+			Role: config.RoleGateway,
+			Gateway: config.GatewayConfig{
+				Mode:         "tproxy",
+				State:        "proxy",
+				LocalEnabled: true,
+				LANEnabled:   true,
+				RelayAlias:   "relay-a",
+				DNSMode:      dnsMode,
+				DNSListen:    dnsListen,
+			},
+			CustomOutbounds: []config.CustomOutbound{
+				{
+					Alias:   "relay-a",
+					Enabled: true,
+					Config: map[string]interface{}{
+						"protocol": "freedom",
+						"settings": map[string]interface{}{},
+					},
+				},
+			},
+		}
+	}
+
+	// off: no dns-in inbound (even if DNSListen is set in-memory) and no port 53 -> dns-out rule
+	parsedOff := generateAndDecodeXrayConfig(t, baseCfg("off", ":53"), "")
+	for _, inb := range parsedOff["inbounds"].([]interface{}) {
+		if inb.(map[string]interface{})["tag"] == "dns-in" {
+			t.Fatal("dns-in inbound must not be started when dns_mode=off")
+		}
+	}
+	offRules := parsedOff["routing"].(map[string]interface{})["rules"].([]interface{})
+	if containsPortRule(offRules, "53", "dns-out") {
+		t.Fatal("port 53 must not route to dns-out when dns_mode=off")
+	}
+
+	// local: no dns-in inbound, but port 53 -> dns-out rule remains active for non-local queries
+	parsedLocal := generateAndDecodeXrayConfig(t, baseCfg("local", ":53"), "")
+	for _, inb := range parsedLocal["inbounds"].([]interface{}) {
+		if inb.(map[string]interface{})["tag"] == "dns-in" {
+			t.Fatal("dns-in inbound must not be started when dns_mode=local")
+		}
+	}
+	localRules := parsedLocal["routing"].(map[string]interface{})["rules"].([]interface{})
+	if !containsPortRule(localRules, "53", "dns-out") {
+		t.Fatal("port 53 -> dns-out rule must be retained when dns_mode=local")
+	}
+}

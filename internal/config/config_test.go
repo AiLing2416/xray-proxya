@@ -1821,3 +1821,60 @@ func TestBackfillDefaultsMLDSA65(t *testing.T) {
 		t.Errorf("expected partial mldsa65 fields cleared, got %+v", partialCfg.Presets[0].Settings)
 	}
 }
+
+func TestNormalizeAndValidateGatewayDNS(t *testing.T) {
+	for _, tc := range []struct {
+		raw     string
+		want    string
+		wantErr bool
+	}{
+		{"intercept", DNSModeIntercept, false},
+		{" LOCAL ", DNSModeLocal, false},
+		{"Off", DNSModeOff, false},
+		{"", "", true},
+		{"bogus", "", true},
+	} {
+		got, err := NormalizeDNSMode(tc.raw)
+		if (err != nil) != tc.wantErr {
+			t.Errorf("NormalizeDNSMode(%q) err = %v, wantErr = %v", tc.raw, err, tc.wantErr)
+		}
+		if got != tc.want {
+			t.Errorf("NormalizeDNSMode(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
+	if got := (GatewayConfig{}).EffectiveDNSMode(); got != DNSModeIntercept {
+		t.Errorf("empty EffectiveDNSMode() = %q, want %q", got, DNSModeIntercept)
+	}
+	if got := (GatewayConfig{DNSMode: "local"}).EffectiveDNSMode(); got != DNSModeLocal {
+		t.Errorf("local EffectiveDNSMode() = %q, want %q", got, DNSModeLocal)
+	}
+	if got := (GatewayConfig{DNSMode: "off"}).EffectiveDNSMode(); got != DNSModeOff {
+		t.Errorf("off EffectiveDNSMode() = %q, want %q", got, DNSModeOff)
+	}
+
+	validCases := []GatewayConfig{
+		{},
+		{DNSMode: "intercept", DNSListen: ":53"},
+		{DNSMode: "local"},
+		{DNSMode: "off"},
+	}
+	for i, gw := range validCases {
+		cfg := &UserConfig{Role: RoleGateway, Gateway: gw}
+		if err := ValidateGatewayDNS(cfg); err != nil {
+			t.Errorf("case %d: expected valid gateway DNS, got: %v", i, err)
+		}
+	}
+
+	invalidCases := []GatewayConfig{
+		{DNSMode: "unknown"},
+		{DNSMode: "local", DNSListen: ":53"},
+		{DNSMode: "off", DNSListen: "127.0.0.1:5353"},
+	}
+	for i, gw := range invalidCases {
+		cfg := &UserConfig{Role: RoleGateway, Gateway: gw}
+		if err := ValidateGatewayDNS(cfg); err == nil {
+			t.Errorf("case %d (%+v): expected validation error, got nil", i, gw)
+		}
+	}
+}

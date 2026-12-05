@@ -293,7 +293,7 @@ func TestCLIAutocompletionCoverage(t *testing.T) {
 			}
 		}
 	}
-	for _, flag := range []string{"strategy", "servers", "listen"} {
+	for _, flag := range []string{"mode", "strategy", "servers", "listen"} {
 		if fn, ok := gatewayDNSSetCmd.GetFlagCompletionFunc(flag); !ok || fn == nil {
 			t.Errorf("gateway dns (%s) missing --%s completion", gatewayDNSSetCmd.Name(), flag)
 		}

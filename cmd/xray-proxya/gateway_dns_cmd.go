@@ -19,6 +19,7 @@ var (
 	dnsSetListen   string
 	dnsSetPort     int
 	dnsSetOff      bool
+	dnsSetMode     string
 	dnsSetServers  []string
 	dnsSetStrategy string
 	dnsSetReset    bool
@@ -34,6 +35,7 @@ var gatewayDNSCmd = &cobra.Command{
 }
 
 type GatewayDNSConfigJSON struct {
+	Mode     string              `json:"mode"`
 	Listen   string              `json:"listen"`
 	Strategy string              `json:"strategy"`
 	Servers  []string            `json:"servers"`
@@ -66,6 +68,7 @@ func toGatewayDNSConfigJSON(g *config.GatewayConfig) *GatewayDNSConfigJSON {
 		records = make(map[string][]string)
 	}
 	return &GatewayDNSConfigJSON{
+		Mode:     g.EffectiveDNSMode(),
 		Listen:   g.DNSListen,
 		Strategy: strategy,
 		Servers:  g.DNSServers,
@@ -108,6 +111,10 @@ func runGatewayDNSStatus(cmd *cobra.Command, args []string) error {
 			fmt.Println("  (not configured)")
 			return
 		}
+		mode := cfg.Gateway.EffectiveDNSMode()
+		if cfg.Gateway.DNSMode == "" {
+			mode = "intercept (default)"
+		}
 		listen := cfg.Gateway.DNSListen
 		if listen == "" {
 			listen = "(disabled)"
@@ -120,6 +127,7 @@ func runGatewayDNSStatus(cmd *cobra.Command, args []string) error {
 		if len(cfg.Gateway.DNSServers) > 0 {
 			servers = strings.Join(cfg.Gateway.DNSServers, ", ")
 		}
+		fmt.Printf("  Mode:        %s\n", mode)
 		fmt.Printf("  Listen:      %s\n", listen)
 		fmt.Printf("  Strategy:    %s\n", strategy)
 		fmt.Printf("  Servers:     %s\n", servers)
@@ -164,6 +172,7 @@ func runGatewayDNSSet(cmd *cobra.Command, args []string) error {
 
 	reset, _ := cmd.Flags().GetBool("reset")
 	off, _ := cmd.Flags().GetBool("off")
+	mode, _ := cmd.Flags().GetString("mode")
 	listen, _ := cmd.Flags().GetString("listen")
 	port, _ := cmd.Flags().GetInt("port")
 	strategy, _ := cmd.Flags().GetString("strategy")
@@ -172,6 +181,7 @@ func runGatewayDNSSet(cmd *cobra.Command, args []string) error {
 	if err := applyValidatedDNSSetParams(
 		reset,
 		off,
+		cmd.Flags().Changed("mode"), mode,
 		cmd.Flags().Changed("listen"), listen,
 		cmd.Flags().Changed("port"), port,
 		cmd.Flags().Changed("strategy"), strategy,
@@ -187,11 +197,20 @@ func runGatewayDNSSet(cmd *cobra.Command, args []string) error {
 
 func applyValidatedDNSSetParams(
 	reset, off bool,
+	hasMode bool, mode string,
 	hasListen bool, listen string,
 	hasPort bool, port int,
 	hasStrategy bool, strategy string,
 	hasServers bool, servers []string,
 ) error {
+	var normMode string
+	if hasMode {
+		parsedMode, err := config.NormalizeDNSMode(mode)
+		if err != nil {
+			return fmt.Errorf("invalid --mode %q: must be intercept, local, or off", mode)
+		}
+		normMode = parsedMode
+	}
 	var normListen string
 	if hasListen {
 		_, _, parsed, err := config.ParseDNSListen(listen)
@@ -231,14 +250,54 @@ func applyValidatedDNSSetParams(
 		}
 	}
 
+	var curMode, curListen string
+	if curCfg, err := config.LoadConfigEx(true); err == nil && curCfg != nil {
+		curMode = curCfg.Gateway.EffectiveDNSMode()
+		curListen = curCfg.Gateway.DNSListen
+	} else if curCfg, err := config.LoadConfigEx(false); err == nil && curCfg != nil {
+		curMode = curCfg.Gateway.EffectiveDNSMode()
+		curListen = curCfg.Gateway.DNSListen
+	}
+	if curMode == "" {
+		curMode = config.DNSModeIntercept
+	}
+	effectiveMode := curMode
+	effectiveListen := curListen
+	if reset {
+		effectiveMode = config.DNSModeIntercept
+		effectiveListen = ""
+	}
+	if off {
+		effectiveListen = ""
+	}
+	if hasListen {
+		effectiveListen = normListen
+	}
+	if hasPort {
+		effectiveListen = fmt.Sprintf(":%d", port)
+	}
+	if hasMode {
+		effectiveMode = normMode
+	}
+	if err := config.ValidateGatewayConfigDNS(&config.GatewayConfig{
+		DNSMode:   effectiveMode,
+		DNSListen: effectiveListen,
+	}); err != nil {
+		return err
+	}
+
 	err := gatewayconf.ModifyGatewayConf(func(content string) string {
 		if reset {
+			content = gatewayconf.DeleteSet(content, "dns_mode")
 			content = gatewayconf.DeleteSet(content, "dns_listen")
 			content = gatewayconf.DeleteSet(content, "dns_strategy")
 			content = gatewayconf.DeleteSet(content, "dns_servers")
 		}
 		if off {
 			content = gatewayconf.UpdateSet(content, "dns_listen", "off")
+		}
+		if hasMode {
+			content = gatewayconf.UpdateSet(content, "dns_mode", normMode)
 		}
 		if hasListen {
 			content = gatewayconf.UpdateSet(content, "dns_listen", normListen)
@@ -399,19 +458,24 @@ func completeDNSRecordDomains(cmd *cobra.Command, args []string, toComplete stri
 func init() {
 	gatewayDNSStatusCmd.Flags().BoolVar(&gatewayDNSStatusJSON, "json", false, "Output in JSON format")
 
+	gatewayDNSSetCmd.Flags().StringVar(&dnsSetMode, "mode", "", "DNS takeover mode (intercept, local, or off)")
 	gatewayDNSSetCmd.Flags().StringVarP(&dnsSetListen, "listen", "l", "", "DNS listen address (e.g. 127.0.0.1:5353, :53)")
 	gatewayDNSSetCmd.Flags().IntVarP(&dnsSetPort, "port", "p", 0, "DNS listen port (e.g. 5353)")
 	gatewayDNSSetCmd.Flags().BoolVar(&dnsSetOff, "off", false, "Disable gateway DNS listener")
 	gatewayDNSSetCmd.Flags().StringSliceVarP(&dnsSetServers, "servers", "v", nil, "Upstream DNS servers (e.g. 1.1.1.1, tcp://8.8.8.8:53, https://1.1.1.1/dns-query)")
 	gatewayDNSSetCmd.Flags().StringVarP(&dnsSetStrategy, "strategy", "s", "", "DNS query strategy (UseIP, UseIPv4, UseIPv6)")
-	gatewayDNSSetCmd.Flags().BoolVar(&dnsSetReset, "reset", false, "Reset gateway DNS listen, strategy, and servers to empty/default")
+	gatewayDNSSetCmd.Flags().BoolVar(&dnsSetReset, "reset", false, "Reset gateway DNS mode, listen, strategy, and servers to empty/default")
 
+	completeDNSModeFn := func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+		return []string{"intercept", "local", "off"}, cobra.ShellCompDirectiveNoFileComp
+	}
 	completeDNSStrategyFn := func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		return []string{"UseIP", "UseIPv4", "UseIPv6"}, cobra.ShellCompDirectiveNoFileComp
 	}
 	completeDNSServersFn := func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		return []string{"1.1.1.1", "8.8.8.8", "https://1.1.1.1/dns-query", "https://dns.google/dns-query", "tls://1.1.1.1:853"}, cobra.ShellCompDirectiveNoFileComp
 	}
+	_ = gatewayDNSSetCmd.RegisterFlagCompletionFunc("mode", completeDNSModeFn)
 	_ = gatewayDNSSetCmd.RegisterFlagCompletionFunc("strategy", completeDNSStrategyFn)
 	_ = gatewayDNSSetCmd.RegisterFlagCompletionFunc("servers", completeDNSServersFn)
 	_ = gatewayDNSSetCmd.RegisterFlagCompletionFunc("listen", completeIPListenAddresses)

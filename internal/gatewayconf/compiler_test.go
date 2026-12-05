@@ -825,3 +825,35 @@ ip 10.10.2.0/24 -> block
 	}
 }
 
+func TestCompile_DNSModeValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		input   string
+		want    string
+		wantErr bool
+	}{
+		{"default unset", "def zone lan eth1\n", "", false},
+		{"intercept", "def zone lan eth1\nset dns_mode intercept\n", "intercept", false},
+		{"local", "def zone lan eth1\nset dns_mode local\n", "local", false},
+		{"off", "def zone lan eth1\nset dns_mode off\n", "off", false},
+		{"local with dns_listen off", "def zone lan eth1\nset dns_mode local\nset dns_listen off\n", "local", false},
+		{"unknown", "def zone lan eth1\nset dns_mode bogus\n", "", true},
+		{"local with dns_listen", "def zone lan eth1\nset dns_mode local\nset dns_listen :53\n", "", true},
+		{"off with dns_listen", "def zone lan eth1\nset dns_mode off\nset dns_listen 127.0.0.1:5353\n", "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ast, err := Parse(tc.input)
+			if err != nil {
+				t.Fatalf("Parse error: %v", err)
+			}
+			gw, err := Compile(ast)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("Compile err = %v, wantErr = %v", err, tc.wantErr)
+			}
+			if !tc.wantErr && gw.DNSMode != tc.want {
+				t.Errorf("gw.DNSMode = %q, want %q", gw.DNSMode, tc.want)
+			}
+		})
+	}
+}
+

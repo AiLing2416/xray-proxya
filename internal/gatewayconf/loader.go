@@ -77,6 +77,14 @@ func updateGatewayContent(content string, gw *config.GatewayConfig) string {
 	} else {
 		content = DeleteSet(content, "bypass_dns")
 	}
+	switch strings.ToLower(strings.TrimSpace(gw.DNSMode)) {
+	case "":
+		content = DeleteSet(content, "dns_mode")
+	case config.DNSModeIntercept:
+		content = UpdateSetIfExists(content, "dns_mode", config.DNSModeIntercept)
+	default:
+		content = UpdateSet(content, "dns_mode", strings.ToLower(strings.TrimSpace(gw.DNSMode)))
+	}
 	if gw.DNSListen != "" {
 		content = UpdateSetIfExists(content, "dns_listen", gw.DNSListen)
 	} else {

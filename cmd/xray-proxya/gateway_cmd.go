@@ -83,6 +83,7 @@ type GatewayConfigJSON struct {
 	NATDisabled   bool                     `json:"nat_disabled,omitempty"`
 	Rules         []config.GatewayRule     `json:"rules,omitempty"`
 	State         string                   `json:"state"`
+	DNSMode       string                   `json:"dns_mode,omitempty"`
 	DNSListen     string                   `json:"dns_listen,omitempty"`
 	DNSStrategy   string                   `json:"dns_strategy,omitempty"`
 	DNSServers    []string                 `json:"dns_servers,omitempty"`
@@ -131,6 +132,7 @@ func toGatewayConfigJSON(cfg *config.UserConfig) *GatewayConfigJSON {
 		NATDisabled:        cfg.Gateway.NATDisabled,
 		Rules:              cfg.Gateway.Rules,
 		State:              state,
+		DNSMode:            cfg.Gateway.EffectiveDNSMode(),
 		DNSListen:          cfg.Gateway.DNSListen,
 		DNSStrategy:        cfg.Gateway.DNSStrategy,
 		DNSServers:         cfg.Gateway.DNSServers,
@@ -245,6 +247,7 @@ func runGatewayStatus(cmd *cobra.Command, args []string) error {
 			fmt.Printf("  Rules:       %d rule(s)\n", len(activeCfg.Gateway.Rules))
 		}
 		fmt.Printf("  State:       %s\n", getEffectiveGatewayState(activeCfg))
+		fmt.Printf("  DNS Mode:    %s\n", activeCfg.Gateway.EffectiveDNSMode())
 		if activeCfg.Gateway.DNSListen != "" {
 			fmt.Printf("  DNS Listen:  %s\n", activeCfg.Gateway.DNSListen)
 		}
@@ -288,6 +291,7 @@ func runGatewayStatus(cmd *cobra.Command, args []string) error {
 			fmt.Printf("  Rules:       %d rule(s)\n", len(stagingCfg.Gateway.Rules))
 		}
 		fmt.Printf("  State:       %s\n", getEffectiveGatewayState(stagingCfg))
+		fmt.Printf("  DNS Mode:    %s\n", stagingCfg.Gateway.EffectiveDNSMode())
 		if stagingCfg.Gateway.DNSListen != "" {
 			fmt.Printf("  DNS Listen:  %s\n", stagingCfg.Gateway.DNSListen)
 		}
@@ -700,6 +704,9 @@ func runGatewayTProxy(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("validation error in updated gateway: %w", err)
 	}
 	if stgCfg != nil {
+		if err := config.ValidateGatewayDNS(stgCfg); err != nil {
+			return fmt.Errorf("%w", err)
+		}
 		if err := config.ValidateGatewayInterfaces(stgCfg); err != nil {
 			return fmt.Errorf("%w", err)
 		}

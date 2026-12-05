@@ -45,6 +45,8 @@ func RenderGatewayWindow(active *config.UserConfig, staging *config.UserConfig, 
 			return normalizeWAN(active.Gateway.WANInterface) != normalizeWAN(staging.Gateway.WANInterface)
 		case 8:
 			return active.Gateway.NATDisabled != staging.Gateway.NATDisabled
+		case 9:
+			return active.Gateway.EffectiveDNSMode() != staging.Gateway.EffectiveDNSMode()
 		}
 		return false
 	}
@@ -126,6 +128,14 @@ func RenderGatewayWindow(active *config.UserConfig, staging *config.UserConfig, 
 		natStatus = "READY"
 	}
 
+	// DNS Mode (Non-Bool) - immediately after NAT
+	dnsMode := staging.Gateway.EffectiveDNSMode()
+	dnsModeInfo := strings.ToUpper(dnsMode)
+	dnsModeStatus := "READY"
+	if err := config.ValidateGatewayDNS(staging); err != nil {
+		dnsModeStatus = "NON READY"
+	}
+
 	// Rules (read-only summary) - Row 9
 	rulesCount := len(staging.Gateway.Rules)
 	ruleSummary := "none"
@@ -166,6 +176,7 @@ func RenderGatewayWindow(active *config.UserConfig, staging *config.UserConfig, 
 		{getIndicator(4), "LAN Interface", ifaceInfo, ifaceStatus, ""},
 		{getIndicator(7), "WAN Interface", wanInfo, wanStatus, ""},
 		{getIndicator(8), "NAT", natInfo, natStatus, ""},
+		{getIndicator(9), "DNS Mode", dnsModeInfo, dnsModeStatus, ""},
 		{getIndicator(5), "Outbound Relay", relayInfo, relayStatus, ""},
 		{getIndicator(6), "Bypass Geo", bypassInfo, bypassStatus, ""},
 		{" ", "Rules", ruleSummary, "READ ONLY", ""},
@@ -250,6 +261,7 @@ func HasGatewayStagedChanges(active, staging *config.UserConfig) bool {
 		!sliceEqual(active.Gateway.EffectiveLANInterfaces(), staging.Gateway.EffectiveLANInterfaces()) ||
 		normalizeWAN(active.Gateway.WANInterface) != normalizeWAN(staging.Gateway.WANInterface) ||
 		active.Gateway.NATDisabled != staging.Gateway.NATDisabled ||
+		active.Gateway.EffectiveDNSMode() != staging.Gateway.EffectiveDNSMode() ||
 		active.Gateway.RelayAlias != staging.Gateway.RelayAlias ||
 		!sliceEqual(active.Gateway.BypassCountries, staging.Gateway.BypassCountries)
 }
@@ -264,7 +276,7 @@ func BuildGatewayReport(active, staging *config.UserConfig, cursor int, nft, tpr
 	gw := staging.Gateway
 
 	switch cursor {
-	case 0:
+	case gwRowState:
 		b.WriteString(fmt.Sprintf("Option:      Gateway State (%s)\n", strings.ToUpper(gw.State)))
 		switch gw.State {
 		case "proxy":
@@ -280,7 +292,7 @@ func BuildGatewayReport(active, staging *config.UserConfig, cursor int, nft, tpr
 			b.WriteString(fmt.Sprintf("Staged:      Pending apply (Active: %s => Staging: %s)\n", active.Gateway.State, gw.State))
 		}
 
-	case 1:
+	case gwRowRules:
 		rulesStatus := "DOWN"
 		if nft && tproxy && fwd {
 			rulesStatus = "UP (Active)"
@@ -303,7 +315,7 @@ func BuildGatewayReport(active, staging *config.UserConfig, cursor int, nft, tpr
 		b.WriteString(fmt.Sprintf("IP Forward:  %s\n", fwdStr))
 		b.WriteString("Scope:       Primary transparent gateway mechanism for local and LAN traffic\n")
 
-	case 2:
+	case gwRowTUN:
 		tunEnabled := gw.EffectiveTUNEnabled()
 		statusStr := "Disabled"
 		if tunEnabled {
@@ -317,7 +329,7 @@ func BuildGatewayReport(active, staging *config.UserConfig, cursor int, nft, tpr
 			b.WriteString(fmt.Sprintf("Staged:      Pending apply (Active: %v => Staging: %v)\n", active.Gateway.EffectiveTUNEnabled(), tunEnabled))
 		}
 
-	case 3:
+	case gwRowLocal:
 		statusStr := "Disabled"
 		if gw.LocalEnabled {
 			statusStr = "Enabled"
@@ -331,7 +343,7 @@ func BuildGatewayReport(active, staging *config.UserConfig, cursor int, nft, tpr
 		b.WriteString("Routing:     Table 100 with FWMARK 0x1 routes local egress to lo (TProxy)\n")
 		b.WriteString("Bypass:      SSH (port 22) and local subnet are excluded to prevent lockout\n")
 
-	case 4:
+	case gwRowLAN:
 		statusStr := "Disabled"
 		if gw.LANEnabled {
 			statusStr = "Enabled"
@@ -349,7 +361,7 @@ func BuildGatewayReport(active, staging *config.UserConfig, cursor int, nft, tpr
 		b.WriteString(fmt.Sprintf("Interface:   %s\n", ifaceStr))
 		b.WriteString("DNS Intercept: UDP/TCP port 53 redirected to Xray Dokodemo DNS inbound\n")
 
-	case 5:
+	case gwRowLANIface:
 		lanIfaces := gw.EffectiveLANInterfaces()
 		ifaceStr := strings.Join(lanIfaces, ", ")
 		if ifaceStr == "" {
@@ -368,13 +380,13 @@ func BuildGatewayReport(active, staging *config.UserConfig, cursor int, nft, tpr
 		}
 		b.WriteString("Select:      Enter to pick one or more interfaces (Space toggles)\n")
 
-	case 6:
+	case gwRowWANIface:
 		wanInfo, wanStatus := wanRowInfo(gw.WANInterface)
 		b.WriteString(fmt.Sprintf("Option:      WAN Interface (%s)\n", wanInfo))
 		b.WriteString(fmt.Sprintf("Status:      %s\n", wanStatus))
 		b.WriteString("Purpose:     Egress interface used for NAT masquerade ('auto' follows the default route)\n")
 
-	case 7:
+	case gwRowNAT:
 		statusStr := "Enabled"
 		if gw.NATDisabled {
 			statusStr = "Disabled"
@@ -388,7 +400,25 @@ func BuildGatewayReport(active, staging *config.UserConfig, cursor int, nft, tpr
 			b.WriteString(fmt.Sprintf("Staged:      Pending apply (Active NAT: %v => Staging NAT: %v)\n", !active.Gateway.NATDisabled, !gw.NATDisabled))
 		}
 
-	case 8:
+	case gwRowDNSMode:
+		dnsMode := gw.EffectiveDNSMode()
+		b.WriteString(fmt.Sprintf("Option:      DNS Mode (%s)\n", strings.ToUpper(dnsMode)))
+		switch dnsMode {
+		case config.DNSModeIntercept:
+			b.WriteString("Behavior:    Hijack all LAN :53 queries to Xray TProxy, including queries to the gateway's own IP\n")
+		case config.DNSModeLocal:
+			b.WriteString("Behavior:    Leave :53 addressed to the gateway's own IP for the local resolver (e.g. dnsmasq); hijack other :53 queries\n")
+		case config.DNSModeOff:
+			b.WriteString("Behavior:    No :53 DNS hijacking; :53 traffic is treated like ordinary traffic and Xray starts no DNS listener\n")
+		}
+		if err := config.ValidateGatewayDNS(staging); err != nil {
+			b.WriteString(fmt.Sprintf("Warning:     %v\n", err))
+		}
+		if active != nil && active.Gateway.EffectiveDNSMode() != dnsMode {
+			b.WriteString(fmt.Sprintf("Staged:      Pending apply (Active: %s => Staging: %s)\n", active.Gateway.EffectiveDNSMode(), dnsMode))
+		}
+
+	case gwRowRelay:
 		relayStr := gw.RelayAlias
 		if relayStr == "" {
 			relayStr = "direct"
@@ -419,7 +449,7 @@ func BuildGatewayReport(active, staging *config.UserConfig, cursor int, nft, tpr
 			b.WriteString("Routing:     Direct local network egress (no upstream relay)\n")
 		}
 
-	case 9:
+	case gwRowBypass:
 		geoStr := strings.Join(gw.BypassCountries, ", ")
 		if geoStr == "" {
 			geoStr = "none"
@@ -428,7 +458,7 @@ func BuildGatewayReport(active, staging *config.UserConfig, cursor int, nft, tpr
 		b.WriteString("Rule:        Traffic destined to IP ranges in configured countries bypasses proxy\n")
 		b.WriteString("Database:    Uses built-in GeoIP database loaded in Xray routing rules\n")
 
-	case 10:
+	case gwRowRuleList:
 		rules := gw.Rules
 		if len(rules) == 0 {
 			b.WriteString("Option:      Rules (none)\n")

@@ -529,6 +529,12 @@ type GatewayRule struct {
 	Target    string `json:"target"`              // "direct", "block", or relay alias
 }
 
+const (
+	DNSModeIntercept = "intercept"
+	DNSModeLocal     = "local"
+	DNSModeOff       = "off"
+)
+
 type GatewayConfig struct {
 	LocalEnabled       bool                `json:"local_enabled"`
 	LANEnabled         bool                `json:"lan_enabled"`
@@ -547,6 +553,7 @@ type GatewayConfig struct {
 	BypassDNS          []string            `json:"bypass_dns,omitempty"`
 	State              string              `json:"state,omitempty"` // "disabled", "forward-only", "proxy"
 	BypassCountries    []string            `json:"bypass_countries,omitempty"`
+	DNSMode            string              `json:"dns_mode,omitempty"` // "intercept" (default), "local", or "off"
 	DNSListen          string              `json:"dns_listen,omitempty"`
 	DNSStrategy        string              `json:"dns_strategy,omitempty"`
 	DNSServers         []string            `json:"dns_servers,omitempty"`
@@ -771,6 +778,59 @@ func NormalizeDNSQueryStrategy(value string) (string, bool) {
 	default:
 		return "", false
 	}
+}
+
+// NormalizeDNSMode validates and normalizes gateway DNS takeover mode names.
+func NormalizeDNSMode(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case DNSModeIntercept:
+		return DNSModeIntercept, nil
+	case DNSModeLocal:
+		return DNSModeLocal, nil
+	case DNSModeOff:
+		return DNSModeOff, nil
+	default:
+		return "", fmt.Errorf("invalid dns_mode %q: must be intercept, local, or off", raw)
+	}
+}
+
+// EffectiveDNSMode returns the effective gateway DNS takeover mode ("intercept" when unset).
+func (g GatewayConfig) EffectiveDNSMode() string {
+	switch strings.ToLower(strings.TrimSpace(g.DNSMode)) {
+	case DNSModeLocal:
+		return DNSModeLocal
+	case DNSModeOff:
+		return DNSModeOff
+	default:
+		return DNSModeIntercept
+	}
+}
+
+// ValidateGatewayConfigDNS validates gateway DNS mode and detects incompatible combinations.
+func ValidateGatewayConfigDNS(gw *GatewayConfig) error {
+	if gw == nil {
+		return nil
+	}
+	mode := DNSModeIntercept
+	if strings.TrimSpace(gw.DNSMode) != "" {
+		norm, err := NormalizeDNSMode(gw.DNSMode)
+		if err != nil {
+			return err
+		}
+		mode = norm
+	}
+	if (mode == DNSModeLocal || mode == DNSModeOff) && strings.TrimSpace(gw.DNSListen) != "" {
+		return fmt.Errorf("gateway dns_mode %q cannot be combined with dns_listen (%s); pick one (clear dns_listen or set dns_mode=intercept)", mode, gw.DNSListen)
+	}
+	return nil
+}
+
+// ValidateGatewayDNS validates gateway DNS configuration on a UserConfig.
+func ValidateGatewayDNS(userCfg *UserConfig) error {
+	if userCfg == nil || userCfg.Role != RoleGateway {
+		return nil
+	}
+	return ValidateGatewayConfigDNS(&userCfg.Gateway)
 }
 
 func (g GatewayConfig) EffectiveMode() string {
@@ -1096,7 +1156,7 @@ func ValidateGatewayPorts(userCfg *UserConfig) error {
 	claim(userCfg.SubPort, "subscription")
 	claim(userCfg.GuestSubPort, "guest subscription")
 	claim(userCfg.SkinPort, "skin")
-	if userCfg.Gateway.DNSListen != "" {
+	if userCfg.Gateway.EffectiveDNSMode() == DNSModeIntercept && userCfg.Gateway.DNSListen != "" {
 		if _, dnsPort, _, err := ParseDNSListen(userCfg.Gateway.DNSListen); err == nil {
 			claim(dnsPort, "gateway dns listener")
 		}
@@ -1824,6 +1884,14 @@ func (cfg *UserConfig) BackfillDefaults() []string {
 		if changed {
 			cfg.Gateway.DNSServers = normalized
 			changes = append(changes, "normalized gateway.dns_servers")
+		}
+	}
+	if cfg.Gateway.DNSMode != "" {
+		if norm, err := NormalizeDNSMode(cfg.Gateway.DNSMode); err == nil {
+			if norm != cfg.Gateway.DNSMode {
+				cfg.Gateway.DNSMode = norm
+				changes = append(changes, "normalized gateway.dns_mode")
+			}
 		}
 	}
 	if cfg.Gateway.DNSListen != "" {
@@ -2603,6 +2671,8 @@ func defaultGatewayConfLoader(staging bool, userCfg *UserConfig) (*GatewayConfig
 				gw.BypassCountries = splitCSV(v)
 			case "bypass_dns":
 				gw.BypassDNS = splitCSV(v)
+			case "dns_mode":
+				gw.DNSMode = strings.ToLower(v)
 			case "dns_listen":
 				gw.DNSListen = v
 			case "dns_strategy":

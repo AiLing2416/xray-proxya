@@ -123,6 +123,9 @@ func applyPendingLocked(opts Options) ([]string, error) {
 		if err := config.ValidateGatewayMode(cfg); err != nil {
 			return nil, err
 		}
+		if err := config.ValidateGatewayDNS(cfg); err != nil {
+			return nil, err
+		}
 		if err := config.ValidateGatewayRulesForMode(cfg); err != nil {
 			return nil, err
 		}
@@ -237,6 +240,7 @@ func BuildImpact(activeCfg, stagingCfg *config.UserConfig) Impact {
 		impact.GatewayRuntimeChanged = stagingCfg.Gateway.LocalEnabled ||
 			stagingCfg.Gateway.LANEnabled ||
 			stagingCfg.Gateway.DNSListen != "" ||
+			stagingCfg.Gateway.EffectiveDNSMode() != config.DNSModeIntercept ||
 			stagingCfg.Gateway.LocalRelay != "" ||
 			stagingCfg.Gateway.FailOpen ||
 			len(stagingCfg.Gateway.ZoneDefaultRelays) > 0 ||
@@ -388,6 +392,7 @@ func BuildImpact(activeCfg, stagingCfg *config.UserConfig) Impact {
 		activeCfg.Gateway.State != stagingCfg.Gateway.State ||
 		activeCfg.Gateway.TProxyPort != stagingCfg.Gateway.TProxyPort ||
 		activeCfg.Gateway.DNSListen != stagingCfg.Gateway.DNSListen ||
+		activeCfg.Gateway.EffectiveDNSMode() != stagingCfg.Gateway.EffectiveDNSMode() ||
 		!reflect.DeepEqual(activeCfg.Gateway.BypassDNS, stagingCfg.Gateway.BypassDNS) {
 		impact.GatewayRuntimeChanged = true
 		impact.XrayConfigChanged = true

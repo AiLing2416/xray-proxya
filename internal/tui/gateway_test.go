@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	"xray-proxya/internal/config"
+
+	tea "github.com/charmbracelet/bubbletea"
 )
 
 func newTestGatewayConfig() *config.UserConfig {
@@ -50,6 +52,18 @@ func TestHasGatewayStagedChanges(t *testing.T) {
 	staging.Gateway.BypassCountries = []string{"CN", "US"}
 	if !HasGatewayStagedChanges(active, staging) {
 		t.Fatal("expected staged changes after modifying Gateway.BypassCountries")
+	}
+
+	staging = newTestGatewayConfig()
+	staging.Gateway.DNSMode = config.DNSModeIntercept
+	if HasGatewayStagedChanges(active, staging) {
+		t.Fatal("unset and intercept DNSMode should not count as staged changes")
+	}
+
+	staging = newTestGatewayConfig()
+	staging.Gateway.DNSMode = config.DNSModeLocal
+	if !HasGatewayStagedChanges(active, staging) {
+		t.Fatal("expected staged changes after modifying Gateway.DNSMode")
 	}
 }
 
@@ -178,10 +192,16 @@ func TestGatewayRowsRenderNewEntries(t *testing.T) {
 	staging.Gateway.LANInterface = "eth0,eth1"
 	staging.Gateway.Rules = []config.GatewayRule{{MAC: "52:54:00:83:00:11", Target: "direct"}}
 	out := RenderGateway(active, staging, 0, 140, false, false, false, false, "", "")
-	for _, want := range []string{"WAN Interface", "NAT", "Rules", "1 rules", "eth0, eth1", "DISABLE"} {
+	for _, want := range []string{"WAN Interface", "NAT", "DNS Mode", "INTERCEPT", "Rules", "1 rules", "eth0, eth1", "DISABLE"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("RenderGateway missing %q:\n%s", want, out)
 		}
+	}
+	natIdx := strings.Index(out, "NAT")
+	dnsIdx := strings.Index(out, "DNS Mode")
+	relayIdx := strings.Index(out, "Outbound Relay")
+	if natIdx < 0 || dnsIdx < 0 || relayIdx < 0 || !(natIdx < dnsIdx && dnsIdx < relayIdx) {
+		t.Fatalf("expected DNS Mode immediately after NAT and before Outbound Relay, nat=%d dns=%d relay=%d\n%s", natIdx, dnsIdx, relayIdx, out)
 	}
 	report := BuildGatewayReport(active, staging, gwRowRuleList, false, false, false, false, "", "")
 	if !strings.Contains(report, "mac=52:54:00:83:00:11 -> direct") {
@@ -234,5 +254,45 @@ func TestConfirmWANSelect(t *testing.T) {
 	res, _ = m.confirmInfoSelect()
 	if got := res.(Model).staging.Gateway.WANInterface; got != "" {
 		t.Fatalf("auto should store empty, got %q", got)
+	}
+}
+
+func TestGatewayDNSModeSelectionInTUI(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	staging := newTestGatewayConfig()
+	staging.Gateway.DNSMode = config.DNSModeLocal
+	m := Model{
+		active:     newTestGatewayConfig(),
+		staging:    staging,
+		currentTab: tabGateway,
+		cursor:     gwRowDNSMode,
+	}
+
+	updated, _ := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	got := updated.(Model)
+	if !got.infoSelectMode || got.infoSelectTarget != "gw-dns-mode" {
+		t.Fatalf("expected infoSelectMode for gw-dns-mode, got mode=%v target=%q", got.infoSelectMode, got.infoSelectTarget)
+	}
+	wantChoices := []string{config.DNSModeIntercept, config.DNSModeLocal, config.DNSModeOff}
+	if !reflect.DeepEqual(got.infoSelectChoices, wantChoices) {
+		t.Fatalf("infoSelectChoices = %v, want %v", got.infoSelectChoices, wantChoices)
+	}
+	if got.infoSelectIdx != 1 {
+		t.Fatalf("infoSelectIdx = %d, want 1 (local)", got.infoSelectIdx)
+	}
+
+	got.infoSelectIdx = 2 // off
+	confirmed, _ := got.confirmInfoSelect()
+	after := confirmed.(Model)
+	if after.infoSelectMode {
+		t.Fatal("expected infoSelectMode closed after confirm")
+	}
+	if after.staging.Gateway.DNSMode != config.DNSModeOff {
+		t.Fatalf("staging DNSMode = %q, want off", after.staging.Gateway.DNSMode)
+	}
+
+	report := BuildGatewayReport(after.active, after.staging, gwRowDNSMode, false, false, false, false, "", "")
+	if !strings.Contains(report, "DNS Mode (OFF)") || !strings.Contains(report, "Pending apply (Active: intercept => Staging: off)") {
+		t.Fatalf("unexpected DNS Mode report:\n%s", report)
 	}
 }

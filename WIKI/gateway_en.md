@@ -241,10 +241,13 @@ forward 8080 -> 192.168.1.50:80
 nftables automatically applies DNAT rules in the prerouting chain and allows forwarded flows via `ct status dnat accept`.
 
 ### 6. DNS and Local Domain Resolution
-Declaratively configure internal DNS listeners, upstream query resolvers, and static A/AAAA mapping records inside `gateway.conf`:
+Declaratively configure DNS takeover mode (`dns_mode`), internal DNS listeners, upstream query resolvers, and static A/AAAA mapping records inside `gateway.conf`:
 ```text
 # --- Global DNS Settings ---
-# DNS listen port (offered to LAN clients; omitted defaults to TProxy interception)
+# DNS takeover mode: intercept (default, hijack all :53 incl. gateway IP) | local (bypass gateway-destined :53 for local dnsmasq) | off (no :53 hijack)
+set dns_mode intercept
+
+# DNS listen port (only valid when dns_mode=intercept; mutually exclusive with local/off)
 set dns_listen :53
 
 # Query strategy (UseIP: dual-stack, or UseIPv4 / UseIPv6)
@@ -261,7 +264,16 @@ dns router.lan -> 10.0.82.1
 dns gateway.local -> 10.0.82.1, fd00:82::1
 dns nas.lan -> 10.0.82.50, fd00:82::50
 ```
-Additionally:
+
+**DNS Takeover Modes (`set dns_mode` / `xray-proxya gateway dns set --mode`)**:
+- **`intercept` (default)**: Hijacks all LAN `:53` DNS queries (including queries addressed to the gateway's own IP) to Xray TProxy.
+- **`local`**: Queries whose destination is the gateway itself (`fib daddr type local`) on `:53` are **not** hijacked and are left for the host's local resolver (e.g., **OpenWrt `dnsmasq`**), while `:53` queries to external destinations are still hijacked as in `intercept`. **Recommended for OpenWrt or routers running `dnsmasq` locally** (make sure `dns_listen` is disabled).
+- **`off`**: Disables `:53` hijacking completely (no DNS TProxy rules, no hijack-dependent DNS drop/accept special-casing, and Xray does not start a DNS listener); `:53` is treated like ordinary traffic according to each client's routing rule.
+
+> [!NOTE]
+> `local` and `off` modes cannot be combined with `dns_listen`. To switch from a custom `dns_listen` setup, run `xray-proxya gateway dns set --mode local --off` (or clear `dns_listen` in `gateway.conf`).
+
+Additionally, when DNS hijacking is active (`intercept` / `local`):
 - Port 53 DNS hijacking executes before LAN source-subnet guards so IPv6 link-local (`fe80::`) DNS queries are captured properly.
 - Clients matching a specific relay rule (`mac`/`ip`/`interface -> <relay>`) have their DNS queries hijacked to that relay's TProxy listener.
 - Clients matching `direct` (`-> direct`) still resolve DNS through their zone default relay (or global default relay) so local ISP DNS poisoning cannot bypass proxy DNS protection.
@@ -521,7 +533,9 @@ xray-proxya gateway export -w         # Write active/staged configuration back t
 xray-proxya apply                     # Compile gateway.conf and hot-reload runtime
 
 # DNS & Static Record Management (STAGING)
-xray-proxya gateway dns set --servers 223.5.5.5,1.1.1.1 --listen :53
+xray-proxya gateway dns set --mode local --off
+xray-proxya gateway dns set --mode intercept --servers 223.5.5.5,1.1.1.1 --listen :53
+xray-proxya gateway dns show
 xray-proxya gateway dns record set nas.lan 10.0.82.50 fd00:82::50
 xray-proxya gateway dns record list
 xray-proxya gateway dns record del nas.lan

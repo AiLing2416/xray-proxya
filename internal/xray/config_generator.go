@@ -504,7 +504,7 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 	if dnsInPort > 0 {
 		inbounds = append(inbounds, buildDNSInbound("127.0.0.1", dnsInPort))
 		hasDNSIn = true
-	} else if isGateway && !disableGatewayTun && userCfg.Gateway.DNSListen != "" {
+	} else if isGateway && !disableGatewayTun && userCfg.Gateway.EffectiveDNSMode() == config.DNSModeIntercept && userCfg.Gateway.DNSListen != "" {
 		host, port, _, err := config.ParseDNSListen(userCfg.Gateway.DNSListen)
 		if err == nil && port > 0 {
 			inbounds = append(inbounds, buildDNSInbound(host, port))
@@ -825,7 +825,7 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 	// without exposing them in the generated JSON when gateway-tun-disabled is active.
 	if isGateway && disableGatewayTun && overridePorts["test-socks"] == 0 {
 		checkInbounds := append([]interface{}{}, inbounds...)
-		if !hasDNSIn && userCfg.Gateway.DNSListen != "" {
+		if !hasDNSIn && userCfg.Gateway.EffectiveDNSMode() == config.DNSModeIntercept && userCfg.Gateway.DNSListen != "" {
 			host, port, _, err := config.ParseDNSListen(userCfg.Gateway.DNSListen)
 			if err == nil && port > 0 {
 				checkInbounds = append(checkInbounds, buildDNSInbound(host, port))
@@ -1006,24 +1006,26 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 		}
 	}
 
-	// Route port 53 traffic:
+	// Route port 53 traffic unless gateway dns_mode is "off" (treat :53 as ordinary traffic):
 	// Route secondary relay port 53 traffic through its dedicated dns-out-<alias>
 	// so static dns_records remain active while non-IP queries (TXT/HTTPS) exit via that relay.
-	for _, tr := range tproxyRoutes {
-		if tr.alias != "" && tr.alias != mainAlias && tr.alias != "direct" && tr.alias != "block" {
-			if dnsOutTag, ok := extraDNSOutTags[tr.alias]; ok {
-				rules = append(rules, map[string]interface{}{
-					"type":        "field",
-					"inboundTag":  []string{tr.inboundTag},
-					"port":        "53",
-					"outboundTag": dnsOutTag,
-				})
+	if !(isGateway && testTarget == "" && userCfg.Gateway.EffectiveDNSMode() == config.DNSModeOff) {
+		for _, tr := range tproxyRoutes {
+			if tr.alias != "" && tr.alias != mainAlias && tr.alias != "direct" && tr.alias != "block" {
+				if dnsOutTag, ok := extraDNSOutTags[tr.alias]; ok {
+					rules = append(rules, map[string]interface{}{
+						"type":        "field",
+						"inboundTag":  []string{tr.inboundTag},
+						"port":        "53",
+						"outboundTag": dnsOutTag,
+					})
+				}
 			}
 		}
-	}
 
-	// Route port 53 traffic to dns-out first, so IP rules for DoH servers don't override port 53 interception
-	rules = append(rules, map[string]interface{}{"type": "field", "port": "53", "outboundTag": "dns-out"})
+		// Route port 53 traffic to dns-out first, so IP rules for DoH servers don't override port 53 interception
+		rules = append(rules, map[string]interface{}{"type": "field", "port": "53", "outboundTag": "dns-out"})
+	}
 	rules = append(rules, buildDNSOutboundRoutingRulesWithHosts(selectedDNSAlias, selectedDNSServers, buildDNSHosts(userCfg, isGateway))...)
 
 	// Block inbound loopback access (127.0.0.0/8, ::1/128) to prevent SSRF to local services such as APIInbound

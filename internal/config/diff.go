@@ -363,6 +363,9 @@ func DiffUserConfig(active, staging *UserConfig) []string {
 	if !reflect.DeepEqual(active.Gateway.BypassDNS, staging.Gateway.BypassDNS) {
 		gwDiffs = append(gwDiffs, fmt.Sprintf("  ~ Bypass DNS: %v -> %v", active.Gateway.BypassDNS, staging.Gateway.BypassDNS))
 	}
+	if active.Gateway.EffectiveDNSMode() != staging.Gateway.EffectiveDNSMode() {
+		gwDiffs = append(gwDiffs, fmt.Sprintf("  ~ DNS Mode: %s -> %s", active.Gateway.EffectiveDNSMode(), staging.Gateway.EffectiveDNSMode()))
+	}
 	if active.Gateway.DNSListen != staging.Gateway.DNSListen {
 		gwDiffs = append(gwDiffs, fmt.Sprintf("  ~ DNS Listen: %q -> %q", active.Gateway.DNSListen, staging.Gateway.DNSListen))
 	}

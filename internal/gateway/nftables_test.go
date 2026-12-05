@@ -1942,3 +1942,132 @@ func TestApplyFirewall_SkipsManagedNATWhenOpenWrtFW4Active(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildNFT_DNSMode(t *testing.T) {
+	makeCfg := func(dnsMode string) *config.UserConfig {
+		return &config.UserConfig{
+			Role: config.RoleGateway,
+			Gateway: config.GatewayConfig{
+				Mode:               "tproxy",
+				State:              "proxy",
+				LocalEnabled:       true,
+				LANEnabled:         true,
+				RelayAlias:         "r1",
+				LANInterfaces:      []string{"eth1", "guest0"},
+				IsolatedInterfaces: []string{"guest0"},
+				DNSMode:            dnsMode,
+				Rules: []config.GatewayRule{
+					{MAC: "52:54:00:83:00:11", Target: "block"},
+					{MAC: "52:54:00:83:00:12", Target: "direct"},
+					{MAC: "52:54:00:83:00:13", Target: "r2"},
+				},
+			},
+			CustomOutbounds: []config.CustomOutbound{
+				{Alias: "r1", Enabled: true},
+				{Alias: "r2", Enabled: true},
+			},
+		}
+	}
+	lanIfaces := []string{"eth1", "guest0"}
+	lanCIDRs := []string{"10.0.83.0/24", "10.0.84.0/24"}
+	lanIPv6CIDRs := []string{"fd00:83::/64", ""}
+
+	// 1. Regression: unset and explicit "intercept" must produce byte-identical nftables output.
+	unsetNFT := buildNFTMulti(makeCfg(""), lanIfaces, lanCIDRs, lanIPv6CIDRs, "eth0")
+	interceptNFT := buildNFTMulti(makeCfg("intercept"), lanIfaces, lanCIDRs, lanIPv6CIDRs, "eth0")
+	if unsetNFT != interceptNFT {
+		t.Fatalf("unset and explicit intercept DNSMode diverged:\n--- unset ---\n%s\n--- intercept ---\n%s", unsetNFT, interceptNFT)
+	}
+	unsetFailClosed := buildFailClosedNFT(makeCfg(""), lanIfaces, lanCIDRs, lanIPv6CIDRs, "eth0")
+	interceptFailClosed := buildFailClosedNFT(makeCfg("intercept"), lanIfaces, lanCIDRs, lanIPv6CIDRs, "eth0")
+	if unsetFailClosed != interceptFailClosed {
+		t.Fatalf("unset and explicit intercept fail-closed diverged:\n--- unset ---\n%s\n--- intercept ---\n%s", unsetFailClosed, interceptFailClosed)
+	}
+	p1 := config.DefaultTProxyPort
+	p2 := config.DefaultTProxyPort + 1
+	for _, want := range []string{
+		`iifname "guest0" meta l4proto { tcp, udp } th dport 53 accept`,
+		`iifname != "lo" fib daddr type local meta l4proto != { tcp, udp } return`,
+		`iifname != "lo" fib daddr type local th dport != 53 return`,
+		fmt.Sprintf(`ether saddr 52:54:00:83:00:12 meta l4proto { tcp, udp } th dport 53 tproxy to :%d meta mark set 1 accept`, p1),
+		fmt.Sprintf(`ether saddr 52:54:00:83:00:13 meta l4proto { tcp, udp } th dport 53 tproxy to :%d meta mark set 1 accept`, p2),
+		fmt.Sprintf(`meta l4proto { tcp, udp } th dport 53 tproxy to :%d meta mark set 1 accept`, p1),
+	} {
+		if !strings.Contains(interceptNFT, want) {
+			t.Errorf("intercept NFT missing %q:\n%s", want, interceptNFT)
+		}
+	}
+
+	// 2. "local": gateway-destined :53 returns (left for local resolver e.g. dnsmasq),
+	//    while external :53 queries remain hijacked and isolated guest :53 input is still accepted.
+	localNFT := buildNFTMulti(makeCfg("local"), lanIfaces, lanCIDRs, lanIPv6CIDRs, "eth0")
+	if !strings.Contains(localNFT, `iifname != "lo" fib daddr type local return`) {
+		t.Errorf("local NFT missing blanket local fib return:\n%s", localNFT)
+	}
+	if strings.Contains(localNFT, `fib daddr type local th dport != 53 return`) {
+		t.Errorf("local NFT must not bypass local fib return for :53:\n%s", localNFT)
+	}
+	for _, want := range []string{
+		`iifname "guest0" meta l4proto { tcp, udp } th dport 53 accept`,
+		fmt.Sprintf(`ether saddr 52:54:00:83:00:12 meta l4proto { tcp, udp } th dport 53 tproxy to :%d meta mark set 1 accept`, p1),
+		fmt.Sprintf(`ether saddr 52:54:00:83:00:13 meta l4proto { tcp, udp } th dport 53 tproxy to :%d meta mark set 1 accept`, p2),
+		fmt.Sprintf(`meta l4proto { tcp, udp } th dport 53 tproxy to :%d meta mark set 1 accept`, p1),
+	} {
+		if !strings.Contains(localNFT, want) {
+			t.Errorf("local NFT missing non-local :53 rule %q:\n%s", want, localNFT)
+		}
+	}
+	localFailClosed := buildFailClosedNFT(makeCfg("local"), lanIfaces, lanCIDRs, lanIPv6CIDRs, "eth0")
+	if !strings.Contains(localFailClosed, `iifname != "lo" fib daddr type local return`) {
+		t.Errorf("local fail-closed missing local fib return:\n%s", localFailClosed)
+	}
+	if !strings.Contains(localFailClosed, `meta l4proto { tcp, udp } th dport 53 drop`) {
+		t.Errorf("local fail-closed should still drop non-local :53:\n%s", localFailClosed)
+	}
+
+	// 3. "off": no :53 hijacking, no :53 special-case drop/accept rules.
+	offNFT := buildNFTMulti(makeCfg("off"), lanIfaces, lanCIDRs, lanIPv6CIDRs, "eth0")
+	if !strings.Contains(offNFT, `iifname != "lo" fib daddr type local return`) {
+		t.Errorf("off NFT missing blanket local fib return:\n%s", offNFT)
+	}
+	for _, forbidden := range []string{
+		"th dport 53 tproxy",
+		"th dport != 53",
+		"th dport 53 return",
+		"th dport 53 drop",
+		"th dport 53 accept",
+	} {
+		if strings.Contains(offNFT, forbidden) {
+			t.Errorf("off NFT must not contain %q:\n%s", forbidden, offNFT)
+		}
+	}
+	// Ordinary traffic rules for r2 and default relay remain intact.
+	if !strings.Contains(offNFT, fmt.Sprintf(`ether saddr 52:54:00:83:00:13 meta l4proto { tcp, udp } tproxy to :%d meta mark set 1 accept`, p2)) {
+		t.Errorf("off NFT missing ordinary tproxy rule for r2:\n%s", offNFT)
+	}
+	offFailClosed := buildFailClosedNFT(makeCfg("off"), lanIfaces, lanCIDRs, lanIPv6CIDRs, "eth0")
+	if !strings.Contains(offFailClosed, `iifname != "lo" fib daddr type local return`) {
+		t.Errorf("off fail-closed missing local fib return:\n%s", offFailClosed)
+	}
+	if strings.Contains(offFailClosed, "th dport 53") {
+		t.Errorf("off fail-closed must not have :53 special-casing:\n%s", offFailClosed)
+	}
+
+	if _, err := exec.LookPath("nft"); err == nil {
+		if _, err := exec.LookPath("unshare"); err == nil {
+			for name, script := range map[string]string{
+				"intercept":            interceptNFT,
+				"local":                localNFT,
+				"off":                  offNFT,
+				"local-fail-closed":    localFailClosed,
+				"off-fail-closed":      offFailClosed,
+			} {
+				cmd := exec.Command("unshare", "-rn", "nft", "-c", "-f", "-")
+				cmd.Stdin = strings.NewReader(script)
+				if outBytes, err := cmd.CombinedOutput(); err != nil {
+					t.Errorf("nft syntax check failed for %s:\n%s\nErr: %v\nOut: %s", name, script, err, string(outBytes))
+				}
+			}
+		}
+	}
+}

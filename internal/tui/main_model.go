@@ -208,7 +208,7 @@ type Model struct {
 	infoSelectIdx      int
 	infoSelectMulti    bool         // checkbox mode: Space toggles, Enter confirms
 	infoSelectChecked  map[int]bool // checked choice indices in multi mode
-	infoSelectTarget   string // "guest-outbound-choice", "guest-endpoint-choice", "gw-state", "gw-iface", "gw-relay"
+	infoSelectTarget   string // "guest-outbound-choice", "guest-endpoint-choice", "gw-state", "gw-dns-mode", "gw-iface", "gw-relay"
 
 	// Logs in info bar
 	infoShowLogs       bool
@@ -1669,6 +1669,21 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 							break
 						}
 					}
+				} else if m.cursor == gwRowDNSMode && m.staging != nil {
+					choices := []string{config.DNSModeIntercept, config.DNSModeLocal, config.DNSModeOff}
+					m.infoSelectMode = true
+					m.infoSelectTitle = "DNS Mode"
+					m.infoSelectChoices = choices
+					m.infoSelectTarget = "gw-dns-mode"
+					m.infoSelectIdx = 0
+					m.overrideMsg = ""
+					curMode := m.staging.Gateway.EffectiveDNSMode()
+					for i, c := range choices {
+						if c == curMode {
+							m.infoSelectIdx = i
+							break
+						}
+					}
 				} else if m.cursor == gwRowLANIface && m.staging != nil {
 					choices, checked := interfaceChoices(localInterfaceNames(), m.staging.Gateway.EffectiveLANInterfaces())
 					m.infoSelectMode = true
@@ -2063,6 +2078,11 @@ func (m Model) confirmInfoSelect() (tea.Model, tea.Cmd) {
 	case "gw-state":
 		if m.staging != nil {
 			m.staging.Gateway.State = choice
+			m.staging.SaveEx(true)
+		}
+	case "gw-dns-mode":
+		if m.staging != nil {
+			m.staging.Gateway.DNSMode = choice
 			m.staging.SaveEx(true)
 		}
 	case "gw-wan":

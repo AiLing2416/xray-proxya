@@ -92,6 +92,7 @@ func TestDiffUserConfigGatewayDNS(t *testing.T) {
 	active := &UserConfig{
 		Role: RoleGateway,
 		Gateway: GatewayConfig{
+			DNSMode:     "intercept",
 			DNSListen:   "127.0.0.1:5353",
 			DNSStrategy: "UseIP",
 			DNSServers:  []string{"1.1.1.1"},
@@ -101,6 +102,7 @@ func TestDiffUserConfigGatewayDNS(t *testing.T) {
 	staging := &UserConfig{
 		Role: RoleGateway,
 		Gateway: GatewayConfig{
+			DNSMode:     "local",
 			DNSListen:   ":53",
 			DNSStrategy: "UseIPv4",
 			DNSServers:  []string{"8.8.8.8", "1.1.1.1"},
@@ -110,6 +112,9 @@ func TestDiffUserConfigGatewayDNS(t *testing.T) {
 
 	diffs := DiffUserConfig(active, staging)
 	joined := strings.Join(diffs, "\n")
+	if !strings.Contains(joined, "DNS Mode: intercept -> local") {
+		t.Errorf("expected DNS Mode diff, got: %s", joined)
+	}
 	if !strings.Contains(joined, `DNS Listen: "127.0.0.1:5353" -> ":53"`) {
 		t.Errorf("expected DNS Listen diff, got: %s", joined)
 	}

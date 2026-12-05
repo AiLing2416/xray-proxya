@@ -145,6 +145,10 @@ func Generate(gw *config.GatewayConfig) string {
 		b.WriteString(fmt.Sprintf("set bypass_dns %s\n", strings.Join(gw.BypassDNS, ",")))
 		hasGlobal = true
 	}
+	if gw.DNSMode != "" {
+		b.WriteString(fmt.Sprintf("set dns_mode %s\n", gw.DNSMode))
+		hasGlobal = true
+	}
 	if gw.DNSListen != "" {
 		b.WriteString(fmt.Sprintf("set dns_listen %s\n", gw.DNSListen))
 		hasGlobal = true

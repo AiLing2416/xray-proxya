@@ -204,7 +204,7 @@ func ApplyFirewall(cfg *config.UserConfig) (err error) {
 			return fmt.Errorf("tun interface %s was not created in time by Xray core: %w", tunName, err)
 		}
 	}
-	if cfg.Gateway.DNSListen != "" {
+	if cfg.Gateway.EffectiveDNSMode() == config.DNSModeIntercept && cfg.Gateway.DNSListen != "" {
 		if _, dnsPort, _, err := config.ParseDNSListen(cfg.Gateway.DNSListen); err == nil && dnsPort > 0 {
 			if err := waitForTProxyListener(dnsPort); err != nil {
 				return fmt.Errorf("wait for gateway dns listener: %w", err)
@@ -303,7 +303,7 @@ func ApplyFirewall(cfg *config.UserConfig) (err error) {
 
 	var inputRules [][]string
 	inputRules = append(inputRules, []string{"meta", "mark", tunMark, "accept"})
-	if cfg.Gateway.DNSListen != "" {
+	if cfg.Gateway.EffectiveDNSMode() == config.DNSModeIntercept && cfg.Gateway.DNSListen != "" {
 		if host, dnsPort, _, err := config.ParseDNSListen(cfg.Gateway.DNSListen); err == nil && dnsPort > 0 {
 			if !isLoopbackDNSListenHost(host) {
 				for _, liface := range lanIfaces {
@@ -827,7 +827,7 @@ func Verify(cfg *config.UserConfig) []string {
 				problems = append(problems, fmt.Sprintf("tproxy port %d (relay %s) is not listening", port, alias))
 			}
 		}
-		if cfg.Gateway.DNSListen != "" {
+		if cfg.Gateway.EffectiveDNSMode() == config.DNSModeIntercept && cfg.Gateway.DNSListen != "" {
 			if _, dnsPort, _, err := config.ParseDNSListen(cfg.Gateway.DNSListen); err == nil && dnsPort > 0 {
 				if !isTProxyPortListening(dnsPort) {
 					problems = append(problems, fmt.Sprintf("gateway dns port %d is not listening", dnsPort))
@@ -1268,13 +1268,13 @@ func writeBlockGuardChain(b *strings.Builder, entries []blockGuardEntry) {
 	b.WriteString("    }\n")
 }
 
-func writeIsolatedInputRules(b *strings.Builder, isoIfaces []string, allowTProxyMark bool) {
+func writeIsolatedInputRules(b *strings.Builder, isoIfaces []string, allowTProxyMark, allowLocalDNS bool) {
 	for _, iso := range isoIfaces {
 		if allowTProxyMark {
 			b.WriteString(fmt.Sprintf("        iifname %q meta mark %s accept\n", iso, tunMark))
 		}
 		b.WriteString(fmt.Sprintf("        iifname %q udp dport { 67, 68, 546, 547 } accept\n", iso))
-		if allowTProxyMark {
+		if allowTProxyMark && allowLocalDNS {
 			b.WriteString(fmt.Sprintf("        iifname %q meta l4proto { tcp, udp } th dport 53 accept\n", iso))
 		}
 		b.WriteString(fmt.Sprintf("        iifname %q icmp type { echo-request, destination-unreachable, time-exceeded } accept\n", iso))
@@ -1362,6 +1362,7 @@ func buildNFTMultiWithOptions(cfg *config.UserConfig, lanIfaces []string, lanCID
 	basePort := cfg.Gateway.EffectiveTProxyPort()
 	tproxyPorts := config.GatewayTProxyPorts(cfg)
 	isoIfaces := cfg.Gateway.EffectiveIsolatedInterfaces()
+	dnsMode := cfg.Gateway.EffectiveDNSMode()
 	localPort, localProxyActive := resolveLocalProxyPort(cfg, tproxyPorts, basePort)
 	blockEntries := blockGuardEntries(cfg)
 	sortedRules := sortedAllClientRules(cfg)
@@ -1398,8 +1399,8 @@ func buildNFTMultiWithOptions(cfg *config.UserConfig, lanIfaces []string, lanCID
 		if len(blockEntries) > 0 {
 			b.WriteString("        jump block_guard\n")
 		}
-		writeIsolatedInputRules(&b, isoIfaces, true)
-		if cfg.Gateway.DNSListen != "" {
+		writeIsolatedInputRules(&b, isoIfaces, true, dnsMode != config.DNSModeOff)
+		if dnsMode == config.DNSModeIntercept && cfg.Gateway.DNSListen != "" {
 			if host, dnsPort, _, err := config.ParseDNSListen(cfg.Gateway.DNSListen); err == nil && dnsPort > 0 {
 				if !isLoopbackDNSListenHost(host) && len(lanIfaces) > 0 {
 					allowed := append([]string{"lo"}, lanIfaces...)
@@ -1435,91 +1436,97 @@ func buildNFTMultiWithOptions(cfg *config.UserConfig, lanIfaces []string, lanCID
 			} else {
 				b.WriteString("        return\n")
 			}
-			b.WriteString("        iifname != \"lo\" fib daddr type local meta l4proto != { tcp, udp } return\n")
-			b.WriteString("        iifname != \"lo\" fib daddr type local th dport != 53 return\n")
+			if dnsMode == config.DNSModeIntercept {
+				b.WriteString("        iifname != \"lo\" fib daddr type local meta l4proto != { tcp, udp } return\n")
+				b.WriteString("        iifname != \"lo\" fib daddr type local th dport != 53 return\n")
+			} else {
+				b.WriteString("        iifname != \"lo\" fib daddr type local return\n")
+			}
 
-			// Step 2: Port 53 DNS hijacking BEFORE LAN source subnet guards so IPv6
-			// fe80:: link-local DNS works; blocked devices were already dropped above.
-			for _, rule := range sortedRules {
-				if isBlockRule(rule) {
-					continue
-				}
-				match := strings.Join(matchTokens(rule), " ")
-				tproxyFamily := ruleTProxyFamily(rule)
-				if !isDirectRule(rule) {
-					target := strings.TrimSpace(rule.Target)
-					port := tproxyPorts[target]
-					if port <= 0 || !config.GatewayRelayActive(cfg, target) {
-						// Already dropped in block_guard before DNS hijacking.
+			if dnsMode != config.DNSModeOff {
+				// Step 2: Port 53 DNS hijacking BEFORE LAN source subnet guards so IPv6
+				// fe80:: link-local DNS works; blocked devices were already dropped above.
+				for _, rule := range sortedRules {
+					if isBlockRule(rule) {
 						continue
 					}
-					b.WriteString("        " + match + " meta l4proto { tcp, udp } th dport 53 tproxy " + tproxyFamily + "to :" + strconv.Itoa(port) + " meta mark set " + tunMark + " accept\n")
-					continue
-				}
-				// Direct devices still resolve DNS through zone/global relay to avoid poisoning.
-				if rule.Interface != "" || len(lanIfaces) <= 1 {
-					iface := rule.Interface
-					if iface == "" && len(lanIfaces) == 1 {
-						iface = lanIfaces[0]
-					}
-					port := resolveZoneDNSPort(cfg, iface, tproxyPorts, basePort)
-					if port > 0 {
-						b.WriteString("        " + match + " meta l4proto { tcp, udp } th dport 53 tproxy " + tproxyFamily + "to :" + strconv.Itoa(port) + " meta mark set " + tunMark + " accept\n")
-					} else {
-						b.WriteString("        " + match + " meta l4proto { tcp, udp } th dport 53 return\n")
-					}
-					continue
-				}
-				// Multi-LAN rule without explicit interface: coalesce if all zones use same DNS port.
-				firstPort := resolveZoneDNSPort(cfg, lanIfaces[0], tproxyPorts, basePort)
-				uniform := true
-				for _, liface := range lanIfaces[1:] {
-					if resolveZoneDNSPort(cfg, liface, tproxyPorts, basePort) != firstPort {
-						uniform = false
-						break
-					}
-				}
-				if uniform {
-					if firstPort > 0 {
-						b.WriteString("        " + match + " meta l4proto { tcp, udp } th dport 53 tproxy " + tproxyFamily + "to :" + strconv.Itoa(firstPort) + " meta mark set " + tunMark + " accept\n")
-					} else {
-						b.WriteString("        " + match + " meta l4proto { tcp, udp } th dport 53 return\n")
-					}
-				} else {
-					for _, liface := range lanIfaces {
-						p := resolveZoneDNSPort(cfg, liface, tproxyPorts, basePort)
-						if p > 0 {
-							b.WriteString("        iifname " + quoteIface(liface) + " " + match + " meta l4proto { tcp, udp } th dport 53 tproxy " + tproxyFamily + "to :" + strconv.Itoa(p) + " meta mark set " + tunMark + " accept\n")
-						} else {
-							b.WriteString("        iifname " + quoteIface(liface) + " " + match + " meta l4proto { tcp, udp } th dport 53 return\n")
-						}
-					}
-				}
-			}
-			// Default LAN :53 hijacking per zone or uniform across all LAN interfaces.
-			if len(lanIfaces) > 0 {
-				firstDNSPort := resolveZoneDNSPort(cfg, lanIfaces[0], tproxyPorts, basePort)
-				firstExplicitBlock := strings.EqualFold(strings.TrimSpace(cfg.Gateway.ZoneDefaultRelays[lanIfaces[0]]), "block")
-				uniformDNS := !firstExplicitBlock
-				for _, liface := range lanIfaces[1:] {
-					if strings.EqualFold(strings.TrimSpace(cfg.Gateway.ZoneDefaultRelays[liface]), "block") ||
-						resolveZoneDNSPort(cfg, liface, tproxyPorts, basePort) != firstDNSPort {
-						uniformDNS = false
-						break
-					}
-				}
-				if uniformDNS {
-					if firstDNSPort > 0 {
-						b.WriteString("        meta l4proto { tcp, udp } th dport 53 tproxy to :" + strconv.Itoa(firstDNSPort) + " meta mark set " + tunMark + " accept\n")
-					}
-				} else {
-					for _, liface := range lanIfaces {
-						if strings.EqualFold(strings.TrimSpace(cfg.Gateway.ZoneDefaultRelays[liface]), "block") {
-							b.WriteString("        iifname " + quoteIface(liface) + " meta l4proto { tcp, udp } th dport 53 drop\n")
+					match := strings.Join(matchTokens(rule), " ")
+					tproxyFamily := ruleTProxyFamily(rule)
+					if !isDirectRule(rule) {
+						target := strings.TrimSpace(rule.Target)
+						port := tproxyPorts[target]
+						if port <= 0 || !config.GatewayRelayActive(cfg, target) {
+							// Already dropped in block_guard before DNS hijacking.
 							continue
 						}
-						if p := resolveZoneDNSPort(cfg, liface, tproxyPorts, basePort); p > 0 {
-							b.WriteString("        iifname " + quoteIface(liface) + " meta l4proto { tcp, udp } th dport 53 tproxy to :" + strconv.Itoa(p) + " meta mark set " + tunMark + " accept\n")
+						b.WriteString("        " + match + " meta l4proto { tcp, udp } th dport 53 tproxy " + tproxyFamily + "to :" + strconv.Itoa(port) + " meta mark set " + tunMark + " accept\n")
+						continue
+					}
+					// Direct devices still resolve DNS through zone/global relay to avoid poisoning.
+					if rule.Interface != "" || len(lanIfaces) <= 1 {
+						iface := rule.Interface
+						if iface == "" && len(lanIfaces) == 1 {
+							iface = lanIfaces[0]
+						}
+						port := resolveZoneDNSPort(cfg, iface, tproxyPorts, basePort)
+						if port > 0 {
+							b.WriteString("        " + match + " meta l4proto { tcp, udp } th dport 53 tproxy " + tproxyFamily + "to :" + strconv.Itoa(port) + " meta mark set " + tunMark + " accept\n")
+						} else {
+							b.WriteString("        " + match + " meta l4proto { tcp, udp } th dport 53 return\n")
+						}
+						continue
+					}
+					// Multi-LAN rule without explicit interface: coalesce if all zones use same DNS port.
+					firstPort := resolveZoneDNSPort(cfg, lanIfaces[0], tproxyPorts, basePort)
+					uniform := true
+					for _, liface := range lanIfaces[1:] {
+						if resolveZoneDNSPort(cfg, liface, tproxyPorts, basePort) != firstPort {
+							uniform = false
+							break
+						}
+					}
+					if uniform {
+						if firstPort > 0 {
+							b.WriteString("        " + match + " meta l4proto { tcp, udp } th dport 53 tproxy " + tproxyFamily + "to :" + strconv.Itoa(firstPort) + " meta mark set " + tunMark + " accept\n")
+						} else {
+							b.WriteString("        " + match + " meta l4proto { tcp, udp } th dport 53 return\n")
+						}
+					} else {
+						for _, liface := range lanIfaces {
+							p := resolveZoneDNSPort(cfg, liface, tproxyPorts, basePort)
+							if p > 0 {
+								b.WriteString("        iifname " + quoteIface(liface) + " " + match + " meta l4proto { tcp, udp } th dport 53 tproxy " + tproxyFamily + "to :" + strconv.Itoa(p) + " meta mark set " + tunMark + " accept\n")
+							} else {
+								b.WriteString("        iifname " + quoteIface(liface) + " " + match + " meta l4proto { tcp, udp } th dport 53 return\n")
+							}
+						}
+					}
+				}
+				// Default LAN :53 hijacking per zone or uniform across all LAN interfaces.
+				if len(lanIfaces) > 0 {
+					firstDNSPort := resolveZoneDNSPort(cfg, lanIfaces[0], tproxyPorts, basePort)
+					firstExplicitBlock := strings.EqualFold(strings.TrimSpace(cfg.Gateway.ZoneDefaultRelays[lanIfaces[0]]), "block")
+					uniformDNS := !firstExplicitBlock
+					for _, liface := range lanIfaces[1:] {
+						if strings.EqualFold(strings.TrimSpace(cfg.Gateway.ZoneDefaultRelays[liface]), "block") ||
+							resolveZoneDNSPort(cfg, liface, tproxyPorts, basePort) != firstDNSPort {
+							uniformDNS = false
+							break
+						}
+					}
+					if uniformDNS {
+						if firstDNSPort > 0 {
+							b.WriteString("        meta l4proto { tcp, udp } th dport 53 tproxy to :" + strconv.Itoa(firstDNSPort) + " meta mark set " + tunMark + " accept\n")
+						}
+					} else {
+						for _, liface := range lanIfaces {
+							if strings.EqualFold(strings.TrimSpace(cfg.Gateway.ZoneDefaultRelays[liface]), "block") {
+								b.WriteString("        iifname " + quoteIface(liface) + " meta l4proto { tcp, udp } th dport 53 drop\n")
+								continue
+							}
+							if p := resolveZoneDNSPort(cfg, liface, tproxyPorts, basePort); p > 0 {
+								b.WriteString("        iifname " + quoteIface(liface) + " meta l4proto { tcp, udp } th dport 53 tproxy to :" + strconv.Itoa(p) + " meta mark set " + tunMark + " accept\n")
+							}
 						}
 					}
 				}
@@ -1800,8 +1807,10 @@ func buildFailClosedNFT(cfg *config.UserConfig, lanIfaces, lanCIDRs, lanIPv6CIDR
 	isoIfaces := cfg.Gateway.EffectiveIsolatedInterfaces()
 	sortedRules := sortedAllClientRules(cfg)
 	localRelay := ""
+	dnsMode := config.DNSModeIntercept
 	if cfg != nil {
 		localRelay = cfg.Gateway.EffectiveLocalRelay()
+		dnsMode = cfg.Gateway.EffectiveDNSMode()
 	}
 
 	b.WriteString("table inet " + tableName + "\n")
@@ -1815,7 +1824,7 @@ func buildFailClosedNFT(cfg *config.UserConfig, lanIfaces, lanCIDRs, lanIPv6CIDR
 		if len(blockEntries) > 0 {
 			b.WriteString("        jump block_guard\n")
 		}
-		writeIsolatedInputRules(&b, isoIfaces, false)
+		writeIsolatedInputRules(&b, isoIfaces, false, false)
 		b.WriteString("    }\n")
 	}
 
@@ -1827,10 +1836,16 @@ func buildFailClosedNFT(cfg *config.UserConfig, lanIfaces, lanCIDRs, lanIPv6CIDR
 			b.WriteString("        jump block_guard\n")
 		}
 		b.WriteString("        iifname != " + nftIfaceList(lanIfaces) + " return\n")
-		b.WriteString("        iifname != \"lo\" fib daddr type local meta l4proto != { tcp, udp } return\n")
-		b.WriteString("        iifname != \"lo\" fib daddr type local th dport != 53 return\n")
-		// Drop proxied DNS (:53) even for direct clients while proxy DNS is down.
-		b.WriteString("        meta l4proto { tcp, udp } th dport 53 drop\n")
+		if dnsMode == config.DNSModeIntercept {
+			b.WriteString("        iifname != \"lo\" fib daddr type local meta l4proto != { tcp, udp } return\n")
+			b.WriteString("        iifname != \"lo\" fib daddr type local th dport != 53 return\n")
+		} else {
+			b.WriteString("        iifname != \"lo\" fib daddr type local return\n")
+		}
+		if dnsMode != config.DNSModeOff {
+			// Drop proxied DNS (:53) even for direct clients while proxy DNS is down.
+			b.WriteString("        meta l4proto { tcp, udp } th dport 53 drop\n")
+		}
 		writeCommonDestinationBypasses(&b, cfg, lanCIDRs, lanIPv6CIDRs, false)
 		for _, rule := range sortedRules {
 			if isBlockRule(rule) {
@@ -1862,7 +1877,9 @@ func buildFailClosedNFT(cfg *config.UserConfig, lanIfaces, lanCIDRs, lanIPv6CIDR
 		}
 		writeIsolatedForwardRules(&b, isoIfaces, lanIfaces)
 		if cfg != nil && cfg.Gateway.LANEnabled && len(lanIfaces) > 0 {
-			b.WriteString("        meta l4proto { tcp, udp } th dport 53 drop\n")
+			if dnsMode != config.DNSModeOff {
+				b.WriteString("        meta l4proto { tcp, udp } th dport 53 drop\n")
+			}
 			b.WriteString("        ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16 } accept\n")
 			b.WriteString("        ip6 daddr { ::1/128, fc00::/7, fe80::/10 } accept\n")
 			for _, rule := range sortedRules {

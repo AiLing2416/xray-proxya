@@ -241,10 +241,13 @@ forward 8080 -> 192.168.1.50:80
 配置端口映射后，nftables 会自动在 prerouting 链应用 DNAT 规则，并在 forward 链放行 `ct status dnat accept`。
 
 ### 6. DNS 与局域网静态解析
-支持在 `gateway.conf` 中声明内置 DNS 服务参数、上游解析节点与局域网静态 A/AAAA 记录：
+支持在 `gateway.conf` 中声明 DNS 接管模式（`dns_mode`）、内置 DNS 服务参数、上游解析节点与局域网静态 A/AAAA 记录：
 ```text
 # --- 全局 DNS 参数设置 ---
-# 监听端口（提供给局域网客户端使用，缺省时 LAN 请求自动经 TProxy 拦截至代理内核）
+# DNS 接管模式: intercept (默认，全量劫持 :53含网关本机IP) | local (放行指向网关自身的 :53 给本机 dnsmasq，仅劫持外部 :53) | off (完全关闭 :53 劫持，按普通流量处理)
+set dns_mode intercept
+
+# 监听端口（仅在 dns_mode=intercept 时允许配置；与 local/off 互斥）
 set dns_listen :53
 
 # 查询策略 (UseIP: IPv4+IPv6 双栈, 也可选 UseIPv4 / UseIPv6)
@@ -261,7 +264,16 @@ dns router.lan -> 10.0.82.1
 dns gateway.local -> 10.0.82.1, fd00:82::1
 dns nas.lan -> 10.0.82.50, fd00:82::50
 ```
-此外，DNS 劫持行为具备如下安全保障：
+
+**三种 DNS 接管模式 (`set dns_mode` / `xray-proxya gateway dns set --mode`)**：
+- **`intercept`（默认）**：劫持局域网所有 `:53` DNS 请求（包括发往网关自身 IP 的查询）至 Xray TProxy，适合由 Xray 统一管理 DNS 与静态记录的场景。
+- **`local`**：目的地址为网关自身 IP（nftables `fib daddr type local`）的 `:53` 请求**不劫持**，直接交由网关本机解析器（如 **OpenWrt `dnsmasq`**）处理；发往其他外部 IP 的 `:53` 请求仍按 `intercept` 方式劫持。**在 OpenWrt 等本机常驻 `dnsmasq` 提供局域网 DHCP/DNS 的软路由环境中推荐使用 `local` 模式**（需先关闭 `dns_listen`）。
+- **`off`**：完全关闭 `:53` 劫持与相关特殊规则（不生成 `:53` TProxy / 丢弃 / 放行规则，Xray 不启动 `dns-in` 监听），`:53` 流量按客户端对应的普通策略（`direct` / `relay` / `block`）转发。
+
+> [!NOTE]
+> `local` 与 `off` 模式不可与 `set dns_listen` 同时启用；若需切换至 `local` 或 `off`，请先执行 `xray-proxya gateway dns set --mode local --off`（或在 `gateway.conf` 中移除 `dns_listen` / 设为 `off`）。
+
+此外，在启用 DNS 劫持（`intercept` / `local`）时具备如下安全保障：
 - `:53` 端口劫持位于 LAN 源网段守卫之前，确保 IPv6 链路本地地址（`fe80::`）发起的 DNS 请求也能正常截获；
 - 匹配指定 Relay 规则（`mac`/`ip`/`interface -> <relay>`）的客户端，其 DNS 请求自动导向对应 Relay 的 TProxy 端口解析；
 - 匹配 `direct` 规则的客户端，其 `:53` DNS 流量仍经所属区域默认 Relay（或全局默认 Relay）解析，防止本地运营商 DNS 污染；
@@ -520,8 +532,10 @@ xray-proxya gateway export            # 导出声明式配置至控制台 (stdou
 xray-proxya gateway export -w         # 将当前活跃/暂存配置写回 gateway.conf 文件
 xray-proxya apply                     # 自动编译 gateway.conf 并热重载运行态
 
-# DNS 与静态解析管理 (STAGING)
-xray-proxya gateway dns set --servers 223.5.5.5,1.1.1.1 --listen :53
+# DNS & 静态解析管理 (STAGING)
+xray-proxya gateway dns set --mode local --off
+xray-proxya gateway dns set --mode intercept --servers 223.5.5.5,1.1.1.1 --listen :53
+xray-proxya gateway dns show
 xray-proxya gateway dns record set nas.lan 10.0.82.50 fd00:82::50
 xray-proxya gateway dns record list
 xray-proxya gateway dns record del nas.lan

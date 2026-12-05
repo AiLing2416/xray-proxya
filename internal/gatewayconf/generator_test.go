@@ -304,3 +304,49 @@ func TestRoundTrip_ASTConsistency(t *testing.T) {
 		}
 	}
 }
+
+func TestGenerateAndUpdate_DNSMode(t *testing.T) {
+	for _, mode := range []string{"intercept", "local", "off"} {
+		gw := &config.GatewayConfig{
+			WANInterface:  "eth0",
+			LANInterfaces: []string{"eth1"},
+			LocalEnabled:  true,
+			LANEnabled:    true,
+			RelayAlias:    "direct",
+			DNSMode:       mode,
+		}
+		text := Generate(gw)
+		if !strings.Contains(text, "set dns_mode "+mode) {
+			t.Fatalf("Generate(%s) missing 'set dns_mode %s':\n%s", mode, mode, text)
+		}
+		ast, err := Parse(text)
+		if err != nil {
+			t.Fatalf("Parse(%s) failed: %v", mode, err)
+		}
+		recompiled, err := Compile(ast)
+		if err != nil {
+			t.Fatalf("Compile(%s) failed: %v", mode, err)
+		}
+		if recompiled.DNSMode != mode {
+			t.Errorf("round-trip DNSMode = %q, want %q", recompiled.DNSMode, mode)
+		}
+	}
+
+	base := "def zone lan eth1\nset state proxy\n"
+	updatedLocal := updateGatewayContent(base, &config.GatewayConfig{State: "proxy", DNSMode: "local"})
+	if !strings.Contains(updatedLocal, "set dns_mode local") {
+		t.Fatalf("expected updateGatewayContent to append set dns_mode local, got:\n%s", updatedLocal)
+	}
+	updatedOff := updateGatewayContent(updatedLocal, &config.GatewayConfig{State: "proxy", DNSMode: "off"})
+	if !strings.Contains(updatedOff, "set dns_mode off") || strings.Contains(updatedOff, "set dns_mode local") {
+		t.Fatalf("expected updateGatewayContent to replace local with off, got:\n%s", updatedOff)
+	}
+	updatedIntercept := updateGatewayContent(updatedOff, &config.GatewayConfig{State: "proxy", DNSMode: "intercept"})
+	if !strings.Contains(updatedIntercept, "set dns_mode intercept") {
+		t.Fatalf("expected updateGatewayContent to replace off with intercept, got:\n%s", updatedIntercept)
+	}
+	unchanged := updateGatewayContent(base, &config.GatewayConfig{State: "proxy", DNSMode: "intercept"})
+	if strings.Contains(unchanged, "dns_mode") {
+		t.Fatalf("expected updateGatewayContent not to inject dns_mode when absent and intercept, got:\n%s", unchanged)
+	}
+}

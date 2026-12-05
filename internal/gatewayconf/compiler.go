@@ -306,6 +306,12 @@ func Compile(ast *ConfigAST, opts ...CompileOption) (*config.GatewayConfig, erro
 				}
 			}
 			gwConfig.BypassDNS = bypass
+		case "dns_mode":
+			norm, err := config.NormalizeDNSMode(v)
+			if err != nil {
+				return nil, &CompileError{Line: s.Line, Msg: err.Error()}
+			}
+			gwConfig.DNSMode = norm
 		case "dns_listen":
 			if strings.EqualFold(v, "off") || strings.EqualFold(v, "none") || strings.EqualFold(v, "disabled") || v == "" {
 				gwConfig.DNSListen = ""
@@ -756,6 +762,10 @@ func Compile(ast *ConfigAST, opts ...CompileOption) (*config.GatewayConfig, erro
 	}
 	if lanExplicit != nil {
 		gwConfig.LANEnabled = *lanExplicit
+	}
+
+	if err := config.ValidateGatewayConfigDNS(gwConfig); err != nil {
+		return nil, &CompileError{Msg: err.Error()}
 	}
 
 	// Final verification if UserConfig was provided

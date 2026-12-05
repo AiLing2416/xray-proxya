@@ -20,6 +20,7 @@ const (
 	gwRowLANIface
 	gwRowWANIface
 	gwRowNAT
+	gwRowDNSMode
 	gwRowRelay
 	gwRowBypass
 	gwRowRuleList // read-only gateway rule summary

@@ -644,5 +644,32 @@ func TestBuildImpact_GatewayCustomOutboundsLocalRelayZoneDefaultsFailOpen(t *tes
 	if !impFO.GatewayRuntimeChanged {
 		t.Fatalf("FailOpen change must set GatewayRuntimeChanged: %+v", impFO)
 	}
+
+	// DNSMode equivalent unset vs intercept
+	stgIntercept := makeBase()
+	stgIntercept.Gateway.DNSMode = config.DNSModeIntercept
+	impInt := BuildImpact(base, stgIntercept)
+	if impInt.GatewayRuntimeChanged || impInt.XrayConfigChanged {
+		t.Fatalf("unset vs intercept DNSMode should have no impact, got: %+v", impInt)
+	}
+
+	// DNSMode changed to local / off
+	for _, mode := range []string{config.DNSModeLocal, config.DNSModeOff} {
+		stgMode := makeBase()
+		stgMode.Gateway.DNSMode = mode
+		impMode := BuildImpact(base, stgMode)
+		if !impMode.GatewayRuntimeChanged || !impMode.XrayConfigChanged {
+			t.Fatalf("DNSMode change to %s must set GatewayRuntimeChanged and XrayConfigChanged, got: %+v", mode, impMode)
+		}
+	}
+
+	// Initial apply with non-default DNSMode
+	impInit := BuildImpact(nil, &config.UserConfig{
+		Role:    config.RoleGateway,
+		Gateway: config.GatewayConfig{DNSMode: config.DNSModeLocal},
+	})
+	if !impInit.GatewayRuntimeChanged {
+		t.Fatalf("Initial apply with DNSMode=local must set GatewayRuntimeChanged, got: %+v", impInit)
+	}
 }
 

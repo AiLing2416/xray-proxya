@@ -56,6 +56,9 @@ func TestGatewayDNSStatusTextAndJSON(t *testing.T) {
 	if !strings.Contains(textOutput, "GATEWAY DNS CONFIGURATION") {
 		t.Errorf("expected header, got:\n%s", textOutput)
 	}
+	if !strings.Contains(textOutput, "Mode:        intercept (default)") {
+		t.Errorf("expected Mode in text output, got:\n%s", textOutput)
+	}
 	if !strings.Contains(textOutput, "Listen:      :53") {
 		t.Errorf("expected listen :53, got:\n%s", textOutput)
 	}
@@ -85,7 +88,7 @@ func TestGatewayDNSStatusTextAndJSON(t *testing.T) {
 	_, _ = io.Copy(&buf, r)
 	jsonOutput := buf.String()
 
-	if !strings.Contains(jsonOutput, `"listen": ":53"`) || !strings.Contains(jsonOutput, `"strategy": "UseIPv4"`) {
+	if !strings.Contains(jsonOutput, `"mode": "intercept"`) || !strings.Contains(jsonOutput, `"listen": ":53"`) || !strings.Contains(jsonOutput, `"strategy": "UseIPv4"`) {
 		t.Errorf("expected valid JSON with listen and strategy, got:\n%s", jsonOutput)
 	}
 }
@@ -112,6 +115,7 @@ func TestGatewayDNSSetFlags(t *testing.T) {
 		dnsSetListen = ""
 		dnsSetPort = 0
 		dnsSetOff = false
+		dnsSetMode = ""
 		dnsSetServers = nil
 		dnsSetStrategy = ""
 		dnsSetReset = false
@@ -184,6 +188,57 @@ func TestGatewayDNSSetFlags(t *testing.T) {
 	loaded, _ = config.LoadConfigEx(true)
 	if loaded.Gateway.DNSListen != "" || loaded.Gateway.DNSStrategy != "" || len(loaded.Gateway.DNSServers) > 0 {
 		t.Errorf("expected clean reset, got: %+v", loaded.Gateway)
+	}
+
+	// Case 6: --mode local --off succeeds, and switching to --mode off succeeds
+	resetFlags()
+	if err := gatewayDNSSetCmd.ParseFlags([]string{"--mode", "local", "--off"}); err != nil {
+		t.Fatalf("ParseFlags failed: %v", err)
+	}
+	if err := gatewayDNSSetCmd.RunE(gatewayDNSSetCmd, []string{}); err != nil {
+		t.Fatalf("runGatewayDNSSet with --mode local --off failed: %v", err)
+	}
+	loaded, _ = config.LoadConfigEx(true)
+	if loaded.Gateway.DNSMode != "local" || loaded.Gateway.DNSListen != "" {
+		t.Errorf("got DNSMode=%q DNSListen=%q, want local / empty", loaded.Gateway.DNSMode, loaded.Gateway.DNSListen)
+	}
+
+	resetFlags()
+	if err := gatewayDNSSetCmd.ParseFlags([]string{"--mode", "off"}); err != nil {
+		t.Fatalf("ParseFlags failed: %v", err)
+	}
+	if err := gatewayDNSSetCmd.RunE(gatewayDNSSetCmd, []string{}); err != nil {
+		t.Fatalf("runGatewayDNSSet with --mode off failed: %v", err)
+	}
+	loaded, _ = config.LoadConfigEx(true)
+	if loaded.Gateway.DNSMode != "off" {
+		t.Errorf("got DNSMode=%q, want off", loaded.Gateway.DNSMode)
+	}
+
+	// Case 7: --listen while DNSMode=off must fail without mutating staging
+	resetFlags()
+	if err := gatewayDNSSetCmd.ParseFlags([]string{"--listen", ":53"}); err != nil {
+		t.Fatalf("ParseFlags failed: %v", err)
+	}
+	if err := gatewayDNSSetCmd.RunE(gatewayDNSSetCmd, []string{}); err == nil {
+		t.Fatal("expected error setting --listen while dns_mode=off")
+	}
+	loaded, _ = config.LoadConfigEx(true)
+	if loaded.Gateway.DNSMode != "off" || loaded.Gateway.DNSListen != "" {
+		t.Errorf("staging mutated on failed --listen: %+v", loaded.Gateway)
+	}
+
+	// Case 8: --mode intercept --listen :53 succeeds
+	resetFlags()
+	if err := gatewayDNSSetCmd.ParseFlags([]string{"--mode", "intercept", "--listen", ":53"}); err != nil {
+		t.Fatalf("ParseFlags failed: %v", err)
+	}
+	if err := gatewayDNSSetCmd.RunE(gatewayDNSSetCmd, []string{}); err != nil {
+		t.Fatalf("runGatewayDNSSet with --mode intercept --listen :53 failed: %v", err)
+	}
+	loaded, _ = config.LoadConfigEx(true)
+	if loaded.Gateway.DNSMode != "intercept" || loaded.Gateway.DNSListen != ":53" {
+		t.Errorf("got DNSMode=%q DNSListen=%q, want intercept / :53", loaded.Gateway.DNSMode, loaded.Gateway.DNSListen)
 	}
 }
 
@@ -286,6 +341,9 @@ func TestGatewayDNSSetInvalidInputsFailWithoutCorruptingConf(t *testing.T) {
 	}
 
 	for _, args := range [][]string{
+		{"--mode", "bogus"},
+		{"--mode", "local", "--listen", ":53"},
+		{"--mode", "off", "--port", "5353"},
 		{"--listen", "not-an-address"},
 		{"--port", "70000"},
 		{"--strategy", "BogusStrategy"},
