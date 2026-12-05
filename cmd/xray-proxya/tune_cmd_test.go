@@ -1,12 +1,18 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"net"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"xray-proxya/internal/config"
+	"xray-proxya/internal/relayspeed"
 	"xray-proxya/internal/tune"
 )
 
@@ -321,5 +327,526 @@ func TestTuneSubcommandsRegistered(t *testing.T) {
 	}
 	if !hasDelete {
 		t.Fatalf("tune delete subcommand not registered")
+	}
+}
+
+func TestTuneAutoRelayFlagsAndShorthands(t *testing.T) {
+	f := tuneAutoCmd.Flags()
+
+	relayFlag := f.Lookup("relay")
+	if relayFlag == nil {
+		t.Fatalf("expected --relay flag to be registered on tune auto")
+	}
+	if relayFlag.Shorthand != "r" {
+		t.Fatalf("expected --relay shorthand to be 'r', got %q", relayFlag.Shorthand)
+	}
+
+	regionFlag := f.Lookup("region")
+	if regionFlag == nil {
+		t.Fatalf("expected --region flag to be registered on tune auto")
+	}
+	if regionFlag.Shorthand != "" {
+		t.Fatalf("expected --region to be long-only (no shorthand), got %q", regionFlag.Shorthand)
+	}
+
+	providerFlag := f.Lookup("provider")
+	if providerFlag == nil {
+		t.Fatalf("expected --provider flag to be registered on tune auto")
+	}
+	if providerFlag.DefValue != "cloudflare" {
+		t.Fatalf("expected --provider default 'cloudflare', got %q", providerFlag.DefValue)
+	}
+
+	benchAllFlag := f.Lookup("bench-all")
+	if benchAllFlag == nil {
+		t.Fatalf("expected --bench-all flag to be registered on tune auto")
+	}
+	if benchAllFlag.DefValue != "false" {
+		t.Fatalf("expected --bench-all default 'false', got %q", benchAllFlag.DefValue)
+	}
+}
+
+func TestIsPureRelayMode(t *testing.T) {
+	serverCfg := &config.UserConfig{Role: config.RoleServer}
+	gwCfg := &config.UserConfig{Role: config.RoleGateway}
+
+	if isPureRelayMode(serverCfg, nil) {
+		t.Fatalf("expected Server Mode when RoleServer and -r omitted")
+	}
+	if !isPureRelayMode(serverCfg, []string{"dmit"}) {
+		t.Fatalf("expected Pure Relay Mode when -r provided on RoleServer")
+	}
+	if !isPureRelayMode(gwCfg, nil) {
+		t.Fatalf("expected Pure Relay Mode when RoleGateway even if -r omitted")
+	}
+	if isPureRelayMode(nil, nil) {
+		t.Fatalf("expected Server Mode when config nil and -r omitted")
+	}
+	if !isPureRelayMode(nil, []string{"all"}) {
+		t.Fatalf("expected Pure Relay Mode when -r all provided")
+	}
+}
+
+func TestResolveRelayTargets(t *testing.T) {
+	cfg := &config.UserConfig{
+		Role: config.RoleGateway,
+		Gateway: config.GatewayConfig{
+			RelayAlias: "dmit",
+			LocalRelay: "tky",
+			ZoneDefaultRelays: map[string]string{
+				"eth2": "sgp",
+				"eth1": "dmit", // duplicate of RelayAlias
+			},
+			Rules: []config.GatewayRule{
+				{Interface: "eth1", Target: "direct"},
+				{MAC: "aa:bb:cc:dd:ee:ff", Target: "block"},
+				{IP: "10.0.0.5", Target: "hy2"},
+			},
+		},
+		CustomOutbounds: []config.CustomOutbound{
+			{Alias: "dmit", Enabled: true},
+			{Alias: "tky", Enabled: true},
+			{Alias: "sgp", Enabled: true},
+			{Alias: "hy2", Enabled: true},
+			{Alias: "disabled-node", Enabled: false},
+		},
+	}
+
+	// Single relay
+	got, err := resolveRelayTargets(cfg, []string{"dmit"})
+	if err != nil || len(got) != 1 || got[0].Alias != "dmit" {
+		t.Fatalf("single -r dmit = %+v, err=%v", got, err)
+	}
+
+	// Multi-relay with comma + dedup
+	got, err = resolveRelayTargets(cfg, []string{"dmit,tky", "tky"})
+	if err != nil || len(got) != 2 || got[0].Alias != "dmit" || got[1].Alias != "tky" {
+		t.Fatalf("multi -r dmit,tky = %+v, err=%v", got, err)
+	}
+
+	// -r all selects all enabled outbounds
+	got, err = resolveRelayTargets(cfg, []string{"all"})
+	if err != nil || len(got) != 4 {
+		t.Fatalf("-r all = %d relays (%+v), err=%v", len(got), got, err)
+	}
+
+	// Unknown alias error
+	if _, err := resolveRelayTargets(cfg, []string{"nonexistent"}); err == nil || !strings.Contains(err.Error(), "dmit") {
+		t.Fatalf("expected error listing available relays, got %v", err)
+	}
+
+	// Gateway auto-select (omitting -r)
+	got, err = resolveRelayTargets(cfg, nil)
+	if err != nil {
+		t.Fatalf("gateway auto-select error: %v", err)
+	}
+	gotAliases := make([]string, len(got))
+	for i, co := range got {
+		gotAliases[i] = co.Alias
+	}
+	wantAliases := []string{"dmit", "tky", "sgp", "hy2"}
+	if !slices.Equal(gotAliases, wantAliases) {
+		t.Fatalf("gateway auto-select = %v, want %v", gotAliases, wantAliases)
+	}
+
+	// Gateway fallback when no gateway bindings set
+	gwFallback := &config.UserConfig{
+		Role: config.RoleGateway,
+		CustomOutbounds: []config.CustomOutbound{
+			{Alias: "r1", Enabled: true},
+		},
+	}
+	got, err = resolveRelayTargets(gwFallback, nil)
+	if err != nil || len(got) != 1 || got[0].Alias != "r1" {
+		t.Fatalf("gateway fallback = %+v, err=%v", got, err)
+	}
+
+	// Gateway with no relays at all -> error
+	gwEmpty := &config.UserConfig{Role: config.RoleGateway}
+	if _, err := resolveRelayTargets(gwEmpty, nil); err == nil {
+		t.Fatalf("expected error when gateway has no relays")
+	}
+}
+
+func TestExtractRelayEndpoint(t *testing.T) {
+	origLookup := lookupIPAddrFn
+	defer func() { lookupIPAddrFn = origLookup }()
+	lookupIPAddrFn = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		if host == "relay.example.com" {
+			return []net.IPAddr{{IP: net.ParseIP("203.0.113.10")}, {IP: net.ParseIP("2001:db8::10")}}, nil
+		}
+		return nil, nil
+	}
+
+	ctx := context.Background()
+
+	// VLESS + REALITY IPv4 literal
+	vlessCO := config.CustomOutbound{
+		Alias: "dmit",
+		Config: map[string]interface{}{
+			"protocol": "vless",
+			"settings": map[string]interface{}{
+				"vnext": []interface{}{
+					map[string]interface{}{"address": "87.58.209.196", "port": float64(443)},
+				},
+			},
+			"streamSettings": map[string]interface{}{"network": "raw", "security": "reality"},
+		},
+	}
+	ep := extractRelayEndpoint(ctx, vlessCO)
+	if ep.Host != "87.58.209.196" || ep.Port != 443 || ep.TransportHint != "tcp" || len(ep.RemoteIPs) != 1 || !ep.RemoteIPs[0].Equal(net.ParseIP("87.58.209.196")) {
+		t.Fatalf("unexpected VLESS endpoint: %+v", ep)
+	}
+
+	// Hysteria2 IPv6 literal
+	hy2CO := config.CustomOutbound{
+		Alias: "hy2",
+		Config: map[string]interface{}{
+			"protocol": "hysteria",
+			"settings": map[string]interface{}{
+				"address": "[2001:db8::5]",
+				"port":    8443,
+			},
+			"streamSettings": map[string]interface{}{"network": "hysteria"},
+		},
+	}
+	ep = extractRelayEndpoint(ctx, hy2CO)
+	if ep.Host != "2001:db8::5" || ep.Port != 8443 || ep.TransportHint != "hysteria2" || len(ep.RemoteIPs) != 1 {
+		t.Fatalf("unexpected Hysteria2 endpoint: %+v", ep)
+	}
+
+	// Trojan domain via fallback raw extraction
+	trojanCO := config.CustomOutbound{
+		Alias: "trj",
+		Config: map[string]interface{}{
+			"protocol": "trojan",
+			"settings": map[string]interface{}{
+				"servers": []interface{}{
+					map[string]interface{}{"address": "relay.example.com", "port": 443},
+				},
+			},
+			"streamSettings": map[string]interface{}{"network": "tcp"},
+		},
+	}
+	ep = extractRelayEndpoint(ctx, trojanCO)
+	if ep.Host != "relay.example.com" || ep.Port != 443 || ep.TransportHint != "tcp" || len(ep.RemoteIPs) != 2 {
+		t.Fatalf("unexpected Trojan endpoint: %+v", ep)
+	}
+
+	// WireGuard UDP
+	wgCO := config.CustomOutbound{
+		Alias: "warp",
+		Config: map[string]interface{}{
+			"protocol": "wireguard",
+			"settings": map[string]interface{}{
+				"peers": []interface{}{
+					map[string]interface{}{"endpoint": "162.159.192.1:2408"},
+				},
+			},
+		},
+	}
+	ep = extractRelayEndpoint(ctx, wgCO)
+	if ep.Host != "162.159.192.1" || ep.Port != 2408 || ep.TransportHint != "udp" || len(ep.RemoteIPs) != 1 {
+		t.Fatalf("unexpected WireGuard endpoint: %+v", ep)
+	}
+}
+
+func TestFilterSafeGatewayCandidatesPreservesForwarding(t *testing.T) {
+	input := []tune.TuneCandidate{
+		{
+			ID: "test",
+			Settings: []tune.Setting{
+				{Key: "net.ipv4.tcp_congestion_control", Value: "bbr"},
+				{Key: "net.ipv4.ip_forward", Value: "0"},
+				{Key: "net.ipv6.conf.all.forwarding", Value: "0"},
+				{Key: "net.core.rmem_max", Value: "16777216"},
+			},
+		},
+	}
+	filtered := filterSafeGatewayCandidates(input)
+	for _, s := range filtered[0].Settings {
+		if s.Key == "net.ipv4.ip_forward" || s.Key == "net.ipv6.conf.all.forwarding" {
+			t.Fatalf("protected forwarding key leaked through filter: %s", s.Key)
+		}
+	}
+	if len(filtered[0].Settings) != 2 {
+		t.Fatalf("expected 2 remaining settings, got %d", len(filtered[0].Settings))
+	}
+}
+
+func TestRunTuneAutoRelayMode_DryRunJSONAndBenchAll(t *testing.T) {
+	origSpeed := runRelaySpeedFn
+	origMon := runWindowMonitorFn
+	origApply := applyTuneProfileFn
+	origRoot := requireRootFn
+	origRelays := tuneAutoRelays
+	origProvider := tuneAutoProvider
+	origBenchAll := tuneAutoBenchAll
+	origDryRun := tuneAutoDryRun
+	origYes := tuneAutoYes
+	origJSON := tuneAutoJSON
+	origSave := tuneAutoSaveName
+	defer func() {
+		runRelaySpeedFn = origSpeed
+		runWindowMonitorFn = origMon
+		applyTuneProfileFn = origApply
+		requireRootFn = origRoot
+		tuneAutoRelays = origRelays
+		tuneAutoProvider = origProvider
+		tuneAutoBenchAll = origBenchAll
+		tuneAutoDryRun = origDryRun
+		tuneAutoYes = origYes
+		tuneAutoJSON = origJSON
+		tuneAutoSaveName = origSave
+	}()
+
+	cfg := &config.UserConfig{
+		Role: config.RoleGateway,
+		Gateway: config.GatewayConfig{
+			RelayAlias: "dmit",
+		},
+		CustomOutbounds: []config.CustomOutbound{
+			{
+				Alias:   "dmit",
+				Enabled: true,
+				Config: map[string]interface{}{
+					"protocol": "vless",
+					"settings": map[string]interface{}{
+						"vnext": []interface{}{
+							map[string]interface{}{"address": "203.0.113.5", "port": 443},
+						},
+					},
+					"streamSettings": map[string]interface{}{"network": "raw"},
+				},
+			},
+		},
+	}
+
+	caps := tune.HostCapabilities{
+		KernelVersion:       "6.12.0",
+		TotalRAMBytes:       2 * 1024 * 1024 * 1024,
+		CPUCores:            2,
+		CurrentCC:           "cubic",
+		CurrentQdisc:        "fq_codel",
+		SupportsQdiscSysctl: true,
+		HasBBR:              true,
+		HasFQ:               true,
+		IPv4Forwarding:      true,
+		IPv6Forwarding:      true,
+		MaxSafeBufBytes:     32 * 1024 * 1024,
+	}
+
+	var appliedProfiles []string
+	activeProfile := "baseline"
+	requireRootFn = func(action string) error { return nil }
+	applyTuneProfileFn = func(p tune.Profile) (*tune.RuntimeState, error) {
+		for _, s := range p.Settings {
+			if s.Key == "net.ipv4.ip_forward" || s.Key == "net.ipv6.conf.all.forwarding" {
+				t.Errorf("candidate %s attempted to modify forwarding sysctl %s", p.Name, s.Key)
+			}
+		}
+		appliedProfiles = append(appliedProfiles, p.Name)
+		activeProfile = p.Name
+		entries := make([]tune.RuntimeEntry, len(p.Settings))
+		for i, s := range p.Settings {
+			entries[i] = tune.RuntimeEntry{Key: s.Key, OldValue: "old", NewValue: s.Value, Status: "applied"}
+		}
+		return &tune.RuntimeState{Profile: p.Name, Entries: entries}, nil
+	}
+
+	runRelaySpeedFn = func(ctx context.Context, cfg *config.UserConfig, alias string, opts relayspeed.Options, cb relayspeed.ProgressCallback) (*relayspeed.SpeedResult, error) {
+		singleBps := 90_000_000.0
+		multiBps := 220_000_000.0
+		switch activeProfile {
+		case "auto-balanced-bdp":
+			singleBps = 260_000_000.0
+			multiBps = 360_000_000.0
+		case "auto-throughput-max":
+			singleBps = 280_000_000.0
+			multiBps = 370_000_000.0
+		case "auto-conservative-anti-bloat":
+			singleBps = 130_000_000.0
+			multiBps = 240_000_000.0
+		}
+		bps := singleBps
+		if opts.Threads >= 4 {
+			bps = multiBps
+		}
+		return &relayspeed.SpeedResult{
+			Alias:    alias,
+			Provider: opts.Provider,
+			Download: &relayspeed.SpeedMetrics{
+				AvgSpeedBps:    bps,
+				IdleLatencyAvg: 130 * time.Millisecond,
+				LoadLatencyAvg: 155 * time.Millisecond,
+			},
+		}, nil
+	}
+
+	runWindowMonitorFn = func(ctx context.Context, mcfg tune.WindowMonitorConfig, onTick func(tune.MonitorTick)) (*tune.MonitorSummary, error) {
+		<-ctx.Done()
+		retrans := 0.25
+		sndbuf := 22.0
+		switch activeProfile {
+		case "auto-balanced-bdp":
+			retrans = 0.20
+			sndbuf = 1.0
+		case "auto-throughput-max":
+			retrans = 9.5 // violates retransmission guardrail!
+			sndbuf = 0.5
+		case "auto-conservative-anti-bloat":
+			retrans = 0.15
+			sndbuf = 6.0
+		}
+		return &tune.MonitorSummary{
+			Ports:            []uint16{mcfg.RemotePort},
+			Transport:        "tcp",
+			SamplesCount:     4,
+			AvgDownBps:       200_000_000,
+			PeakDownBps:      250_000_000,
+			MinRTTMs:         128,
+			AvgRTTMs:         135,
+			P95RTTMs:         150,
+			RetransRatePct:   retrans,
+			SndbufLimitedPct: sndbuf,
+			StopReason:       "completed",
+		}, nil
+	}
+
+	// 1. --dry-run --json: must NOT apply any sysctl
+	tuneAutoRelays = nil // Gateway role auto-selects "dmit"
+	tuneAutoProvider = "cloudflare"
+	tuneAutoDryRun = true
+	tuneAutoBenchAll = false
+	tuneAutoYes = false
+	tuneAutoJSON = true
+	tuneAutoSaveName = ""
+
+	var buf bytes.Buffer
+	err := runTuneAutoRelayMode(context.Background(), cfg, 2, caps, bufio.NewReader(strings.NewReader("")), &buf, false)
+	if err != nil {
+		t.Fatalf("dry-run relay mode failed: %v", err)
+	}
+	if len(appliedProfiles) != 0 {
+		t.Fatalf("dry-run must not apply any profiles, got %v", appliedProfiles)
+	}
+	var dryRep tuneAutoReport
+	if err := json.Unmarshal(buf.Bytes(), &dryRep); err != nil {
+		t.Fatalf("dry-run JSON invalid: %v\noutput:\n%s", err, buf.String())
+	}
+	if dryRep.Mode != "relay" || len(dryRep.RelaysBaseline) != 1 || dryRep.RelaysBaseline[0].Alias != "dmit" {
+		t.Fatalf("unexpected dry-run report: %+v", dryRep)
+	}
+	if dryRep.Stage1 != nil || len(dryRep.Stage2) != 0 {
+		t.Fatalf("Pure Relay Mode must skip Stage 1/2 direct speedtests")
+	}
+
+	// 2. --bench-all --json: sweeps all candidates, skips guardrail-violating throughput-max, re-applies balanced-bdp winner
+	appliedProfiles = nil
+	activeProfile = "baseline"
+	tuneAutoDryRun = false
+	tuneAutoBenchAll = true
+	tuneAutoJSON = true
+	buf.Reset()
+
+	err = runTuneAutoRelayMode(context.Background(), cfg, 2, caps, bufio.NewReader(strings.NewReader("")), &buf, false)
+	if err != nil {
+		t.Fatalf("bench-all relay mode failed: %v", err)
+	}
+	var benchRep tuneAutoReport
+	if err := json.Unmarshal(buf.Bytes(), &benchRep); err != nil {
+		t.Fatalf("bench-all JSON invalid: %v\noutput:\n%s", err, buf.String())
+	}
+	if benchRep.AppliedCandidate != "balanced-bdp" {
+		t.Fatalf("expected winner 'balanced-bdp' (since throughput-max broke retrans guardrail), got %q", benchRep.AppliedCandidate)
+	}
+	if len(benchRep.BenchResults) < 2 {
+		t.Fatalf("expected >=2 benchmarked candidates, got %d", len(benchRep.BenchResults))
+	}
+	if len(appliedProfiles) == 0 || appliedProfiles[len(appliedProfiles)-1] != "auto-balanced-bdp" {
+		t.Fatalf("expected final active applied profile to be winner 'auto-balanced-bdp', got sequence %v", appliedProfiles)
+	}
+}
+
+func TestRelayModeUnicodeRenderers(t *testing.T) {
+	base := []tune.RelayBenchmarkResult{
+		{
+			Alias:         "dmit",
+			TargetAddr:    "203.0.113.5",
+			TargetPort:    443,
+			Transport:     "tcp",
+			SingleDownBps: 110_000_000,
+			MultiDownBps:  240_000_000,
+			IdleRTTMs:     132.0,
+			LoadRTTMs:     150.0,
+			Telemetry: &tune.Stage3Metrics{
+				Transport:        "tcp",
+				MinRTTMs:         130.0,
+				AvgRTTMs:         138.0,
+				P95RTTMs:         155.0,
+				RetransRatePct:   0.35,
+				SndbufLimitedPct: 18.5,
+			},
+		},
+		{
+			Alias:         "hy2-jp",
+			TargetAddr:    "203.0.113.9",
+			TargetPort:    8443,
+			Transport:     "udp/nic",
+			SingleDownBps: 190_000_000,
+			MultiDownBps:  280_000_000,
+			IdleRTTMs:     62.0,
+			LoadRTTMs:     74.0,
+		},
+	}
+
+	tbl := renderRelayBenchmarkTable("Relay Baseline", base, false)
+	if !strings.Contains(tbl, "╭") || !strings.Contains(tbl, "dmit") || !strings.Contains(tbl, "hy2-jp") || !strings.Contains(tbl, "UDP/NIC") || !strings.Contains(tbl, "18.5%") {
+		t.Fatalf("unexpected relay baseline table:\n%s", tbl)
+	}
+
+	after := []tune.RelayBenchmarkResult{
+		{
+			Alias:         "dmit",
+			TargetAddr:    "203.0.113.5",
+			TargetPort:    443,
+			Transport:     "tcp",
+			SingleDownBps: 245_000_000,
+			MultiDownBps:  350_000_000,
+			IdleRTTMs:     130.0,
+			LoadRTTMs:     144.0,
+			Telemetry: &tune.Stage3Metrics{
+				Transport:        "tcp",
+				MinRTTMs:         129.0,
+				AvgRTTMs:         135.0,
+				P95RTTMs:         148.0,
+				RetransRatePct:   0.20,
+				SndbufLimitedPct: 1.0,
+			},
+		},
+		{
+			Alias:         "hy2-jp",
+			TargetAddr:    "203.0.113.9",
+			TargetPort:    8443,
+			Transport:     "udp/nic",
+			SingleDownBps: 210_000_000,
+			MultiDownBps:  300_000_000,
+			IdleRTTMs:     60.0,
+			LoadRTTMs:     70.0,
+		},
+	}
+
+	diag := tune.ClassifyRelayGroup(tune.HostCapabilities{MaxSafeBufBytes: 32 * 1024 * 1024}, base)
+	score := tune.ScoreRelayGroup(base, after, diag)
+	cmpTbl := renderRelayComparisonTable(base, after, score, "Balanced BDP", false)
+	if !strings.Contains(cmpTbl, "╭") || !strings.Contains(cmpTbl, "AGGREGATE") || !strings.Contains(cmpTbl, "PASS") || !strings.Contains(cmpTbl, "dmit") {
+		t.Fatalf("unexpected relay comparison table:\n%s", cmpTbl)
+	}
+
+	benchTbl := renderBenchAllSummaryTable([]relayBenchCandidateReport{
+		{Candidate: tune.TuneCandidate{ID: "balanced-bdp", Label: "Balanced BDP"}, Score: score},
+	}, "balanced-bdp", false)
+	if !strings.Contains(benchTbl, "╭") || !strings.Contains(benchTbl, "★ WINNER") || !strings.Contains(benchTbl, "balanced-bdp") {
+		t.Fatalf("unexpected bench-all summary table:\n%s", benchTbl)
 	}
 }
