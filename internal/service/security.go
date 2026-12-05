@@ -71,27 +71,26 @@ func isAllowedRootManagerBinary(path string) bool {
 }
 
 // ValidateRootOwnedExecutable verifies that an executable and its parent directories
-// are owned by root and not group- or world-writable.
+// are owned by root, with the executable not group- or world-writable and parent
+// directories not world-writable or group-writable by a non-root group.
 func ValidateRootOwnedExecutable(path string) (string, error) {
-	resolved, err := filepath.EvalSymlinks(path)
+	return validateRootOwnedExecutable(path, filepath.EvalSymlinks, os.Stat)
+}
+
+func validateRootOwnedExecutable(
+	path string,
+	evalSymlinks func(string) (string, error),
+	statFn func(string) (os.FileInfo, error),
+) (string, error) {
+	resolved, err := evalSymlinks(path)
 	if err != nil {
 		return "", fmt.Errorf("resolve executable: %w", err)
 	}
 	resolved = filepath.Clean(resolved)
-	for current := resolved; current != "/"; current = filepath.Dir(current) {
-		info, err := os.Stat(current)
-		if err != nil {
-			return "", fmt.Errorf("inspect %s: %w", current, err)
-		}
-		stat, ok := info.Sys().(*syscall.Stat_t)
-		if !ok || stat.Uid != 0 {
-			return "", fmt.Errorf("%s must be owned by root", current)
-		}
-		if info.Mode().Perm()&0022 != 0 {
-			return "", fmt.Errorf("%s must not be group- or world-writable", current)
-		}
+	if err := validateRootOwnedChain(resolved, statFn); err != nil {
+		return "", err
 	}
-	info, err := os.Stat(resolved)
+	info, err := statFn(resolved)
 	if err != nil || !info.Mode().IsRegular() {
 		return "", fmt.Errorf("%s must be a regular executable file", resolved)
 	}
@@ -101,20 +100,52 @@ func ValidateRootOwnedExecutable(path string) (string, error) {
 
 	cleanPath := filepath.Clean(path)
 	if cleanPath != resolved {
-		for current := filepath.Dir(cleanPath); current != "/"; current = filepath.Dir(current) {
-			info, err := os.Stat(current)
-			if err != nil {
-				return "", fmt.Errorf("inspect %s: %w", current, err)
-			}
-			stat, ok := info.Sys().(*syscall.Stat_t)
-			if !ok || stat.Uid != 0 {
-				return "", fmt.Errorf("%s must be owned by root", current)
-			}
-			if info.Mode().Perm()&0022 != 0 {
-				return "", fmt.Errorf("%s must not be group- or world-writable", current)
-			}
+		if err := validateRootOwnedChain(filepath.Dir(cleanPath), statFn); err != nil {
+			return "", err
 		}
 	}
 
 	return resolved, nil
+}
+
+func validateRootOwnedChain(start string, statFn func(string) (os.FileInfo, error)) error {
+	for current := start; current != "/"; {
+		info, err := statFn(current)
+		if err != nil {
+			return fmt.Errorf("inspect %s: %w", current, err)
+		}
+		stat, ok := info.Sys().(*syscall.Stat_t)
+		if !ok {
+			return fmt.Errorf("%s must be owned by root", current)
+		}
+		if err := validateRootOwnedPathMeta(current, info.Mode(), stat.Uid, stat.Gid); err != nil {
+			return err
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			break
+		}
+		current = parent
+	}
+	return nil
+}
+
+func validateRootOwnedPathMeta(path string, mode os.FileMode, uid, gid uint32) error {
+	if uid != 0 {
+		return fmt.Errorf("%s must be owned by root", path)
+	}
+	perm := mode.Perm()
+	if !mode.IsDir() {
+		if perm&0022 != 0 {
+			return fmt.Errorf("%s must not be group- or world-writable", path)
+		}
+		return nil
+	}
+	if perm&0002 != 0 {
+		return fmt.Errorf("%s must not be world-writable", path)
+	}
+	if perm&0020 != 0 && gid != 0 {
+		return fmt.Errorf("%s must not be group-writable by non-root group", path)
+	}
+	return nil
 }
