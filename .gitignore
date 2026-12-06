@@ -28,6 +28,7 @@ v0.2.0.txt
 
 # Local tool state
 .codex
+.agents/
 
 # Private build scripts
 build-fly.sh
