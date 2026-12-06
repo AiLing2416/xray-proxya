@@ -2,6 +2,7 @@ package gatewayconf
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -37,6 +38,8 @@ func matchSetKey(field, targetKey string) bool {
 			return "lan_interfaces"
 		case "fail_open", "failopen":
 			return "fail_open"
+		case "bootstrap_dns", "dns_bootstrap":
+			return "bootstrap_dns"
 		default:
 			return k
 		}
@@ -136,7 +139,87 @@ func DeleteSet(content string, key string) string {
 	return joinLines(result)
 }
 
-// UpdateDNSRecord updates or appends a 'dns <domain> -> <ips>' directive.
+// stripDomainFromDNSLine checks whether a dns/hosts/host line defines targetDomain.
+// Returns (rewrittenLine, matched, dropLine):
+//   - matched=false: line does not define targetDomain
+//   - matched=true, dropLine=true: the entire line was dedicated to targetDomain and should be removed/replaced
+//   - matched=true, dropLine=false: multi-domain 'hosts <ip> <d1> <d2>' line; rewrittenLine keeps the other domains
+func stripDomainFromDNSLine(line string, targetDomain string) (string, bool, bool) {
+	trimmed := strings.TrimSpace(line)
+	if strings.HasPrefix(trimmed, "#") || trimmed == "" || isDefLine(trimmed) {
+		return line, false, false
+	}
+	codePart := trimmed
+	if idx := strings.Index(codePart, "#"); idx >= 0 {
+		codePart = strings.TrimSpace(codePart[:idx])
+	}
+	lowerCode := strings.ToLower(codePart)
+
+	isDNS := strings.HasPrefix(lowerCode, "dns ") || strings.HasPrefix(lowerCode, "dns\t")
+	isHosts := strings.HasPrefix(lowerCode, "hosts ") || strings.HasPrefix(lowerCode, "hosts\t") ||
+		strings.HasPrefix(lowerCode, "host ") || strings.HasPrefix(lowerCode, "host\t")
+	if !isDNS && !isHosts {
+		return line, false, false
+	}
+
+	arrowIdx := strings.Index(codePart, "->")
+	if arrowIdx < 0 {
+		arrowIdx = strings.Index(codePart, "=>")
+	}
+	if arrowIdx >= 0 {
+		left := strings.TrimSpace(codePart[:arrowIdx])
+		leftFields := strings.Fields(left)
+		if len(leftFields) == 2 && strings.EqualFold(leftFields[1], targetDomain) {
+			return "", true, true
+		}
+		return line, false, false
+	}
+
+	if !isHosts {
+		return line, false, false
+	}
+
+	fields := strings.Fields(codePart)
+	if len(fields) < 3 {
+		return line, false, false
+	}
+
+	// Standard /etc/hosts order: hosts <ip> <domain1> [<domain2>...]
+	if net.ParseIP(fields[1]) != nil {
+		var remaining []string
+		matched := false
+		rest := strings.Join(fields[2:], " ")
+		for _, part := range strings.Split(rest, ",") {
+			for _, tok := range strings.Fields(part) {
+				if tok == "" {
+					continue
+				}
+				if strings.EqualFold(tok, targetDomain) {
+					matched = true
+					continue
+				}
+				remaining = append(remaining, tok)
+			}
+		}
+		if !matched {
+			return line, false, false
+		}
+		if len(remaining) == 0 {
+			return "", true, true
+		}
+		leadingWS := getLeadingWhitespace(line)
+		return leadingWS + fmt.Sprintf("%s %s %s", fields[0], fields[1], strings.Join(remaining, " ")), true, false
+	}
+
+	// Domain-first order: hosts <domain> <ip1> [<ip2>...]
+	if strings.EqualFold(fields[1], targetDomain) {
+		return "", true, true
+	}
+	return line, false, false
+}
+
+// UpdateDNSRecord updates or appends a 'dns <domain> -> <ips>' directive,
+// also replacing or stripping any matching 'hosts'/'host' directives for the same domain.
 func UpdateDNSRecord(content string, domain string, ips []string) string {
 	if strings.ContainsAny(domain, "\r\n") {
 		return content
@@ -151,68 +234,48 @@ func UpdateDNSRecord(content string, domain string, ips []string) string {
 	newLine := fmt.Sprintf("dns %s -> %s", targetDomain, targetIPs)
 
 	lines := splitLines(content)
-	found := false
-	for i, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "#") || trimmed == "" || isDefLine(trimmed) {
+	var result []string
+	placed := false
+	for _, line := range lines {
+		rewritten, matched, dropLine := stripDomainFromDNSLine(line, targetDomain)
+		if !matched {
+			result = append(result, line)
 			continue
 		}
-		if !strings.HasPrefix(strings.ToLower(trimmed), "dns ") && !strings.HasPrefix(strings.ToLower(trimmed), "dns\t") {
+		if dropLine {
+			if !placed {
+				leadingWS := getLeadingWhitespace(line)
+				result = append(result, leadingWS+newLine)
+				placed = true
+			}
 			continue
 		}
-		arrowIdx := strings.Index(trimmed, "->")
-		if arrowIdx < 0 {
-			arrowIdx = strings.Index(trimmed, "=>")
-		}
-		if arrowIdx < 0 {
-			continue
-		}
-		left := strings.TrimSpace(trimmed[:arrowIdx])
-		leftFields := strings.Fields(left)
-		if len(leftFields) == 2 && strings.EqualFold(leftFields[1], targetDomain) {
-			leadingWS := getLeadingWhitespace(line)
-			lines[i] = leadingWS + newLine
-			found = true
-			break
-		}
+		// Multi-domain hosts line: keep remaining domains on the line
+		result = append(result, rewritten)
 	}
 
-	if !found {
-		lines = appendNonEmptyLine(lines, newLine)
+	if !placed {
+		result = appendNonEmptyLine(result, newLine)
 	}
 
-	return joinLines(lines)
+	return joinLines(result)
 }
 
-// DeleteDNSRecord removes the active static record for the given domain.
+// DeleteDNSRecord removes the active static record (dns/hosts/host) for the given domain.
 func DeleteDNSRecord(content string, domain string) string {
 	targetDomain := strings.ToLower(strings.TrimSpace(domain))
 	lines := splitLines(content)
 	var result []string
 	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "#") || trimmed == "" || isDefLine(trimmed) {
+		rewritten, matched, dropLine := stripDomainFromDNSLine(line, targetDomain)
+		if !matched {
 			result = append(result, line)
 			continue
 		}
-		if !strings.HasPrefix(strings.ToLower(trimmed), "dns ") && !strings.HasPrefix(strings.ToLower(trimmed), "dns\t") {
-			result = append(result, line)
+		if dropLine {
 			continue
 		}
-		arrowIdx := strings.Index(trimmed, "->")
-		if arrowIdx < 0 {
-			arrowIdx = strings.Index(trimmed, "=>")
-		}
-		if arrowIdx < 0 {
-			result = append(result, line)
-			continue
-		}
-		left := strings.TrimSpace(trimmed[:arrowIdx])
-		leftFields := strings.Fields(left)
-		if len(leftFields) == 2 && strings.EqualFold(leftFields[1], targetDomain) {
-			continue
-		}
-		result = append(result, line)
+		result = append(result, rewritten)
 	}
 	return joinLines(result)
 }
@@ -235,6 +298,11 @@ func ClearDNSRecords(content string) string {
 			if arrowIdx >= 0 {
 				continue
 			}
+		}
+		lowerTrimmed := strings.ToLower(trimmed)
+		if strings.HasPrefix(lowerTrimmed, "hosts ") || strings.HasPrefix(lowerTrimmed, "hosts\t") ||
+			strings.HasPrefix(lowerTrimmed, "host ") || strings.HasPrefix(lowerTrimmed, "host\t") {
+			continue
 		}
 		result = append(result, line)
 	}

@@ -100,6 +100,11 @@ func updateGatewayContent(content string, gw *config.GatewayConfig) string {
 	} else {
 		content = DeleteSet(content, "dns_servers")
 	}
+	if gw.BootstrapDNS != "" {
+		content = UpdateSetIfExists(content, "bootstrap_dns", gw.BootstrapDNS)
+	} else {
+		content = DeleteSet(content, "bootstrap_dns")
+	}
 
 	// Rules and DNS records are declarative and edited in gateway.conf
 	// directly. The compiled GatewayConfig expands them (device/group ->

@@ -52,9 +52,17 @@ func ParseReader(r io.Reader) (*ConfigAST, error) {
 			continue
 		}
 
-		// 4. Check if this is a static DNS directive (dns <domain> -> <ips>)
+		// 4. Check if this is a static DNS / internal hosts directive
+		//    (dns <domain> -> <ips>, hosts <domain> -> <ips>, hosts <domain> <ips...>, hosts <ip> <domains...>)
 		if strings.HasPrefix(lowerLine, "dns ") || strings.HasPrefix(lowerLine, "dns\t") {
 			if err := parseDNS(line, lineNum, ast); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if strings.HasPrefix(lowerLine, "hosts ") || strings.HasPrefix(lowerLine, "hosts\t") ||
+			strings.HasPrefix(lowerLine, "host ") || strings.HasPrefix(lowerLine, "host\t") {
+			if err := parseHosts(line, lineNum, ast); err != nil {
 				return nil, err
 			}
 			continue
@@ -327,6 +335,81 @@ func parseDNS(line string, lineNum int, ast *ConfigAST) error {
 		return &ParseError{Line: lineNum, Msg: fmt.Sprintf("invalid IP in dns directive: %v", err)}
 	}
 
+	ast.DNSRecords = append(ast.DNSRecords, DNSAST{
+		Domain: normDomain,
+		IPs:    normIPs,
+		Line:   lineNum,
+	})
+	return nil
+}
+
+// parseHosts parses internal hosts directives into ast.DNSRecords (Xray internal dns.hosts only).
+// Supported forms:
+//   - hosts <domain> -> <ip1>[, <ip2>...]
+//   - hosts <domain> <ip1> [<ip2>...]
+//   - hosts <ip> <domain1> [<domain2>...]
+// ("host" is accepted as an alias for "hosts".)
+func parseHosts(line string, lineNum int, ast *ConfigAST) error {
+	if strings.Contains(line, "->") || strings.Contains(line, "=>") {
+		return parseDNS(line, lineNum, ast)
+	}
+
+	fields := strings.Fields(line)
+	if len(fields) < 3 {
+		return &ParseError{Line: lineNum, Msg: fmt.Sprintf("incomplete hosts directive %q (expected 'hosts <ip> <domain...>' or 'hosts <domain> <ip...>')", line)}
+	}
+
+	// Standard /etc/hosts order: hosts <ip> <domain1> [<domain2>...]
+	if parsedIP := net.ParseIP(strings.TrimSpace(fields[1])); parsedIP != nil {
+		normIP := parsedIP.String()
+		rest := strings.Join(fields[2:], " ")
+		var domains []string
+		for _, part := range strings.Split(rest, ",") {
+			for _, tok := range strings.Fields(part) {
+				if tok != "" {
+					domains = append(domains, tok)
+				}
+			}
+		}
+		if len(domains) == 0 {
+			return &ParseError{Line: lineNum, Msg: fmt.Sprintf("missing domain in hosts directive %q", line)}
+		}
+		for _, dom := range domains {
+			normDomain, err := config.NormalizeDNSRecordDomain(dom)
+			if err != nil {
+				return &ParseError{Line: lineNum, Msg: fmt.Sprintf("invalid domain in hosts directive: %v", err)}
+			}
+			ast.DNSRecords = append(ast.DNSRecords, DNSAST{
+				Domain: normDomain,
+				IPs:    []string{normIP},
+				Line:   lineNum,
+			})
+		}
+		return nil
+	}
+
+	// Domain-first order: hosts <domain> <ip1> [<ip2>...]
+	domain := fields[1]
+	normDomain, err := config.NormalizeDNSRecordDomain(domain)
+	if err != nil {
+		return &ParseError{Line: lineNum, Msg: fmt.Sprintf("invalid domain in hosts directive: %v", err)}
+	}
+	rest := strings.Join(fields[2:], " ")
+	var ips []string
+	for _, part := range strings.Split(rest, ",") {
+		for _, tok := range strings.Fields(part) {
+			if tok != "" {
+				ips = append(ips, tok)
+			}
+		}
+	}
+	if len(ips) == 0 {
+		return &ParseError{Line: lineNum, Msg: fmt.Sprintf("missing target IP in hosts directive for %q", domain)}
+	}
+	normIPs, err := config.ValidateDNSRecordIPs(ips)
+	if err != nil {
+		return &ParseError{Line: lineNum, Msg: fmt.Sprintf("invalid IP in hosts directive: %v", err)}
+	}
 	ast.DNSRecords = append(ast.DNSRecords, DNSAST{
 		Domain: normDomain,
 		IPs:    normIPs,

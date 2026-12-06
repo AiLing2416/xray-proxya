@@ -857,3 +857,83 @@ func TestCompile_DNSModeValidation(t *testing.T) {
 	}
 }
 
+func TestCompile_BootstrapDNSAndHosts(t *testing.T) {
+	t.Run("bootstrap_dns protocols and single-entry constraint", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			val     string
+			want    string
+			wantErr bool
+		}{
+			{"plain IPv4", "223.5.5.5", "223.5.5.5", false},
+			{"IPv4 with port", "223.5.5.5:5353", "223.5.5.5:5353", false},
+			{"udp scheme normalized", "udp://223.5.5.5:53", "223.5.5.5:53", false},
+			{"tcp scheme", "tcp://223.5.5.5:53", "tcp://223.5.5.5:53", false},
+			{"DoH IP", "https://223.5.5.5/dns-query", "https://223.5.5.5/dns-query", false},
+			{"DoH domain", "https://dns.alidns.com/dns-query", "https://dns.alidns.com/dns-query", false},
+			{"DoT", "tls://223.5.5.5:853", "tls://223.5.5.5:853", false},
+			{"DoQ", "quic://dns.adguard.com:853", "quic://dns.adguard.com:853", false},
+			{"clear with off", "off", "", false},
+			{"reject multiple comma", "223.5.5.5, 1.1.1.1", "", true},
+			{"reject multiple spaces", "223.5.5.5 1.1.1.1", "", true},
+			{"reject invalid", "ftp://223.5.5.5", "", true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				input := "def zone lan eth1\nset bootstrap_dns " + tc.val + "\n"
+				ast, err := Parse(input)
+				if err != nil {
+					t.Fatalf("Parse error: %v", err)
+				}
+				gw, err := Compile(ast)
+				if (err != nil) != tc.wantErr {
+					t.Fatalf("Compile err = %v, wantErr = %v", err, tc.wantErr)
+				}
+				if !tc.wantErr && gw.BootstrapDNS != tc.want {
+					t.Errorf("BootstrapDNS = %q, want %q", gw.BootstrapDNS, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("hosts directive forms and merging", func(t *testing.T) {
+		input := `
+def zone lan br-lan
+set bootstrap_dns https://dns.alidns.com/dns-query
+hosts dns.alidns.com 223.5.5.5 223.6.6.6
+hosts 1.2.3.4 proxy-a.example.com proxy-b.example.com
+host 2001:db8::4 proxy-a.example.com
+hosts proxy-c.example.com -> 5.6.7.8
+`
+		ast, err := Parse(input)
+		if err != nil {
+			t.Fatalf("Parse error: %v", err)
+		}
+		gw, err := Compile(ast)
+		if err != nil {
+			t.Fatalf("Compile error: %v", err)
+		}
+		if gw.BootstrapDNS != "https://dns.alidns.com/dns-query" {
+			t.Fatalf("BootstrapDNS = %q", gw.BootstrapDNS)
+		}
+		wantRecords := map[string][]string{
+			"dns.alidns.com":      {"223.5.5.5", "223.6.6.6"},
+			"proxy-a.example.com": {"1.2.3.4", "2001:db8::4"},
+			"proxy-b.example.com": {"1.2.3.4"},
+			"proxy-c.example.com": {"5.6.7.8"},
+		}
+		for dom, wantIPs := range wantRecords {
+			got := gw.DNSRecords[dom]
+			if len(got) != len(wantIPs) {
+				t.Errorf("DNSRecords[%q] = %v, want %v", dom, got, wantIPs)
+				continue
+			}
+			for i := range wantIPs {
+				if got[i] != wantIPs[i] {
+					t.Errorf("DNSRecords[%q][%d] = %q, want %q", dom, i, got[i], wantIPs[i])
+				}
+			}
+		}
+	})
+}
+
+

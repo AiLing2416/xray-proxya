@@ -557,6 +557,7 @@ type GatewayConfig struct {
 	DNSListen          string              `json:"dns_listen,omitempty"`
 	DNSStrategy        string              `json:"dns_strategy,omitempty"`
 	DNSServers         []string            `json:"dns_servers,omitempty"`
+	BootstrapDNS       string              `json:"bootstrap_dns,omitempty"` // single direct/encrypted DNS server for resolving proxy hostnames
 	DNSRecords         map[string][]string `json:"dns_records,omitempty"`
 	PortForwards       []PortForwardRule   `json:"port_forwards,omitempty"`
 	IsolatedInterfaces []string            `json:"isolated_interfaces,omitempty"`
@@ -613,9 +614,11 @@ var allowedDNSServerSchemes = map[string]bool{
 	"https":       true,
 	"https+local": true,
 	"h2c":         true,
+	"h2c+local":   true,
 	"tcp":         true,
 	"tcp+local":   true,
 	"tls":         true,
+	"tls+local":   true,
 	"quic":        true,
 	"quic+local":  true,
 }
@@ -711,6 +714,13 @@ func ValidateDNSServerEntry(raw string) (string, error) {
 			return "", fmt.Errorf("invalid dns server URI %q: %w", raw, err)
 		}
 		scheme := strings.ToLower(u.Scheme)
+		if scheme == "udp" {
+			if u.Host == "" {
+				return "", fmt.Errorf("missing host in dns server URI %q", raw)
+			}
+			// Normalize udp://ip[:port] to plain ip or ip:port (Xray UDP DNS syntax)
+			return ValidateDNSServerEntry(u.Host)
+		}
 		if !allowedDNSServerSchemes[scheme] {
 			return "", fmt.Errorf("unsupported dns server scheme %q in %q", u.Scheme, raw)
 		}
@@ -821,6 +831,11 @@ func ValidateGatewayConfigDNS(gw *GatewayConfig) error {
 	}
 	if (mode == DNSModeLocal || mode == DNSModeOff) && strings.TrimSpace(gw.DNSListen) != "" {
 		return fmt.Errorf("gateway dns_mode %q cannot be combined with dns_listen (%s); pick one (clear dns_listen or set dns_mode=intercept)", mode, gw.DNSListen)
+	}
+	if strings.TrimSpace(gw.BootstrapDNS) != "" {
+		if _, err := ValidateDNSServerEntry(gw.BootstrapDNS); err != nil {
+			return fmt.Errorf("invalid gateway bootstrap_dns %q: %w", gw.BootstrapDNS, err)
+		}
 	}
 	return nil
 }
@@ -1886,6 +1901,14 @@ func (cfg *UserConfig) BackfillDefaults() []string {
 			changes = append(changes, "normalized gateway.dns_servers")
 		}
 	}
+	if cfg.Gateway.BootstrapDNS != "" {
+		if norm, err := ValidateDNSServerEntry(cfg.Gateway.BootstrapDNS); err == nil {
+			if norm != cfg.Gateway.BootstrapDNS {
+				cfg.Gateway.BootstrapDNS = norm
+				changes = append(changes, "normalized gateway.bootstrap_dns")
+			}
+		}
+	}
 	if cfg.Gateway.DNSMode != "" {
 		if norm, err := NormalizeDNSMode(cfg.Gateway.DNSMode); err == nil {
 			if norm != cfg.Gateway.DNSMode {
@@ -2684,6 +2707,8 @@ func defaultGatewayConfLoader(staging bool, userCfg *UserConfig) (*GatewayConfig
 						gw.DNSServers = append(gw.DNSServers, sTrim)
 					}
 				}
+			case "bootstrap_dns":
+				gw.BootstrapDNS = strings.TrimSpace(v)
 			}
 		}
 	}

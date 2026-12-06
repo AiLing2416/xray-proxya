@@ -2438,3 +2438,198 @@ func TestGenerateXrayJSON_ServerPathLinkRoutingPrecedence(t *testing.T) {
 		t.Fatal("gateway role must not emit server pathd direct rule")
 	}
 }
+
+func TestGenerateXrayJSON_BootstrapDNSAndInternalHosts(t *testing.T) {
+	makeVLESSOutbound := func(addr string) map[string]interface{} {
+		return map[string]interface{}{
+			"protocol": "vless",
+			"settings": map[string]interface{}{
+				"vnext": []interface{}{
+					map[string]interface{}{
+						"address": addr,
+						"port":    443,
+					},
+				},
+			},
+		}
+	}
+
+	t.Run("plain IP:port bootstrap DNS routes direct before port 53 interception and sets outbound domainStrategy", func(t *testing.T) {
+		cfg := &config.UserConfig{
+			Role: config.RoleGateway,
+			Gateway: config.GatewayConfig{
+				Mode:         "tproxy",
+				State:        "proxy",
+				LANEnabled:   true,
+				RelayAlias:   "relay-a",
+				BootstrapDNS: "223.5.5.5:5353",
+				DNSStrategy:  "UseIPv4",
+			},
+			CustomOutbounds: []config.CustomOutbound{
+				{Alias: "relay-a", Enabled: true, Config: makeVLESSOutbound("node.example.com")},
+				{Alias: "relay-ip", Enabled: true, Config: makeVLESSOutbound("198.51.100.10")},
+			},
+		}
+
+		parsed := generateAndDecodeXrayConfig(t, cfg, "")
+		dnsMap := getMap(t, parsed, "dns")
+		servers := dnsMap["servers"].([]interface{})
+		if len(servers) < 2 {
+			t.Fatalf("expected bootstrap server object + default servers, got %#v", servers)
+		}
+		bootObj, ok := servers[0].(map[string]interface{})
+		if !ok {
+			t.Fatalf("expected first dns.servers entry to be bootstrap object, got %T", servers[0])
+		}
+		if bootObj["address"] != "223.5.5.5" || int(bootObj["port"].(float64)) != 5353 {
+			t.Fatalf("unexpected bootstrap address/port: %#v", bootObj)
+		}
+		if bootObj["skipFallback"] != true {
+			t.Fatalf("expected skipFallback=true on bootstrap server, got %#v", bootObj["skipFallback"])
+		}
+		domains := getStringSlice(t, bootObj, "domains")
+		assertStringSliceEqual(t, domains, []string{"full:node.example.com"})
+
+		// Verify routing rule for bootstrap DNS precedes port 53 -> dns-out
+		rules := getMap(t, parsed, "routing")["rules"].([]interface{})
+		bootIdx, port53Idx := -1, -1
+		for i, raw := range rules {
+			r, ok := raw.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			if r["outboundTag"] == "direct" && bootIdx == -1 {
+				if inTags, ok := r["inboundTag"].([]interface{}); ok && len(inTags) == 1 && inTags[0] == "dns-internal" {
+					if ips, ok := r["ip"].([]interface{}); ok && len(ips) == 1 && ips[0] == "223.5.5.5" {
+						bootIdx = i
+					}
+				}
+			}
+			if r["outboundTag"] == "dns-out" && r["port"] == "53" && port53Idx == -1 {
+				port53Idx = i
+			}
+		}
+		if bootIdx == -1 {
+			t.Fatalf("missing direct routing rule for bootstrap DNS 223.5.5.5")
+		}
+		if port53Idx != -1 && bootIdx > port53Idx {
+			t.Fatalf("bootstrap DNS direct rule (idx %d) must precede port 53 dns-out rule (idx %d)", bootIdx, port53Idx)
+		}
+
+		// Verify domainStrategy set on hostname outbound, not on pure-IP outbound
+		outbounds := parsed["outbounds"].([]interface{})
+		for _, raw := range outbounds {
+			ob := raw.(map[string]interface{})
+			tag, _ := ob["tag"].(string)
+			if tag == "outbound-relay-a" {
+				ds := ob["streamSettings"].(map[string]interface{})["sockopt"].(map[string]interface{})["domainStrategy"]
+				if ds != "UseIPv4" {
+					t.Fatalf("outbound-relay-a domainStrategy = %v, want UseIPv4", ds)
+				}
+			}
+			if tag == "outbound-relay-ip" {
+				if _, exists := ob["streamSettings"].(map[string]interface{})["sockopt"].(map[string]interface{})["domainStrategy"]; exists {
+					t.Fatalf("pure-IP outbound-relay-ip should not have domainStrategy injected")
+				}
+			}
+		}
+	})
+
+	t.Run("domain DoH bootstrap with internal hosts needs no localhost fallback", func(t *testing.T) {
+		cfg := &config.UserConfig{
+			Role: config.RoleGateway,
+			Gateway: config.GatewayConfig{
+				Mode:         "tproxy",
+				State:        "proxy",
+				LANEnabled:   true,
+				RelayAlias:   "relay-a",
+				BootstrapDNS: "https+local://dns.alidns.com/dns-query",
+				DNSRecords:   map[string][]string{"dns.alidns.com": {"223.5.5.5"}},
+			},
+			CustomOutbounds: []config.CustomOutbound{
+				{Alias: "relay-a", Enabled: true, Config: makeVLESSOutbound("node.example.com")},
+			},
+		}
+
+		parsed := generateAndDecodeXrayConfig(t, cfg, "")
+		servers := getMap(t, parsed, "dns")["servers"].([]interface{})
+		bootObj := servers[0].(map[string]interface{})
+		// +local must be stripped so queries traverse dns-internal -> direct (mark: 255)
+		if bootObj["address"] != "https://dns.alidns.com/dns-query" {
+			t.Fatalf("bootstrap address = %v, want https://dns.alidns.com/dns-query", bootObj["address"])
+		}
+		for _, s := range servers {
+			if m, ok := s.(map[string]interface{}); ok && m["address"] == "localhost" {
+				t.Fatalf("did not expect localhost fallback when bootstrap host is in internal hosts")
+			}
+		}
+		rules := getMap(t, parsed, "routing")["rules"].([]interface{})
+		if !containsDomainRule(rules, "dns.alidns.com", "direct") || !containsIPRule(rules, "223.5.5.5", "direct") {
+			t.Fatalf("expected dns.alidns.com and 223.5.5.5 routed to direct")
+		}
+	})
+
+	t.Run("domain DoH bootstrap without hosts adds localhost fallback for bootstrap host only", func(t *testing.T) {
+		cfg := &config.UserConfig{
+			Role: config.RoleGateway,
+			Gateway: config.GatewayConfig{
+				Mode:         "tproxy",
+				State:        "proxy",
+				LANEnabled:   true,
+				RelayAlias:   "relay-a",
+				BootstrapDNS: "https://doh.custom.example/dns-query",
+			},
+			CustomOutbounds: []config.CustomOutbound{
+				{Alias: "relay-a", Enabled: true, Config: makeVLESSOutbound("node.example.com")},
+			},
+		}
+
+		parsed := generateAndDecodeXrayConfig(t, cfg, "")
+		servers := getMap(t, parsed, "dns")["servers"].([]interface{})
+		foundLocalhost := false
+		for _, s := range servers {
+			if m, ok := s.(map[string]interface{}); ok && m["address"] == "localhost" {
+				domains := getStringSlice(t, m, "domains")
+				assertStringSliceEqual(t, domains, []string{"full:doh.custom.example"})
+				foundLocalhost = true
+			}
+		}
+		if !foundLocalhost {
+			t.Fatalf("expected localhost fallback for unmapped bootstrap DoH hostname")
+		}
+	})
+
+	t.Run("internal hosts alone enables domainStrategy for matching proxy outbound", func(t *testing.T) {
+		cfg := &config.UserConfig{
+			Role: config.RoleGateway,
+			Gateway: config.GatewayConfig{
+				Mode:       "tproxy",
+				State:      "proxy",
+				LANEnabled: true,
+				RelayAlias: "relay-a",
+				DNSRecords: map[string][]string{"node.example.com": {"198.51.100.42"}},
+			},
+			CustomOutbounds: []config.CustomOutbound{
+				{Alias: "relay-a", Enabled: true, Config: makeVLESSOutbound("node.example.com")},
+				{Alias: "relay-b", Enabled: true, Config: makeVLESSOutbound("other.example.com")},
+			},
+		}
+
+		parsed := generateAndDecodeXrayConfig(t, cfg, "")
+		for _, raw := range parsed["outbounds"].([]interface{}) {
+			ob := raw.(map[string]interface{})
+			switch ob["tag"] {
+			case "outbound-relay-a":
+				so := ob["streamSettings"].(map[string]interface{})["sockopt"].(map[string]interface{})
+				if so["domainStrategy"] != "UseIP" {
+					t.Fatalf("expected outbound-relay-a domainStrategy=UseIP when mapped in internal hosts, got %v", so["domainStrategy"])
+				}
+			case "outbound-relay-b":
+				so := ob["streamSettings"].(map[string]interface{})["sockopt"].(map[string]interface{})
+				if _, exists := so["domainStrategy"]; exists {
+					t.Fatalf("unmapped outbound-relay-b should not get domainStrategy without bootstrap_dns")
+				}
+			}
+		}
+	})
+}

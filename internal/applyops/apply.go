@@ -401,6 +401,7 @@ func BuildImpact(activeCfg, stagingCfg *config.UserConfig) Impact {
 
 	if activeCfg.Gateway.DNSStrategy != stagingCfg.Gateway.DNSStrategy ||
 		!reflect.DeepEqual(activeCfg.Gateway.DNSServers, stagingCfg.Gateway.DNSServers) ||
+		activeCfg.Gateway.BootstrapDNS != stagingCfg.Gateway.BootstrapDNS ||
 		!reflect.DeepEqual(activeCfg.Gateway.DNSRecords, stagingCfg.Gateway.DNSRecords) {
 		impact.XrayConfigChanged = true
 		mark("gateway.dns")

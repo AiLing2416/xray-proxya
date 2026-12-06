@@ -343,6 +343,19 @@ func Compile(ast *ConfigAST, opts ...CompileOption) (*config.GatewayConfig, erro
 				servers = append(servers, norm)
 			}
 			gwConfig.DNSServers = servers
+		case "bootstrap_dns", "dns_bootstrap":
+			if strings.EqualFold(v, "off") || strings.EqualFold(v, "none") || strings.EqualFold(v, "disabled") || v == "" {
+				gwConfig.BootstrapDNS = ""
+			} else {
+				if strings.Contains(v, ",") || len(strings.Fields(v)) > 1 {
+					return nil, &CompileError{Line: s.Line, Msg: fmt.Sprintf("bootstrap_dns accepts a single DNS server entry, got %q", v)}
+				}
+				norm, err := config.ValidateDNSServerEntry(v)
+				if err != nil {
+					return nil, &CompileError{Line: s.Line, Msg: fmt.Sprintf("invalid bootstrap_dns %q: %v", v, err)}
+				}
+				gwConfig.BootstrapDNS = norm
+			}
 		case "relay", "relay_alias":
 			vTrim := strings.TrimSpace(v)
 			if vTrim != "" {
@@ -693,13 +706,28 @@ func Compile(ast *ConfigAST, opts ...CompileOption) (*config.GatewayConfig, erro
 	sort.Strings(isolatedIfaces)
 	gwConfig.IsolatedInterfaces = isolatedIfaces
 
-	// 6. Process Static DNS Records
+	// 6. Process Static DNS Records / Internal Hosts
 	if len(ast.DNSRecords) > 0 {
 		if gwConfig.DNSRecords == nil {
 			gwConfig.DNSRecords = make(map[string][]string)
 		}
 		for _, d := range ast.DNSRecords {
-			gwConfig.DNSRecords[d.Domain] = d.IPs
+			existing := gwConfig.DNSRecords[d.Domain]
+			if len(existing) == 0 {
+				gwConfig.DNSRecords[d.Domain] = append([]string(nil), d.IPs...)
+				continue
+			}
+			seen := make(map[string]bool, len(existing))
+			for _, ip := range existing {
+				seen[ip] = true
+			}
+			for _, ip := range d.IPs {
+				if !seen[ip] {
+					seen[ip] = true
+					existing = append(existing, ip)
+				}
+			}
+			gwConfig.DNSRecords[d.Domain] = existing
 		}
 	}
 

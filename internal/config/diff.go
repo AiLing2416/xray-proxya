@@ -375,6 +375,9 @@ func DiffUserConfig(active, staging *UserConfig) []string {
 	if !reflect.DeepEqual(active.Gateway.DNSServers, staging.Gateway.DNSServers) {
 		gwDiffs = append(gwDiffs, fmt.Sprintf("  ~ DNS Servers: %v -> %v", active.Gateway.DNSServers, staging.Gateway.DNSServers))
 	}
+	if active.Gateway.BootstrapDNS != staging.Gateway.BootstrapDNS {
+		gwDiffs = append(gwDiffs, fmt.Sprintf("  ~ Bootstrap DNS: %q -> %q", active.Gateway.BootstrapDNS, staging.Gateway.BootstrapDNS))
+	}
 	if !reflect.DeepEqual(active.Gateway.DNSRecords, staging.Gateway.DNSRecords) {
 		gwDiffs = append(gwDiffs, fmt.Sprintf("  ~ DNS Records: %v -> %v", active.Gateway.DNSRecords, staging.Gateway.DNSRecords))
 	}

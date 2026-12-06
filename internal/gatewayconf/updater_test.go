@@ -354,3 +354,42 @@ local -> direct
 		t.Errorf("expected cleared bypass_countries and dns_servers to be removed:\n%s", updated)
 	}
 }
+
+func TestUpdateAndDeleteDNSRecord_HostsDirectives(t *testing.T) {
+	base := `def zone lan br-lan
+hosts 10.0.82.20 upstream-a.internal upstream-b.internal
+host upstream-c.internal 10.0.82.21
+hosts upstream-d.internal -> 10.0.82.22
+`
+	// 1. Delete one domain from a multi-domain 'hosts <ip> <d1> <d2>' line keeps the sibling
+	afterDelA := DeleteDNSRecord(base, "upstream-a.internal")
+	if strings.Contains(afterDelA, "upstream-a.internal") {
+		t.Fatalf("expected upstream-a.internal removed:\n%s", afterDelA)
+	}
+	if !strings.Contains(afterDelA, "hosts 10.0.82.20 upstream-b.internal") {
+		t.Fatalf("expected sibling upstream-b.internal preserved:\n%s", afterDelA)
+	}
+
+	// 2. Delete the remaining domain removes the entire line
+	afterDelB := DeleteDNSRecord(afterDelA, "upstream-b.internal")
+	if strings.Contains(afterDelB, "10.0.82.20") {
+		t.Fatalf("expected entire hosts line dropped after deleting last domain:\n%s", afterDelB)
+	}
+
+	// 3. Delete domain-first and arrow hosts lines
+	afterDelCD := DeleteDNSRecord(DeleteDNSRecord(afterDelB, "upstream-c.internal"), "upstream-d.internal")
+	if strings.Contains(afterDelCD, "upstream-c.internal") || strings.Contains(afterDelCD, "upstream-d.internal") {
+		t.Fatalf("expected upstream-c and upstream-d removed:\n%s", afterDelCD)
+	}
+
+	// 4. UpdateDNSRecord on a hosts-defined domain replaces it without leaving stale hosts lines
+	afterUpdC := UpdateDNSRecord(base, "upstream-c.internal", []string{"10.0.82.99"})
+	if strings.Contains(afterUpdC, "10.0.82.21") || !strings.Contains(afterUpdC, "dns upstream-c.internal -> 10.0.82.99") {
+		t.Fatalf("expected upstream-c.internal replaced in-place:\n%s", afterUpdC)
+	}
+	// UpdateDNSRecord on a multi-domain hosts line keeps sibling and appends new record for target
+	afterUpdA := UpdateDNSRecord(base, "upstream-a.internal", []string{"10.0.82.88"})
+	if !strings.Contains(afterUpdA, "hosts 10.0.82.20 upstream-b.internal") || !strings.Contains(afterUpdA, "dns upstream-a.internal -> 10.0.82.88") {
+		t.Fatalf("expected upstream-a.internal updated and sibling preserved:\n%s", afterUpdA)
+	}
+}

@@ -37,9 +37,11 @@ func Generate(gw *config.GatewayConfig) string {
 	b.WriteString("#    ip <ip/cidr>       -> <target>               # Single IP or subnet rule\n")
 	b.WriteString("#    * <target> can be 'direct', 'block', or an active relay alias.\n")
 	b.WriteString("#\n")
-	b.WriteString("# 4. Port Forwarding Rules:\n")
+	b.WriteString("# 4. Port Forwarding & Internal DNS / Hosts:\n")
 	b.WriteString("#    forward <wan_port> -> <target>:<port> [proto=tcp|udp]\n")
 	b.WriteString("#    forward wan:<wan_port> -> <target>:<port> [proto=tcp|udp]\n")
+	b.WriteString("#    set bootstrap_dns <server>                   # Pre-proxy DNS for resolving proxy hostnames\n")
+	b.WriteString("#    hosts <domain> <ip...> | hosts <ip> <domain...> # Internal-only hosts mapping (Xray dns.hosts)\n")
 	b.WriteString("#\n")
 	b.WriteString("# 5. Apply & Verify:\n")
 	b.WriteString("#    After editing, run 'xray-proxya apply' to compile and apply changes.\n")
@@ -159,6 +161,10 @@ func Generate(gw *config.GatewayConfig) string {
 	}
 	if len(gw.DNSServers) > 0 {
 		b.WriteString(fmt.Sprintf("set dns_servers %s\n", strings.Join(gw.DNSServers, ", ")))
+		hasGlobal = true
+	}
+	if gw.BootstrapDNS != "" {
+		b.WriteString(fmt.Sprintf("set bootstrap_dns %s\n", gw.BootstrapDNS))
 		hasGlobal = true
 	}
 	if !hasGlobal {

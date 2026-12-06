@@ -290,14 +290,210 @@ func resolveDNSConfig(userCfg *config.UserConfig, relayAlias string, testTarget 
 	return selectedAlias, strategy, servers
 }
 
+func extractOutboundServerHost(out map[string]interface{}) string {
+	if out == nil {
+		return ""
+	}
+	settings, _ := out["settings"].(map[string]interface{})
+	if settings == nil {
+		return ""
+	}
+
+	var raw string
+	if vnext, ok := settings["vnext"].([]interface{}); ok && len(vnext) > 0 {
+		if first, ok := vnext[0].(map[string]interface{}); ok {
+			raw, _ = first["address"].(string)
+		}
+	}
+	if raw == "" {
+		if servers, ok := settings["servers"].([]interface{}); ok && len(servers) > 0 {
+			if first, ok := servers[0].(map[string]interface{}); ok {
+				raw, _ = first["address"].(string)
+			}
+		}
+	}
+	if raw == "" {
+		if peers, ok := settings["peers"].([]interface{}); ok && len(peers) > 0 {
+			if first, ok := peers[0].(map[string]interface{}); ok {
+				if ep, ok := first["endpoint"].(string); ok {
+					if h, _, err := net.SplitHostPort(strings.TrimSpace(ep)); err == nil {
+						raw = h
+					} else {
+						raw = ep
+					}
+				}
+			}
+		}
+	}
+	if raw == "" {
+		raw, _ = settings["address"].(string)
+	}
+
+	host := strings.ToLower(strings.Trim(strings.TrimSpace(raw), "[]"))
+	if host == "" || net.ParseIP(host) != nil {
+		return ""
+	}
+	return host
+}
+
+func collectProxyHostnames(userCfg *config.UserConfig) []string {
+	if userCfg == nil {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var hosts []string
+	add := func(h string) {
+		if h == "" {
+			return
+		}
+		if _, ok := seen[h]; ok {
+			return
+		}
+		seen[h] = struct{}{}
+		hosts = append(hosts, h)
+	}
+	for _, co := range userCfg.CustomOutbounds {
+		if !co.Enabled {
+			continue
+		}
+		add(extractOutboundServerHost(co.Config))
+	}
+	for _, guest := range userCfg.Guests {
+		if !guest.Enabled || guest.OutboundConf == nil {
+			continue
+		}
+		add(extractOutboundServerHost(guest.OutboundConf))
+	}
+	sort.Strings(hosts)
+	return hosts
+}
+
+func effectiveBootstrapDNS(userCfg *config.UserConfig, isGateway bool) string {
+	if !isGateway || userCfg == nil {
+		return ""
+	}
+	return strings.TrimSpace(userCfg.Gateway.BootstrapDNS)
+}
+
+func normalizeBootstrapDNSServer(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.EqualFold(trimmed, "localhost") {
+		return strings.ToLower(trimmed)
+	}
+	return stripLocalDNSScheme(trimmed)
+}
+
+func buildBootstrapDNSServerObj(bootstrap string, proxyHosts []string) map[string]interface{} {
+	norm := normalizeBootstrapDNSServer(bootstrap)
+	domains := make([]string, 0, len(proxyHosts))
+	for _, h := range proxyHosts {
+		domains = append(domains, "full:"+h)
+	}
+
+	obj := map[string]interface{}{
+		"domains":      domains,
+		"skipFallback": true,
+	}
+
+	if !strings.Contains(norm, "://") && !strings.EqualFold(norm, "localhost") {
+		if host, portStr, err := net.SplitHostPort(norm); err == nil {
+			if p, pErr := strconv.Atoi(portStr); pErr == nil && p >= 1 && p <= 65535 {
+				obj["address"] = strings.Trim(host, "[]")
+				obj["port"] = p
+				return obj
+			}
+		}
+	}
+	obj["address"] = norm
+	return obj
+}
+
+func buildBootstrapDNSRoutingRulesWithHosts(bootstrap string, hosts map[string]interface{}) []interface{} {
+	norm := normalizeBootstrapDNSServer(bootstrap)
+	if norm == "" || strings.EqualFold(norm, "localhost") {
+		return nil
+	}
+	domains, ips := dnsRoutingTargets([]string{norm})
+
+	appendUniqueIP := func(ip string) {
+		for _, existing := range ips {
+			if existing == ip {
+				return
+			}
+		}
+		ips = append(ips, ip)
+	}
+	for _, d := range domains {
+		val, ok := hosts[strings.ToLower(d)]
+		if !ok {
+			continue
+		}
+		switch v := val.(type) {
+		case string:
+			if net.ParseIP(v) != nil {
+				appendUniqueIP(v)
+			}
+		case []string:
+			for _, item := range v {
+				if net.ParseIP(item) != nil {
+					appendUniqueIP(item)
+				}
+			}
+		case []interface{}:
+			for _, item := range v {
+				if s, ok := item.(string); ok && net.ParseIP(s) != nil {
+					appendUniqueIP(s)
+				}
+			}
+		}
+	}
+
+	rules := make([]interface{}, 0, 2)
+	if len(domains) > 0 {
+		rules = append(rules, map[string]interface{}{
+			"type":        "field",
+			"inboundTag":  []string{"dns-internal"},
+			"domain":      domains,
+			"outboundTag": "direct",
+		})
+	}
+	if len(ips) > 0 {
+		rules = append(rules, map[string]interface{}{
+			"type":        "field",
+			"inboundTag":  []string{"dns-internal"},
+			"ip":          ips,
+			"outboundTag": "direct",
+		})
+	}
+	return rules
+}
+
 func buildDNSConfig(userCfg *config.UserConfig, relayAlias string, testTarget string, isGateway bool) map[string]interface{} {
 	_, strategy, serverStrings := resolveDNSConfig(userCfg, relayAlias, testTarget, isGateway)
-	servers := make([]interface{}, 0, len(serverStrings))
+	hosts := buildDNSHosts(userCfg, isGateway)
+	servers := make([]interface{}, 0, len(serverStrings)+2)
+
+	if bootstrap := effectiveBootstrapDNS(userCfg, isGateway); bootstrap != "" {
+		proxyHosts := collectProxyHostnames(userCfg)
+		if len(proxyHosts) > 0 {
+			servers = append(servers, buildBootstrapDNSServerObj(bootstrap, proxyHosts))
+			normBoot := normalizeBootstrapDNSServer(bootstrap)
+			bootHost := strings.ToLower(extractDNSHost(normBoot))
+			if bootHost != "" && bootHost != "localhost" && net.ParseIP(bootHost) == nil {
+				if _, hasStatic := hosts[bootHost]; !hasStatic {
+					servers = append(servers, map[string]interface{}{
+						"address":      "localhost",
+						"domains":      []string{"full:" + bootHost},
+						"skipFallback": true,
+					})
+				}
+			}
+		}
+	}
+
 	for _, server := range serverStrings {
 		servers = append(servers, server)
 	}
-
-	hosts := buildDNSHosts(userCfg, isGateway)
 
 	return map[string]interface{}{
 		"hosts":         hosts,
@@ -875,7 +1071,9 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 	xc["inbounds"] = inbounds
 
 	// 4. Outbounds
-	selectedDNSAlias, _, selectedDNSServers := resolveDNSConfig(userCfg, relayAlias, testTarget, isGateway)
+	selectedDNSAlias, selectedDNSStrategy, selectedDNSServers := resolveDNSConfig(userCfg, relayAlias, testTarget, isGateway)
+	dnsHosts := buildDNSHosts(userCfg, isGateway)
+	bootstrapDNS := effectiveBootstrapDNS(userCfg, isGateway)
 	dnsOutSockopt := map[string]interface{}{"mark": 255}
 	if selectedDNSAlias != "" && selectedDNSAlias != "direct" && selectedDNSAlias != "block" {
 		if co := findOutboundByAlias(userCfg, selectedDNSAlias); co != nil && co.Enabled {
@@ -954,6 +1152,14 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 			ss["sockopt"] = so
 		}
 		so["mark"] = 255
+		if _, hasDS := so["domainStrategy"]; !hasDS {
+			if outHost := extractOutboundServerHost(out); outHost != "" {
+				_, inHosts := dnsHosts[outHost]
+				if bootstrapDNS != "" || inHosts {
+					so["domainStrategy"] = selectedDNSStrategy
+				}
+			}
+		}
 		xc["outbounds"] = append(xc["outbounds"].([]interface{}), out)
 	}
 	for _, guest := range userCfg.Guests {
@@ -974,6 +1180,14 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 			ss["sockopt"] = so
 		}
 		so["mark"] = 255
+		if _, hasDS := so["domainStrategy"]; !hasDS {
+			if outHost := extractOutboundServerHost(out); outHost != "" {
+				_, inHosts := dnsHosts[outHost]
+				if bootstrapDNS != "" || inHosts {
+					so["domainStrategy"] = selectedDNSStrategy
+				}
+			}
+		}
 		xc["outbounds"] = append(xc["outbounds"].([]interface{}), out)
 	}
 
@@ -1038,6 +1252,12 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 		if tunAlias != "" && tunAlias != "direct" && tunAlias != "block" {
 			tproxyRoutes = append(tproxyRoutes, tproxyRoute{alias: tunAlias, inboundTag: "tun-in"})
 		}
+	}
+
+	// Route bootstrap DNS queries from dns-internal directly before port 53 interception
+	// and proxy DNS routing rules so proxy hostname resolution never loops into a relay.
+	if bootstrapDNS != "" {
+		rules = append(rules, buildBootstrapDNSRoutingRulesWithHosts(bootstrapDNS, dnsHosts)...)
 	}
 
 	// Route port 53 traffic unless gateway dns_mode is "off" (treat :53 as ordinary traffic):

@@ -19,10 +19,11 @@ var (
 	dnsSetListen   string
 	dnsSetPort     int
 	dnsSetOff      bool
-	dnsSetMode     string
-	dnsSetServers  []string
-	dnsSetStrategy string
-	dnsSetReset    bool
+	dnsSetMode      string
+	dnsSetServers   []string
+	dnsSetBootstrap string
+	dnsSetStrategy  string
+	dnsSetReset     bool
 )
 
 var gatewayDNSCmd = &cobra.Command{
@@ -35,11 +36,12 @@ var gatewayDNSCmd = &cobra.Command{
 }
 
 type GatewayDNSConfigJSON struct {
-	Mode     string              `json:"mode"`
-	Listen   string              `json:"listen"`
-	Strategy string              `json:"strategy"`
-	Servers  []string            `json:"servers"`
-	Records  map[string][]string `json:"records"`
+	Mode         string              `json:"mode"`
+	Listen       string              `json:"listen"`
+	Strategy     string              `json:"strategy"`
+	Servers      []string            `json:"servers"`
+	BootstrapDNS string              `json:"bootstrap_dns,omitempty"`
+	Records      map[string][]string `json:"records"`
 }
 
 type GatewayDNSStatusJSON struct {
@@ -68,11 +70,12 @@ func toGatewayDNSConfigJSON(g *config.GatewayConfig) *GatewayDNSConfigJSON {
 		records = make(map[string][]string)
 	}
 	return &GatewayDNSConfigJSON{
-		Mode:     g.EffectiveDNSMode(),
-		Listen:   g.DNSListen,
-		Strategy: strategy,
-		Servers:  g.DNSServers,
-		Records:  records,
+		Mode:         g.EffectiveDNSMode(),
+		Listen:       g.DNSListen,
+		Strategy:     strategy,
+		Servers:      g.DNSServers,
+		BootstrapDNS: g.BootstrapDNS,
+		Records:      records,
 	}
 }
 
@@ -127,10 +130,15 @@ func runGatewayDNSStatus(cmd *cobra.Command, args []string) error {
 		if len(cfg.Gateway.DNSServers) > 0 {
 			servers = strings.Join(cfg.Gateway.DNSServers, ", ")
 		}
+		bootstrap := "-"
+		if cfg.Gateway.BootstrapDNS != "" {
+			bootstrap = cfg.Gateway.BootstrapDNS
+		}
 		fmt.Printf("  Mode:        %s\n", mode)
 		fmt.Printf("  Listen:      %s\n", listen)
 		fmt.Printf("  Strategy:    %s\n", strategy)
 		fmt.Printf("  Servers:     %s\n", servers)
+		fmt.Printf("  Bootstrap:   %s\n", bootstrap)
 		if len(cfg.Gateway.DNSRecords) == 0 {
 			fmt.Println("  Records:     (none)")
 		} else {
@@ -177,6 +185,7 @@ func runGatewayDNSSet(cmd *cobra.Command, args []string) error {
 	port, _ := cmd.Flags().GetInt("port")
 	strategy, _ := cmd.Flags().GetString("strategy")
 	servers, _ := cmd.Flags().GetStringSlice("servers")
+	bootstrap, _ := cmd.Flags().GetString("bootstrap")
 
 	if err := applyValidatedDNSSetParams(
 		reset,
@@ -186,6 +195,7 @@ func runGatewayDNSSet(cmd *cobra.Command, args []string) error {
 		cmd.Flags().Changed("port"), port,
 		cmd.Flags().Changed("strategy"), strategy,
 		cmd.Flags().Changed("servers"), servers,
+		cmd.Flags().Changed("bootstrap"), bootstrap,
 	); err != nil {
 		return err
 	}
@@ -202,6 +212,7 @@ func applyValidatedDNSSetParams(
 	hasPort bool, port int,
 	hasStrategy bool, strategy string,
 	hasServers bool, servers []string,
+	hasBootstrap bool, bootstrap string,
 ) error {
 	var normMode string
 	if hasMode {
@@ -249,6 +260,23 @@ func applyValidatedDNSSetParams(
 			return fmt.Errorf("invalid --servers: at least one valid DNS server is required (use --reset to clear)")
 		}
 	}
+	var normBootstrap string
+	clearBootstrap := false
+	if hasBootstrap {
+		bTrim := strings.TrimSpace(bootstrap)
+		if bTrim == "" || strings.EqualFold(bTrim, "off") || strings.EqualFold(bTrim, "none") || strings.EqualFold(bTrim, "disabled") {
+			clearBootstrap = true
+		} else {
+			if strings.Contains(bTrim, ",") || len(strings.Fields(bTrim)) > 1 {
+				return fmt.Errorf("invalid --bootstrap %q: only a single DNS server entry is supported", bootstrap)
+			}
+			norm, err := config.ValidateDNSServerEntry(bTrim)
+			if err != nil {
+				return fmt.Errorf("invalid --bootstrap %q: %w", bootstrap, err)
+			}
+			normBootstrap = norm
+		}
+	}
 
 	var curMode, curListen string
 	if curCfg, err := config.LoadConfigEx(true); err == nil && curCfg != nil {
@@ -292,6 +320,7 @@ func applyValidatedDNSSetParams(
 			content = gatewayconf.DeleteSet(content, "dns_listen")
 			content = gatewayconf.DeleteSet(content, "dns_strategy")
 			content = gatewayconf.DeleteSet(content, "dns_servers")
+			content = gatewayconf.DeleteSet(content, "bootstrap_dns")
 		}
 		if off {
 			content = gatewayconf.UpdateSet(content, "dns_listen", "off")
@@ -310,6 +339,13 @@ func applyValidatedDNSSetParams(
 		}
 		if hasServers {
 			content = gatewayconf.UpdateSet(content, "dns_servers", strings.Join(normServers, ", "))
+		}
+		if hasBootstrap {
+			if clearBootstrap {
+				content = gatewayconf.DeleteSet(content, "bootstrap_dns")
+			} else {
+				content = gatewayconf.UpdateSet(content, "bootstrap_dns", normBootstrap)
+			}
 		}
 		return content
 	})
@@ -463,8 +499,9 @@ func init() {
 	gatewayDNSSetCmd.Flags().IntVarP(&dnsSetPort, "port", "p", 0, "DNS listen port (e.g. 5353)")
 	gatewayDNSSetCmd.Flags().BoolVar(&dnsSetOff, "off", false, "Disable gateway DNS listener")
 	gatewayDNSSetCmd.Flags().StringSliceVarP(&dnsSetServers, "servers", "v", nil, "Upstream DNS servers (e.g. 1.1.1.1, tcp://8.8.8.8:53, https://1.1.1.1/dns-query)")
+	gatewayDNSSetCmd.Flags().StringVar(&dnsSetBootstrap, "bootstrap", "", "Single direct/encrypted bootstrap DNS server for resolving proxy hostnames (e.g. 223.5.5.5, https://223.5.5.5/dns-query, tls://223.5.5.5:853; 'off' to clear)")
 	gatewayDNSSetCmd.Flags().StringVarP(&dnsSetStrategy, "strategy", "s", "", "DNS query strategy (UseIP, UseIPv4, UseIPv6)")
-	gatewayDNSSetCmd.Flags().BoolVar(&dnsSetReset, "reset", false, "Reset gateway DNS mode, listen, strategy, and servers to empty/default")
+	gatewayDNSSetCmd.Flags().BoolVar(&dnsSetReset, "reset", false, "Reset gateway DNS mode, listen, strategy, servers, and bootstrap DNS to empty/default")
 
 	completeDNSModeFn := func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		return []string{"intercept", "local", "off"}, cobra.ShellCompDirectiveNoFileComp
@@ -478,6 +515,7 @@ func init() {
 	_ = gatewayDNSSetCmd.RegisterFlagCompletionFunc("mode", completeDNSModeFn)
 	_ = gatewayDNSSetCmd.RegisterFlagCompletionFunc("strategy", completeDNSStrategyFn)
 	_ = gatewayDNSSetCmd.RegisterFlagCompletionFunc("servers", completeDNSServersFn)
+	_ = gatewayDNSSetCmd.RegisterFlagCompletionFunc("bootstrap", completeDNSServersFn)
 	_ = gatewayDNSSetCmd.RegisterFlagCompletionFunc("listen", completeIPListenAddresses)
 
 	gatewayDNSRecordCmd.AddCommand(
