@@ -76,7 +76,15 @@ func ParseReader(r io.Reader) (*ConfigAST, error) {
 			continue
 		}
 
-		// 6. Otherwise it must be a rule directive (... -> ... or ... => ...)
+		// 6. Check if this is a destination-domain routing directive (domain <pattern> -> <target>)
+		if lowerLine == "domain" || strings.HasPrefix(lowerLine, "domain ") || strings.HasPrefix(lowerLine, "domain\t") {
+			if err := parseDomainRule(line, lineNum, ast); err != nil {
+				return nil, err
+			}
+			continue
+		}
+
+		// 7. Otherwise it must be a rule directive (... -> ... or ... => ...)
 		if err := parseRule(line, lineNum, ast); err != nil {
 			return nil, err
 		}
@@ -776,6 +784,54 @@ func parseForward(line string, lineNum int, ast *ConfigAST) error {
 		TargetPort: targetPort,
 		Proto:      proto,
 		Line:       lineNum,
+	})
+	return nil
+}
+
+func parseDomainRule(line string, lineNum int, ast *ConfigAST) error {
+	arrowIdx := strings.Index(line, "->")
+	arrowLen := 2
+	if arrowIdx < 0 {
+		arrowIdx = strings.Index(line, "=>")
+	}
+	if arrowIdx < 0 {
+		if idx := strings.Index(line, " --to "); idx >= 0 {
+			arrowIdx = idx + 1
+			arrowLen = 5
+		}
+	}
+	if arrowIdx < 0 {
+		return &ParseError{Line: lineNum, Msg: fmt.Sprintf("missing '->' in domain directive %q (expected 'domain <pattern> -> <target>')", line)}
+	}
+
+	left := strings.TrimSpace(line[:arrowIdx])
+	right := strings.TrimSpace(line[arrowIdx+arrowLen:])
+
+	leftTokens := strings.Fields(left)
+	if len(leftTokens) != 2 {
+		return &ParseError{Line: lineNum, Msg: fmt.Sprintf("invalid domain directive %q: expected 'domain <pattern> -> <target>'", line)}
+	}
+
+	rightTokens := strings.Fields(right)
+	if len(rightTokens) == 0 {
+		return &ParseError{Line: lineNum, Msg: "missing target after arrow in domain directive"}
+	}
+	if len(rightTokens) > 1 {
+		return &ParseError{Line: lineNum, Msg: fmt.Sprintf("unexpected tokens in domain directive target: %q", strings.Join(rightTokens[1:], " "))}
+	}
+
+	norm, err := config.ValidateGatewayDomainRule(config.GatewayDomainRule{
+		Domain: leftTokens[1],
+		Target: rightTokens[0],
+	})
+	if err != nil {
+		return &ParseError{Line: lineNum, Msg: err.Error()}
+	}
+
+	ast.DomainRules = append(ast.DomainRules, DomainRuleAST{
+		Domain: norm.Domain,
+		Target: norm.Target,
+		Line:   lineNum,
 	})
 	return nil
 }

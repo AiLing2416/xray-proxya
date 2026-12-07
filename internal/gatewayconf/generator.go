@@ -35,6 +35,7 @@ func Generate(gw *config.GatewayConfig) string {
 	b.WriteString("#    mac <mac>          -> <target>               # Single device rule by MAC\n")
 	b.WriteString("#    interface <iface>  -> <target>               # Interface default rule\n")
 	b.WriteString("#    ip <ip/cidr>       -> <target>               # Single IP or subnet rule\n")
+	b.WriteString("#    domain <pattern>   -> <target>               # Destination-domain rule (bare, full:, keyword:, regexp:)\n")
 	b.WriteString("#    * <target> can be 'direct', 'block', or an active relay alias.\n")
 	b.WriteString("#\n")
 	b.WriteString("# 4. Port Forwarding & Internal DNS / Hosts:\n")
@@ -242,7 +243,21 @@ func Generate(gw *config.GatewayConfig) string {
 		}
 	}
 
-	// 4. Port Forwarding Rules
+	// 6. Domain Routing Rules
+	if len(gw.DomainRules) > 0 {
+		b.WriteString("\n# ------------------------------------------------------------------------------\n")
+		b.WriteString("# Domain Routing Rules\n")
+		b.WriteString("# ------------------------------------------------------------------------------\n")
+		for _, dr := range gw.DomainRules {
+			target := dr.Target
+			if target == "" {
+				target = "direct"
+			}
+			b.WriteString(fmt.Sprintf("domain %s -> %s\n", dr.Domain, target))
+		}
+	}
+
+	// 7. Port Forwarding Rules
 	if len(gw.PortForwards) > 0 {
 		b.WriteString("\n# ------------------------------------------------------------------------------\n")
 		b.WriteString("# Port Forwarding Rules\n")
@@ -405,6 +420,14 @@ func GenerateFromAST(ast *ConfigAST) string {
 				b.WriteString(fmt.Sprintf(" %s=%s", opt.Key, opt.Value))
 			}
 			b.WriteString("\n")
+		}
+		b.WriteString("\n")
+	}
+
+	if len(ast.DomainRules) > 0 {
+		b.WriteString("# --- Domain Routing Rules ---\n")
+		for _, dr := range ast.DomainRules {
+			b.WriteString(fmt.Sprintf("domain %s -> %s\n", dr.Domain, dr.Target))
 		}
 		b.WriteString("\n")
 	}

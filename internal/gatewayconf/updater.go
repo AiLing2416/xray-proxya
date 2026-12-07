@@ -309,6 +309,114 @@ func ClearDNSRecords(content string) string {
 	return joinLines(result)
 }
 
+func isDomainRuleLine(line string) (string, bool) {
+	trimmed := strings.TrimSpace(line)
+	if strings.HasPrefix(trimmed, "#") || trimmed == "" || isDefLine(trimmed) {
+		return "", false
+	}
+	codePart := trimmed
+	if idx := strings.Index(codePart, "#"); idx >= 0 {
+		codePart = strings.TrimSpace(codePart[:idx])
+	}
+	lowerCode := strings.ToLower(codePart)
+	if !strings.HasPrefix(lowerCode, "domain ") && !strings.HasPrefix(lowerCode, "domain\t") {
+		return "", false
+	}
+	arrowIdx := strings.Index(codePart, "->")
+	if arrowIdx < 0 {
+		arrowIdx = strings.Index(codePart, "=>")
+	}
+	if arrowIdx < 0 {
+		if idx := strings.Index(codePart, " --to "); idx >= 0 {
+			arrowIdx = idx + 1
+		}
+	}
+	if arrowIdx < 0 {
+		return "", false
+	}
+	left := strings.TrimSpace(codePart[:arrowIdx])
+	leftFields := strings.Fields(left)
+	if len(leftFields) != 2 {
+		return "", false
+	}
+	return leftFields[1], true
+}
+
+func canonicalDomainKey(raw string) string {
+	if norm, err := config.NormalizeGatewayDomainPattern(raw); err == nil {
+		return norm
+	}
+	return strings.ToLower(strings.TrimSpace(raw))
+}
+
+// UpdateDomainRule adds or updates a 'domain <pattern> -> <target>' directive in place.
+// Existing lines matching the same canonical domain pattern are updated in place (and any
+// extra duplicate lines for the same canonical domain are stripped); otherwise the rule is appended.
+func UpdateDomainRule(content string, rule config.GatewayDomainRule) string {
+	if strings.ContainsAny(rule.Domain, "\r\n") || strings.ContainsAny(rule.Target, "\r\n") {
+		return content
+	}
+	normRule, err := config.ValidateGatewayDomainRule(rule)
+	if err != nil {
+		return content
+	}
+	targetKey := normRule.Domain
+	newLine := fmt.Sprintf("domain %s -> %s", normRule.Domain, normRule.Target)
+
+	lines := splitLines(content)
+	var result []string
+	placed := false
+	for _, line := range lines {
+		rawDomain, ok := isDomainRuleLine(line)
+		if !ok || canonicalDomainKey(rawDomain) != targetKey {
+			result = append(result, line)
+			continue
+		}
+		if !placed {
+			leadingWS := getLeadingWhitespace(line)
+			result = append(result, leadingWS+newLine)
+			placed = true
+		}
+	}
+	if !placed {
+		result = appendNonEmptyLine(result, newLine)
+	}
+	return joinLines(result)
+}
+
+// DeleteDomainRule removes all active 'domain <pattern> -> <target>' directives matching domain
+// by canonical normalized pattern.
+func DeleteDomainRule(content string, domain string) string {
+	targetKey := canonicalDomainKey(domain)
+	if targetKey == "" {
+		return content
+	}
+	lines := splitLines(content)
+	var result []string
+	for _, line := range lines {
+		rawDomain, ok := isDomainRuleLine(line)
+		if ok && canonicalDomainKey(rawDomain) == targetKey {
+			continue
+		}
+		result = append(result, line)
+	}
+	return joinLines(result)
+}
+
+// ClearDomainRules removes all active destination-domain routing lines, preserving comments,
+// defs, global settings, DNS records, client rules, and port forwards.
+func ClearDomainRules(content string) string {
+	lines := splitLines(content)
+	var result []string
+	for _, line := range lines {
+		if _, ok := isDomainRuleLine(line); ok {
+			continue
+		}
+		result = append(result, line)
+	}
+	return joinLines(result)
+}
+
 // UpdateRule adds or updates a routing rule in place based on matching criteria (MAC, IP, Interface).
 func UpdateRule(content string, rule config.GatewayRule) string {
 	if strings.ContainsAny(rule.MAC, "\r\n") || strings.ContainsAny(rule.IP, "\r\n") || strings.ContainsAny(rule.Interface, "\r\n") || strings.ContainsAny(rule.Target, "\r\n") {

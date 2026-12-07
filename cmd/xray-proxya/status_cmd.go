@@ -79,6 +79,9 @@ var statusCmd = &cobra.Command{
 			fmt.Printf("  Gateway State      : %s (Mode: %s)\n", gwState, cfg.Gateway.EffectiveMode())
 			fmt.Printf("  Interception       : Local: %s │ LAN: %s\n", localStr, lanStr)
 			fmt.Printf("  Active Outbound    : %s\n", relayStr)
+			if len(cfg.Gateway.DomainRules) > 0 {
+				fmt.Printf("  Domain Rules       : %d rule(s)\n", len(cfg.Gateway.DomainRules))
+			}
 			fmt.Printf("  Managed Resources  : %d relays │ %d guest tenants │ %d certificates\n",
 				len(cfg.CustomOutbounds), len(cfg.Guests), len(cfg.Certs))
 		} else {
@@ -353,6 +356,7 @@ func outputStatusJSON(cfg *config.UserConfig, isRoot bool) error {
 		networkState["lan_enabled"] = cfg.Gateway.LANEnabled
 		networkState["lan_interface"] = lanIfaceStr
 		networkState["active_relay"] = relayStr
+		networkState["domain_rules_count"] = len(cfg.Gateway.DomainRules)
 	} else {
 		networkState["sub_port"] = cfg.SubPort
 		networkState["guest_sub_port"] = cfg.GuestSubPort

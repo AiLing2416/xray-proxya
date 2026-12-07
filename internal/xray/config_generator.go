@@ -126,6 +126,12 @@ func fallbackGatewayDNSAlias(userCfg *config.UserConfig) string {
 			return alias
 		}
 	}
+	for _, rule := range userCfg.Gateway.DomainRules {
+		alias := strings.TrimSpace(rule.Target)
+		if isEnabledCustomOutbound(userCfg, alias) {
+			return alias
+		}
+	}
 	return ""
 }
 
@@ -623,6 +629,18 @@ func buildSniffingConfig(userCfg *config.UserConfig) map[string]interface{} {
 	}
 }
 
+// buildGatewaySniffingConfig enables payload sniffing (TLS SNI / HTTP Host / QUIC SNI)
+// with routeOnly: true so transparent gateway inbounds (tproxy-in*, tun-in) can evaluate
+// destination-domain routing rules without mutating destination IPs or DNS authenticity.
+func buildGatewaySniffingConfig() map[string]interface{} {
+	return map[string]interface{}{
+		"enabled":      true,
+		"destOverride": []string{"http", "tls", "quic"},
+		"metadataOnly": false,
+		"routeOnly":    true,
+	}
+}
+
 // buildServerPathdDirectRule returns a targeted loopback direct rule for a
 // Server's configured PathLink listener so authenticated non-guest clients can
 // reach pathd without relaxing the general loopback SSRF guard.
@@ -657,6 +675,21 @@ func buildServerPathdDirectRule(userCfg *config.UserConfig) (map[string]interfac
 
 func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, testTarget string) ([]byte, error) {
 	isGateway := userCfg.Role == config.RoleGateway
+	var validatedDomainRules []config.GatewayDomainRule
+	if isGateway && len(userCfg.Gateway.DomainRules) > 0 {
+		validatedDomainRules = make([]config.GatewayDomainRule, 0, len(userCfg.Gateway.DomainRules))
+		for _, dr := range userCfg.Gateway.DomainRules {
+			norm, err := config.ValidateGatewayDomainRule(dr)
+			if err != nil {
+				return nil, fmt.Errorf("invalid gateway domain rule %q: %w", dr.Domain, err)
+			}
+			if norm.Target != "direct" && norm.Target != "block" && !isEnabledCustomOutbound(userCfg, norm.Target) {
+				return nil, fmt.Errorf("gateway domain rule %q targets relay %q which does not exist or is disabled", norm.Domain, norm.Target)
+			}
+			validatedDomainRules = append(validatedDomainRules, norm)
+		}
+	}
+	hasDomainRules := len(validatedDomainRules) > 0
 	relayAlias := ""
 	if isGateway {
 		if userCfg.Gateway.RelayAlias != "" && userCfg.Gateway.RelayAlias != "direct" && userCfg.Gateway.RelayAlias != "block" {
@@ -977,10 +1010,11 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 		inbounds = append(inbounds, in)
 	}
 
-	appendGatewayTProxyInbounds := func(target []interface{}) []interface{} {
+	appendGatewayTProxyInbounds := func(target []interface{}, recordTags bool) ([]interface{}, []string) {
+		var tags []string
 		basePort := userCfg.Gateway.EffectiveTProxyPort()
 		tproxyPort := getPort("tproxy-in", basePort)
-		target = append(target, map[string]interface{}{
+		baseInb := map[string]interface{}{
 			"tag":      "tproxy-in",
 			"port":     tproxyPort,
 			"listen":   "::",
@@ -995,7 +1029,14 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 					"mark":   255,
 				},
 			},
-		})
+		}
+		if hasDomainRules {
+			baseInb["sniffing"] = buildGatewaySniffingConfig()
+		}
+		target = append(target, baseInb)
+		if recordTags {
+			tags = append(tags, "tproxy-in")
+		}
 
 		tproxyPorts := config.GatewayTProxyPorts(userCfg)
 		var extraAliases []string
@@ -1008,7 +1049,7 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 		for _, alias := range extraAliases {
 			port := tproxyPorts[alias]
 			inboundTag := "tproxy-in-" + sanitizeTagComponent(alias)
-			target = append(target, map[string]interface{}{
+			extraInb := map[string]interface{}{
 				"tag":      inboundTag,
 				"port":     getPort(inboundTag, port),
 				"listen":   "::",
@@ -1023,16 +1064,24 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 						"mark":   255,
 					},
 				},
-			})
+			}
+			if hasDomainRules {
+				extraInb["sniffing"] = buildGatewaySniffingConfig()
+			}
+			target = append(target, extraInb)
+			if recordTags {
+				tags = append(tags, inboundTag)
+			}
 		}
-		return target
+		return target, tags
 	}
 
+	var gatewayInboundTags []string
 	// Standalone Pure TUN Adapter Inbound (proxya-tun)
 	// Operates without injecting any nftables rules, allowing external routing scripts/containers
 	// to route directly to proxya-tun as a supplementary compatibility adapter.
 	if userCfg.Role == config.RoleGateway && userCfg.Gateway.EffectiveTUNEnabled() && !disableGatewayTun {
-		inbounds = append(inbounds, map[string]interface{}{
+		tunInb := map[string]interface{}{
 			"tag":      "tun-in",
 			"protocol": "tun",
 			"settings": map[string]interface{}{
@@ -1040,12 +1089,19 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 				"mtu":     1500,
 				"gateway": []string{"172.16.255.1/30", "fd00:eea:ff::1/126"},
 			},
-		})
+		}
+		if hasDomainRules {
+			tunInb["sniffing"] = buildGatewaySniffingConfig()
+		}
+		inbounds = append(inbounds, tunInb)
+		gatewayInboundTags = append(gatewayInboundTags, "tun-in")
 	}
 
 	// Primary Gateway Inbound (TProxy)
 	if gatewayTProxyEnabled {
-		inbounds = appendGatewayTProxyInbounds(inbounds)
+		var tproxyTags []string
+		inbounds, tproxyTags = appendGatewayTProxyInbounds(inbounds, true)
+		gatewayInboundTags = append(gatewayInboundTags, tproxyTags...)
 	}
 	if err := validateInboundsPortConflicts(inbounds); err != nil {
 		return nil, err
@@ -1062,7 +1118,7 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 			}
 		}
 		if gatewayState == "proxy" && (userCfg.Gateway.LocalEnabled || userCfg.Gateway.LANEnabled) && userCfg.Gateway.EffectiveMode() == "tproxy" {
-			checkInbounds = appendGatewayTProxyInbounds(checkInbounds)
+			checkInbounds, _ = appendGatewayTProxyInbounds(checkInbounds, false)
 		}
 		if err := validateInboundsPortConflicts(checkInbounds); err != nil {
 			return nil, err
@@ -1349,15 +1405,65 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 		}
 	}
 
-	// 1. Relays with AllowPrivateTargets == true placed ABOVE geoip:private
-	for _, tr := range tproxyRoutes {
-		if allowPrivateByAlias[tr.alias] {
-			appendBypassCountries(tr.inboundTag)
+	useDomainPhases := hasDomainRules && len(gatewayInboundTags) > 0
+	copyInboundTags := func() []string {
+		out := make([]string, len(gatewayInboundTags))
+		copy(out, gatewayInboundTags)
+		return out
+	}
+	domainOutboundTag := func(target string) string {
+		switch target {
+		case "direct":
+			return "direct"
+		case "block":
+			return "blocked"
+		default:
+			return "outbound-" + target
+		}
+	}
+
+	if useDomainPhases {
+		// Phase A (Private-IP traffic for gateway inbounds, strictly after loopback SSRF guard):
+		// Evaluate destination-domain rules in exact user order for private destination IPs so:
+		//   - direct / block targets apply even when the default relay has AllowPrivateTargets=true
+		//   - relays with AllowPrivateTargets=true receive matching private-IP traffic
+		//   - relays with AllowPrivateTargets=false route private-IP traffic direct (never leaking
+		//     private IPs to a non-opted relay or falling through to a later AllowPrivateTargets rule)
+		for _, dr := range validatedDomainRules {
+			outTag := domainOutboundTag(dr.Target)
+			if dr.Target != "direct" && dr.Target != "block" && !allowPrivateByAlias[dr.Target] {
+				outTag = "direct"
+			}
 			rules = append(rules, map[string]interface{}{
 				"type":        "field",
-				"inboundTag":  []string{tr.inboundTag},
-				"outboundTag": "outbound-" + tr.alias,
+				"inboundTag":  copyInboundTags(),
+				"domain":      []string{config.ToXrayDomainPattern(dr.Domain)},
+				"ip":          privateIPCIDRsCopy(),
+				"outboundTag": outTag,
 			})
+		}
+		// Remaining private-IP traffic on gateway inbounds whose default relay has AllowPrivateTargets=true.
+		for _, tr := range tproxyRoutes {
+			if allowPrivateByAlias[tr.alias] {
+				rules = append(rules, map[string]interface{}{
+					"type":        "field",
+					"inboundTag":  []string{tr.inboundTag},
+					"ip":          privateIPCIDRsCopy(),
+					"outboundTag": "outbound-" + tr.alias,
+				})
+			}
+		}
+	} else {
+		// 1. Relays with AllowPrivateTargets == true placed ABOVE private-IP guard
+		for _, tr := range tproxyRoutes {
+			if allowPrivateByAlias[tr.alias] {
+				appendBypassCountries(tr.inboundTag)
+				rules = append(rules, map[string]interface{}{
+					"type":        "field",
+					"inboundTag":  []string{tr.inboundTag},
+					"outboundTag": "outbound-" + tr.alias,
+				})
+			}
 		}
 	}
 	for _, co := range userCfg.CustomOutbounds {
@@ -1394,15 +1500,38 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 		map[string]interface{}{"type": "field", "ip": privateIPCIDRsCopy(), "outboundTag": "direct"},
 	)
 
-	// 2. Relays without AllowPrivateTargets placed AFTER private-IP guard
-	for _, tr := range tproxyRoutes {
-		if !allowPrivateByAlias[tr.alias] {
+	if useDomainPhases {
+		// Phase C (Public-IP traffic after private-IP guard):
+		// Evaluate all destination-domain rules in exact user-configured order before
+		// bypass_countries and per-inbound relay catch-alls.
+		for _, dr := range validatedDomainRules {
+			rules = append(rules, map[string]interface{}{
+				"type":        "field",
+				"inboundTag":  copyInboundTags(),
+				"domain":      []string{config.ToXrayDomainPattern(dr.Domain)},
+				"outboundTag": domainOutboundTag(dr.Target),
+			})
+		}
+		// All gateway inbound catch-alls for public IPs (private IPs were already handled in Phase A/B).
+		for _, tr := range tproxyRoutes {
 			appendBypassCountries(tr.inboundTag)
 			rules = append(rules, map[string]interface{}{
 				"type":        "field",
 				"inboundTag":  []string{tr.inboundTag},
 				"outboundTag": "outbound-" + tr.alias,
 			})
+		}
+	} else {
+		// 2. Relays without AllowPrivateTargets placed AFTER private-IP guard
+		for _, tr := range tproxyRoutes {
+			if !allowPrivateByAlias[tr.alias] {
+				appendBypassCountries(tr.inboundTag)
+				rules = append(rules, map[string]interface{}{
+					"type":        "field",
+					"inboundTag":  []string{tr.inboundTag},
+					"outboundTag": "outbound-" + tr.alias,
+				})
+			}
 		}
 	}
 	for _, co := range userCfg.CustomOutbounds {

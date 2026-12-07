@@ -106,11 +106,11 @@ func updateGatewayContent(content string, gw *config.GatewayConfig) string {
 		content = DeleteSet(content, "bootstrap_dns")
 	}
 
-	// Rules and DNS records are declarative and edited in gateway.conf
-	// directly. The compiled GatewayConfig expands them (device/group ->
-	// mac rules), so writing them back unconditionally would duplicate
-	// lines. Only rewrite them when the caller actually changed them.
-	curRules, curDNS := compiledRulesAndDNS(content)
+	// Rules, DNS records, and domain rules are declarative and edited in
+	// gateway.conf directly. The compiled GatewayConfig expands them
+	// (device/group -> mac rules), so writing them back unconditionally
+	// would duplicate lines. Only rewrite them when the caller actually changed them.
+	curRules, curDNS, curDomainRules := compiledDeclaratives(content)
 	if !reflect.DeepEqual(curRules, gw.Rules) {
 		content = ClearRules(content)
 		for _, r := range gw.Rules {
@@ -121,6 +121,12 @@ func updateGatewayContent(content string, gw *config.GatewayConfig) string {
 		content = ClearDNSRecords(content)
 		for d, ips := range gw.DNSRecords {
 			content = UpdateDNSRecord(content, d, ips)
+		}
+	}
+	if !reflect.DeepEqual(curDomainRules, gw.DomainRules) {
+		content = ClearDomainRules(content)
+		for _, dr := range gw.DomainRules {
+			content = UpdateDomainRule(content, dr)
 		}
 	}
 
@@ -197,17 +203,17 @@ func init() {
 	}
 }
 
-// compiledRulesAndDNS compiles content and returns its effective rules and DNS
-// records. On any error it returns nils, which makes callers treat the content
-// as changed.
-func compiledRulesAndDNS(content string) ([]config.GatewayRule, map[string][]string) {
+// compiledDeclaratives compiles content and returns its effective rules, DNS
+// records, and domain rules. On any error it returns nils, which makes callers
+// treat the content as changed.
+func compiledDeclaratives(content string) ([]config.GatewayRule, map[string][]string, []config.GatewayDomainRule) {
 	ast, err := Parse(content)
 	if err != nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	gw, err := Compile(ast)
 	if err != nil || gw == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
-	return gw.Rules, gw.DNSRecords
+	return gw.Rules, gw.DNSRecords, gw.DomainRules
 }

@@ -303,6 +303,59 @@ func DiffUserConfig(active, staging *UserConfig) []string {
 		}
 		gwDiffs = append(gwDiffs, ruleDiffs...)
 	}
+	if !reflect.DeepEqual(active.Gateway.DomainRules, staging.Gateway.DomainRules) {
+		gwDiffs = append(gwDiffs, fmt.Sprintf("  ~ Domain Rules: %d rule(s) -> %d rule(s)", len(active.Gateway.DomainRules), len(staging.Gateway.DomainRules)))
+		activeUsed := make([]bool, len(active.Gateway.DomainRules))
+		var domDiffs []string
+
+		for _, stg := range staging.Gateway.DomainRules {
+			stgKey := gatewayDomainRuleKey(stg.Domain)
+			matchedIdx := -1
+			for i, act := range active.Gateway.DomainRules {
+				if !activeUsed[i] && gatewayDomainRuleKey(act.Domain) == stgKey && act.Target == stg.Target {
+					matchedIdx = i
+					break
+				}
+			}
+			if matchedIdx == -1 {
+				for i, act := range active.Gateway.DomainRules {
+					if !activeUsed[i] && gatewayDomainRuleKey(act.Domain) == stgKey {
+						matchedIdx = i
+						break
+					}
+				}
+			}
+
+			if matchedIdx != -1 {
+				activeUsed[matchedIdx] = true
+				act := active.Gateway.DomainRules[matchedIdx]
+				actTarget := act.Target
+				if actTarget == "" {
+					actTarget = "direct"
+				}
+				stgTarget := stg.Target
+				if stgTarget == "" {
+					stgTarget = "direct"
+				}
+				if actTarget != stgTarget {
+					domDiffs = append(domDiffs, fmt.Sprintf("    ~ Domain: %s (target: %s -> %s)", stg.Domain, actTarget, stgTarget))
+				}
+			} else {
+				domDiffs = append(domDiffs, fmt.Sprintf("    + Domain: %s", formatGatewayDomainRuleDesc(stg)))
+			}
+		}
+
+		for i, act := range active.Gateway.DomainRules {
+			if !activeUsed[i] {
+				domDiffs = append(domDiffs, fmt.Sprintf("    - Domain: %s", formatGatewayDomainRuleDesc(act)))
+			}
+		}
+
+		if len(domDiffs) == 0 && len(active.Gateway.DomainRules) > 0 {
+			domDiffs = append(domDiffs, "    ~ Domain rule order changed")
+		}
+		gwDiffs = append(gwDiffs, domDiffs...)
+	}
 	if !reflect.DeepEqual(active.Gateway.PortForwards, staging.Gateway.PortForwards) {
 		gwDiffs = append(gwDiffs, fmt.Sprintf("  ~ Port Forwarding: %d rule(s) -> %d rule(s)", len(active.Gateway.PortForwards), len(staging.Gateway.PortForwards)))
 		activeUsed := make([]bool, len(active.Gateway.PortForwards))
@@ -451,6 +504,21 @@ func formatGatewayRuleDesc(r GatewayRule) string {
 		target = "direct"
 	}
 	return fmt.Sprintf("%s -> %s", formatRuleSelector(r), target)
+}
+
+func formatGatewayDomainRuleDesc(r GatewayDomainRule) string {
+	target := r.Target
+	if target == "" {
+		target = "direct"
+	}
+	return fmt.Sprintf("%s -> %s", r.Domain, target)
+}
+
+func gatewayDomainRuleKey(domain string) string {
+	if norm, err := NormalizeGatewayDomainPattern(domain); err == nil {
+		return norm
+	}
+	return strings.ToLower(strings.TrimSpace(domain))
 }
 
 func gatewayRuleSelectorKey(r GatewayRule) string {

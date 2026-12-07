@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -529,6 +530,13 @@ type GatewayRule struct {
 	Target    string `json:"target"`              // "direct", "block", or relay alias
 }
 
+// GatewayDomainRule maps a destination domain pattern (matched via Xray sniffing
+// with routeOnly: true) to a routing target ("direct", "block", or relay alias).
+type GatewayDomainRule struct {
+	Domain string `json:"domain"` // canonical pattern: "example.com" (suffix), "full:a.example.com", "keyword:foo", "regexp:..."
+	Target string `json:"target"` // "direct", "block", or relay alias
+}
+
 const (
 	DNSModeIntercept = "intercept"
 	DNSModeLocal     = "local"
@@ -549,6 +557,7 @@ type GatewayConfig struct {
 	WANInterface       string              `json:"wan_interface,omitempty"`
 	NATDisabled        bool                `json:"nat_disabled,omitempty"`
 	Rules              []GatewayRule       `json:"rules,omitempty"`
+	DomainRules        []GatewayDomainRule `json:"domain_rules,omitempty"`
 	TProxyPort         int                 `json:"tproxy_port,omitempty"`
 	BypassDNS          []string            `json:"bypass_dns,omitempty"`
 	State              string              `json:"state,omitempty"` // "disabled", "forward-only", "proxy"
@@ -1051,6 +1060,170 @@ func ValidateGatewayRule(rule GatewayRule) (GatewayRule, error) {
 	return norm, nil
 }
 
+func normalizeDomainHost(raw string) (string, error) {
+	host := strings.ToLower(strings.TrimSpace(raw))
+	if host == "" {
+		return "", errors.New("domain cannot be empty")
+	}
+	if strings.Contains(host, "*") {
+		return "", fmt.Errorf("wildcards are not supported in %q; bare domain (e.g. \"example.com\") already matches the domain and all subdomains, or use \"full:\" / \"regexp:\"", raw)
+	}
+	if strings.HasPrefix(host, ".") {
+		trimmed := strings.TrimLeft(host, ".")
+		if trimmed != "" {
+			return "", fmt.Errorf("leading dot in %q is not needed; use bare domain %q to match the domain and all subdomains", raw, trimmed)
+		}
+		return "", fmt.Errorf("invalid domain %q", raw)
+	}
+	if strings.HasSuffix(host, ".") {
+		host = strings.TrimSuffix(host, ".")
+	}
+	if host == "" {
+		return "", fmt.Errorf("invalid domain %q", raw)
+	}
+	if strings.ContainsAny(host, ":[]/") {
+		if net.ParseIP(strings.Trim(host, "[]")) != nil {
+			return "", fmt.Errorf("invalid domain %q: IP addresses are not supported in domain rules", raw)
+		}
+		return "", fmt.Errorf("invalid domain %q: contains illegal characters", raw)
+	}
+	if net.ParseIP(host) != nil {
+		return "", fmt.Errorf("invalid domain %q: IP addresses are not supported in domain rules", raw)
+	}
+	if len(host) > 253 {
+		return "", fmt.Errorf("invalid domain %q: exceeds maximum length of 253 characters", raw)
+	}
+	labels := strings.Split(host, ".")
+	for _, label := range labels {
+		if label == "" {
+			return "", fmt.Errorf("invalid domain %q: contains empty label", raw)
+		}
+		if len(label) > 63 {
+			return "", fmt.Errorf("invalid domain %q: label %q exceeds 63 characters", raw, label)
+		}
+		if strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
+			return "", fmt.Errorf("invalid domain %q: label %q cannot start or end with '-'", raw, label)
+		}
+		for _, r := range label {
+			if !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-') {
+				return "", fmt.Errorf("invalid domain %q: invalid character %q in label %q", raw, r, label)
+			}
+		}
+	}
+	return host, nil
+}
+
+// NormalizeGatewayDomainPattern validates and normalizes a destination-domain routing pattern.
+// Supported forms:
+//   - bare domain "example.com" or "domain:example.com" -> canonical "example.com" (matches domain + subdomains)
+//   - "full:api.example.com" -> canonical "full:api.example.com" (exact match)
+//   - "keyword:substr" -> canonical "keyword:substr" (substring match)
+//   - "regexp:<expr>" -> canonical "regexp:<expr>" (Go regexp, case preserved)
+//
+// GeoSite/external database prefixes ("geosite:", "ext:") and IP literals are explicitly rejected.
+func NormalizeGatewayDomainPattern(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("domain pattern cannot be empty")
+	}
+	for _, r := range trimmed {
+		if r <= 0x20 || r == 0x7f {
+			return "", fmt.Errorf("invalid domain pattern %q: contains whitespace or control characters", raw)
+		}
+	}
+	if strings.Contains(trimmed, "/") {
+		return "", fmt.Errorf("invalid domain pattern %q: cannot contain '/'", raw)
+	}
+
+	if idx := strings.Index(trimmed, ":"); idx >= 0 {
+		if net.ParseIP(strings.Trim(trimmed, "[]")) != nil {
+			return "", fmt.Errorf("invalid domain pattern %q: IP addresses are not supported in domain rules", raw)
+		}
+		prefix := strings.ToLower(trimmed[:idx])
+		body := trimmed[idx+1:]
+		switch prefix {
+		case "geosite", "ext":
+			return "", fmt.Errorf("unsupported domain pattern %q: GeoSite/external domain databases (geosite:/ext:) are not supported; use explicit domain patterns", raw)
+		case "domain":
+			host, err := normalizeDomainHost(body)
+			if err != nil {
+				return "", err
+			}
+			return host, nil
+		case "full":
+			host, err := normalizeDomainHost(body)
+			if err != nil {
+				return "", err
+			}
+			return "full:" + host, nil
+		case "keyword":
+			kw := strings.ToLower(strings.TrimSpace(body))
+			if kw == "" {
+				return "", fmt.Errorf("invalid domain pattern %q: keyword value cannot be empty", raw)
+			}
+			if strings.Contains(kw, ":") {
+				return "", fmt.Errorf("invalid domain pattern %q: keyword value cannot contain ':'", raw)
+			}
+			return "keyword:" + kw, nil
+		case "regexp":
+			if body == "" {
+				return "", fmt.Errorf("invalid domain pattern %q: regexp expression cannot be empty", raw)
+			}
+			if _, err := regexp.Compile(body); err != nil {
+				return "", fmt.Errorf("invalid domain pattern %q: invalid regexp: %w", raw, err)
+			}
+			return "regexp:" + body, nil
+		default:
+			return "", fmt.Errorf("unsupported domain pattern prefix %q in %q (supported: domain:, full:, keyword:, regexp:)", prefix, raw)
+		}
+	}
+
+	return normalizeDomainHost(trimmed)
+}
+
+// ValidateGatewayDomainRule validates and normalizes a GatewayDomainRule.
+func ValidateGatewayDomainRule(rule GatewayDomainRule) (GatewayDomainRule, error) {
+	domain, err := NormalizeGatewayDomainPattern(rule.Domain)
+	if err != nil {
+		return rule, err
+	}
+	target := strings.TrimSpace(rule.Target)
+	if target == "" {
+		return rule, errors.New("gateway domain rule target cannot be empty")
+	}
+	for _, r := range target {
+		if r <= 0x20 || r == 0x7f {
+			return rule, fmt.Errorf("invalid gateway domain rule target %q: contains whitespace or control characters", rule.Target)
+		}
+	}
+	if strings.EqualFold(target, "direct") {
+		target = "direct"
+	} else if strings.EqualFold(target, "block") {
+		target = "block"
+	}
+	return GatewayDomainRule{
+		Domain: domain,
+		Target: target,
+	}, nil
+}
+
+// ToXrayDomainPattern converts a normalized GatewayDomainRule.Domain into the
+// corresponding Xray routing.rules[].domain entry without GeoSite dependencies.
+func ToXrayDomainPattern(normalized string) string {
+	switch {
+	case strings.HasPrefix(normalized, "full:"):
+		return normalized
+	case strings.HasPrefix(normalized, "regexp:"):
+		return normalized
+	case strings.HasPrefix(normalized, "keyword:"):
+		return strings.TrimPrefix(normalized, "keyword:")
+	case strings.HasPrefix(normalized, "domain:"):
+		return normalized
+	default:
+		return "domain:" + normalized
+	}
+}
+
 // ValidateInterfaceName checks that name is a safe Linux network interface
 // name: 1-15 characters from [A-Za-z0-9._-], and not "." or "..". Names are
 // embedded in nftables scripts, so anything else is rejected.
@@ -1279,6 +1452,15 @@ func ValidateGatewayRuleTargets(userCfg *UserConfig) error {
 		}
 		if !GatewayRelayActive(userCfg, target) {
 			return fmt.Errorf("gateway rule (MAC=%q, IP=%q, Interface=%q) targets relay %q which does not exist or is disabled; delete or update the rule first", rule.MAC, rule.IP, rule.Interface, target)
+		}
+	}
+	for _, rule := range userCfg.Gateway.DomainRules {
+		target := strings.TrimSpace(rule.Target)
+		if target == "" || strings.EqualFold(target, "direct") || strings.EqualFold(target, "block") {
+			continue
+		}
+		if !GatewayRelayActive(userCfg, target) {
+			return fmt.Errorf("gateway domain rule %q targets relay %q which does not exist or is disabled; delete or update the domain rule first", rule.Domain, target)
 		}
 	}
 	return nil
@@ -1866,6 +2048,31 @@ func (cfg *UserConfig) BackfillDefaults() []string {
 			if changedRules || len(normRules) != len(cfg.Gateway.Rules) {
 				cfg.Gateway.Rules = normRules
 				changes = append(changes, "normalized gateway.rules")
+			}
+		}
+		if len(cfg.Gateway.DomainRules) > 0 {
+			var normDomainRules []GatewayDomainRule
+			seenDomain := make(map[string]bool, len(cfg.Gateway.DomainRules))
+			changedDomainRules := false
+			for _, r := range cfg.Gateway.DomainRules {
+				normRule, err := ValidateGatewayDomainRule(r)
+				if err != nil {
+					changedDomainRules = true
+					continue
+				}
+				if seenDomain[normRule.Domain] {
+					changedDomainRules = true
+					continue
+				}
+				seenDomain[normRule.Domain] = true
+				if normRule != r {
+					changedDomainRules = true
+				}
+				normDomainRules = append(normDomainRules, normRule)
+			}
+			if changedDomainRules || len(normDomainRules) != len(cfg.Gateway.DomainRules) {
+				cfg.Gateway.DomainRules = normDomainRules
+				changes = append(changes, "normalized gateway.domain_rules")
 			}
 		}
 	}

@@ -407,6 +407,11 @@ func BuildImpact(activeCfg, stagingCfg *config.UserConfig) Impact {
 		mark("gateway.dns")
 	}
 
+	if !reflect.DeepEqual(activeCfg.Gateway.DomainRules, stagingCfg.Gateway.DomainRules) {
+		impact.XrayConfigChanged = true
+		mark("gateway.domain_rules")
+	}
+
 	return impact
 }
 

@@ -80,9 +80,10 @@ type GatewayConfigJSON struct {
 	Interface     string                   `json:"interface"`
 	LANInterfaces []string                 `json:"lan_interfaces,omitempty"`
 	WANInterface  string                   `json:"wan_interface,omitempty"`
-	NATDisabled   bool                     `json:"nat_disabled,omitempty"`
-	Rules         []config.GatewayRule     `json:"rules,omitempty"`
-	State         string                   `json:"state"`
+	NATDisabled        bool                       `json:"nat_disabled,omitempty"`
+	Rules              []config.GatewayRule       `json:"rules,omitempty"`
+	DomainRules        []config.GatewayDomainRule `json:"domain_rules,omitempty"`
+	State              string                     `json:"state"`
 	DNSMode       string                   `json:"dns_mode,omitempty"`
 	DNSListen     string                   `json:"dns_listen,omitempty"`
 	DNSStrategy   string                   `json:"dns_strategy,omitempty"`
@@ -131,6 +132,7 @@ func toGatewayConfigJSON(cfg *config.UserConfig) *GatewayConfigJSON {
 		WANInterface:       cfg.Gateway.WANInterface,
 		NATDisabled:        cfg.Gateway.NATDisabled,
 		Rules:              cfg.Gateway.Rules,
+		DomainRules:        cfg.Gateway.DomainRules,
 		State:              state,
 		DNSMode:            cfg.Gateway.EffectiveDNSMode(),
 		DNSListen:          cfg.Gateway.DNSListen,
@@ -246,6 +248,9 @@ func runGatewayStatus(cmd *cobra.Command, args []string) error {
 		if len(activeCfg.Gateway.Rules) > 0 {
 			fmt.Printf("  Rules:       %d rule(s)\n", len(activeCfg.Gateway.Rules))
 		}
+		if len(activeCfg.Gateway.DomainRules) > 0 {
+			fmt.Printf("  Domain Rules: %d rule(s)\n", len(activeCfg.Gateway.DomainRules))
+		}
 		fmt.Printf("  State:       %s\n", getEffectiveGatewayState(activeCfg))
 		fmt.Printf("  DNS Mode:    %s\n", activeCfg.Gateway.EffectiveDNSMode())
 		if activeCfg.Gateway.DNSListen != "" {
@@ -289,6 +294,9 @@ func runGatewayStatus(cmd *cobra.Command, args []string) error {
 		fmt.Printf("  NAT:         %s\n", natStr)
 		if len(stagingCfg.Gateway.Rules) > 0 {
 			fmt.Printf("  Rules:       %d rule(s)\n", len(stagingCfg.Gateway.Rules))
+		}
+		if len(stagingCfg.Gateway.DomainRules) > 0 {
+			fmt.Printf("  Domain Rules: %d rule(s)\n", len(stagingCfg.Gateway.DomainRules))
 		}
 		fmt.Printf("  State:       %s\n", getEffectiveGatewayState(stagingCfg))
 		fmt.Printf("  DNS Mode:    %s\n", stagingCfg.Gateway.EffectiveDNSMode())

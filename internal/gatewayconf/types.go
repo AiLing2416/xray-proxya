@@ -112,15 +112,24 @@ type ForwardAST struct {
 	Line       int    `json:"line"`
 }
 
+// DomainRuleAST represents a parsed destination-domain routing directive.
+// Syntax: domain <pattern> (->|=>) <target>
+type DomainRuleAST struct {
+	Domain string `json:"domain"`
+	Target string `json:"target"`
+	Line   int    `json:"line"`
+}
+
 // ConfigAST represents the root abstract syntax tree of a parsed gateway.conf.
 type ConfigAST struct {
-	Zones      []ZoneDef    `json:"zones,omitempty"`
-	Devices    []DeviceDef  `json:"devices,omitempty"`
-	Groups     []GroupDef   `json:"groups,omitempty"`
-	Sets       []SetAST     `json:"sets,omitempty"`
-	DNSRecords []DNSAST     `json:"dns_records,omitempty"`
-	Forwards   []ForwardAST `json:"forwards,omitempty"`
-	Rules      []RuleAST    `json:"rules,omitempty"`
+	Zones       []ZoneDef       `json:"zones,omitempty"`
+	Devices     []DeviceDef     `json:"devices,omitempty"`
+	Groups      []GroupDef      `json:"groups,omitempty"`
+	Sets        []SetAST        `json:"sets,omitempty"`
+	DNSRecords  []DNSAST        `json:"dns_records,omitempty"`
+	Forwards    []ForwardAST    `json:"forwards,omitempty"`
+	DomainRules []DomainRuleAST `json:"domain_rules,omitempty"`
+	Rules       []RuleAST       `json:"rules,omitempty"`
 }
 
 // FindZone returns the ZoneDef with the given name, or nil if not found.

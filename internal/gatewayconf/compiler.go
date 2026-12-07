@@ -76,7 +76,7 @@ func Compile(ast *ConfigAST, opts ...CompileOption) (*config.GatewayConfig, erro
 		if target == "direct" || target == "block" {
 			return nil
 		}
-		if len(validRelaysMap) > 0 {
+		if (options.UserConfig != nil && len(options.UserConfig.CustomOutbounds) > 0) || len(validRelaysMap) > 0 {
 			if !validRelaysMap[target] {
 				return &CompileError{Line: line, Msg: fmt.Sprintf("target relay %q does not exist or is disabled", target)}
 			}
@@ -784,6 +784,33 @@ func Compile(ast *ConfigAST, opts ...CompileOption) (*config.GatewayConfig, erro
 		})
 	}
 	gwConfig.PortForwards = portForwards
+
+	// 8. Process Destination-Domain Routing Rules
+	if len(ast.DomainRules) > 0 {
+		domainRules := make([]config.GatewayDomainRule, 0, len(ast.DomainRules))
+		seenDomains := make(map[string]int, len(ast.DomainRules))
+		for _, dr := range ast.DomainRules {
+			norm, err := config.ValidateGatewayDomainRule(config.GatewayDomainRule{
+				Domain: dr.Domain,
+				Target: dr.Target,
+			})
+			if err != nil {
+				return nil, &CompileError{Line: dr.Line, Msg: err.Error()}
+			}
+			if err := validateTarget(norm.Target, dr.Line); err != nil {
+				return nil, err
+			}
+			if prevLine, dup := seenDomains[norm.Domain]; dup {
+				return nil, &CompileError{
+					Line: dr.Line,
+					Msg:  fmt.Sprintf("duplicate domain rule for %q (previously defined at line %d)", norm.Domain, prevLine),
+				}
+			}
+			seenDomains[norm.Domain] = dr.Line
+			domainRules = append(domainRules, norm)
+		}
+		gwConfig.DomainRules = domainRules
+	}
 
 	if localExplicit != nil {
 		gwConfig.LocalEnabled = *localExplicit

@@ -673,3 +673,51 @@ func TestBuildImpact_GatewayCustomOutboundsLocalRelayZoneDefaultsFailOpen(t *tes
 	}
 }
 
+func TestBuildImpact_GatewayDomainRules(t *testing.T) {
+	active := &config.UserConfig{
+		Role: config.RoleGateway,
+		CustomOutbounds: []config.CustomOutbound{
+			{Alias: "r1", Enabled: true, Config: map[string]interface{}{"protocol": "freedom"}},
+			{Alias: "r2", Enabled: true, Config: map[string]interface{}{"protocol": "freedom"}},
+		},
+		Gateway: config.GatewayConfig{
+			State:      "proxy",
+			Mode:       "tproxy",
+			LANEnabled: true,
+			RelayAlias: "r1",
+		},
+	}
+	staging := &config.UserConfig{
+		Role:            active.Role,
+		CustomOutbounds: active.CustomOutbounds,
+		Gateway: config.GatewayConfig{
+			State:      "proxy",
+			Mode:       "tproxy",
+			LANEnabled: true,
+			RelayAlias: "r1",
+			DomainRules: []config.GatewayDomainRule{
+				{Domain: "openai.com", Target: "r2"},
+			},
+		},
+	}
+
+	impact := BuildImpact(active, staging)
+	if !impact.XrayConfigChanged {
+		t.Fatalf("DomainRules change must set XrayConfigChanged=true, got: %+v", impact)
+	}
+	if impact.GatewayRuntimeChanged {
+		t.Fatalf("DomainRules change must not require nftables reload (GatewayRuntimeChanged=false), got: %+v", impact)
+	}
+	found := false
+	for _, sec := range impact.ChangedSections {
+		if sec == "gateway.domain_rules" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected 'gateway.domain_rules' in ChangedSections, got: %v", impact.ChangedSections)
+	}
+}
+
+
