@@ -285,14 +285,6 @@ func ApplyFirewall(cfg *config.UserConfig) (err error) {
 	if err := run("nft", "-f", tmpFile); err != nil {
 		return err
 	}
-	if err := cleanupPathTTLRules(); err != nil {
-		return err
-	}
-	if pathTunnelEnabled(cfg) && len(lanIfaces) > 0 {
-		if err := installPathTTLRules(lanIfaces, ipv6Supported); err != nil {
-			return fmt.Errorf("preserve ICMP TTL through path-tun: %w", err)
-		}
-	}
 
 	// Ensure system filter table, forward and input chains exist. New rules are
 	// inserted ahead of previous managed handles and old handles removed
@@ -405,7 +397,6 @@ func CleanupFirewall() error {
 		cleanupErrs = append(cleanupErrs, wrapped)
 	}
 
-	record("PathLink TTL rules", cleanupPathTTLRules())
 	record("nft table", runDelete("nft", "delete", "table", "inet", tableName))
 	record("filter forward rules", cleanupFilterForwardRules())
 	record("filter input rules", cleanupFilterInputRules())
@@ -436,98 +427,6 @@ func CleanupFirewall() error {
 	record("IPv4 PathLink route", runDelete("ip", "route", "del", "default", "dev", pathTunName, "table", pathPolicyTable))
 	record("IPv6 PathLink route", runDelete("ip", "-6", "route", "del", "default", "dev", pathTunName, "table", pathPolicyTable))
 	record("sysctl state", restoreSysctlState())
-	return errors.Join(cleanupErrs...)
-}
-
-type pathTTLRule struct {
-	IPv6 bool     `json:"ipv6"`
-	Args []string `json:"args"`
-}
-
-func pathTTLRulesPath() string {
-	return filepath.Join(config.GetConfigDir(), "gateway.path-ttl-rules.json")
-}
-
-func installPathTTLRules(lanIfaces []string, ipv6Supported bool) error {
-	var rules []pathTTLRule
-	for _, lanIface := range lanIfaces {
-		if lanIface == "" {
-			continue
-		}
-		rules = append(rules, pathTTLRule{Args: []string{"-t", "mangle", "-A", "PREROUTING", "-i", lanIface, "-m", "mark", "--mark", pathTunMark, "-p", "icmp", "--icmp-type", "echo-request", "-j", "TTL", "--ttl-inc", "1"}})
-		if ipv6Supported {
-			rules = append(rules, pathTTLRule{IPv6: true, Args: []string{"-t", "mangle", "-A", "PREROUTING", "-i", lanIface, "-m", "mark", "--mark", pathTunMark, "-p", "ipv6-icmp", "--icmpv6-type", "echo-request", "-j", "HL", "--hl-inc", "1"}})
-		}
-	}
-	for index, rule := range rules {
-		binary := "iptables"
-		if rule.IPv6 {
-			binary = "ip6tables"
-		}
-		if err := run(binary, rule.Args...); err != nil {
-			for i := index - 1; i >= 0; i-- {
-				args := append([]string{}, rules[i].Args...)
-				for j := range args {
-					if args[j] == "-A" {
-						args[j] = "-D"
-						break
-					}
-				}
-				name := "iptables"
-				if rules[i].IPv6 {
-					name = "ip6tables"
-				}
-				_ = run(name, args...)
-			}
-			return err
-		}
-	}
-	data, err := json.Marshal(rules)
-	if err != nil {
-		cleanupPathTTLRules()
-		return err
-	}
-	if err := os.WriteFile(pathTTLRulesPath(), data, 0600); err != nil {
-		cleanupPathTTLRules()
-		return err
-	}
-	return nil
-}
-
-func cleanupPathTTLRules() error {
-	data, err := os.ReadFile(pathTTLRulesPath())
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return err
-	}
-	var rules []pathTTLRule
-	if json.Unmarshal(data, &rules) != nil {
-		return removeIfExists(pathTTLRulesPath())
-	}
-	var cleanupErrs []error
-	for i := len(rules) - 1; i >= 0; i-- {
-		args := append([]string{}, rules[i].Args...)
-		for j := range args {
-			if args[j] == "-A" {
-				args[j] = "-D"
-				break
-			}
-		}
-		binary := "iptables"
-		if rules[i].IPv6 {
-			binary = "ip6tables"
-		}
-		if err := runDelete(binary, args...); err != nil {
-			cleanupErrs = append(cleanupErrs, err)
-		}
-	}
-	if len(cleanupErrs) == 0 {
-		if err := removeIfExists(pathTTLRulesPath()); err != nil {
-			cleanupErrs = append(cleanupErrs, err)
-		}
-	}
 	return errors.Join(cleanupErrs...)
 }
 
@@ -2505,10 +2404,6 @@ func isMissingKernelObject(err error, output []byte) bool {
 		"no such rule",
 		"no rule",
 		"does not exist",
-		"bad rule",
-		"does a matching rule exist",
-		"no chain/target/match",
-		"protocol not available",
 		"address family not supported",
 		"no such device",
 	} {

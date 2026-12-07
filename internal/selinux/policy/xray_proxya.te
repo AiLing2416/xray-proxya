@@ -163,12 +163,6 @@ allow xray_proxya_gateway_t init_t:system { start stop status };
 systemd_search_unit_dirs(xray_proxya_gateway_t)
 systemd_read_unit_files(xray_proxya_gateway_t)
 
-iptables_exec(xray_proxya_gateway_t)
-iptables_read_var_run(xray_proxya_gateway_t)
-# ip6tables may invoke kmod for its fixed netfilter match/target extensions.
-# Use the distribution's dedicated kmod domain rather than giving the Gateway
-# manager access to module configuration or module files itself.
-modutils_run_kmod(xray_proxya_gateway_t, system_r)
 sysnet_exec_ifconfig(xray_proxya_gateway_t)
 systemd_exec_sysctl(xray_proxya_gateway_t)
 allow xray_proxya_gateway_t self:capability { net_admin net_raw };
@@ -178,9 +172,6 @@ allow xray_proxya_gateway_t self:netlink_route_socket { create bind read write g
 allow xray_proxya_gateway_t self:netlink_netfilter_socket { create bind read write getattr getopt setopt };
 allow xray_proxya_gateway_t self:unix_dgram_socket create_socket_perms;
 allow xray_proxya_gateway_t self:udp_socket create_socket_perms;
-# Fedora's legacy iptables backend uses a raw control socket for the fixed
-# mangle rules that preserve ICMP TTL across path-tun.
-allow xray_proxya_gateway_t self:rawip_socket create_socket_perms;
 # IPv6 availability and host network state detection.
 kernel_read_network_state(xray_proxya_gateway_t)
 kernel_rw_net_sysctls(xray_proxya_gateway_t)
