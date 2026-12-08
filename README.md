@@ -13,12 +13,13 @@ Xray-Proxya is a Go-based manager for two primary roles: deploying proxy servers
 - **Authentic Web Camouflage**:
   - Embedded decoy web applications (**Nextcloud**, **File Browser**, and **Seafile**) bundled directly via Go `embed.FS`.
   - Built-in timing-attack defense simulating password evaluation latency to resist active probing.
-  - Automated Let's Encrypt TLS certificate issuance and renewals on port 80 ([Architecture Guide](WIKI/skin-en.md)).
+  - Automated Let's Encrypt TLS certificate issuance and renewals on port 80, plus an optional path-authenticated streaming HTTP/HTTPS mirror proxy (`mirror`) mounted on active Web skins ([Architecture Guide](WIKI/skin-en.md)).
 - **Transparent Gateway**:
   - Declarative configuration (`gateway.conf`) with live syntax validation, linting, and staging workflow.
   - Linux native TProxy dataplane by default with fallback to standalone TUN (`proxya-tun`).
   - Multi-LAN support, guest zone isolation (`isolate=true`), semantic aliases (devices, groups, zones), and declarative port forwarding.
-  - Built-in DNS resolver with static A/AAAA records and client-traversed proxy relay routing.
+  - Built-in DNS resolver with takeover modes (`dns_mode`: `intercept`, `local`, `off`), `bootstrap_dns` pre-proxy resolution, static A/AAAA records & internal `hosts` mappings, and client-traversed proxy relay routing.
+  - Destination-domain routing (`gateway domain` / `domain <pattern> -> <target>`) using `routeOnly` payload sniffing without FakeIP or GeoSite databases.
   - Bidirectional SSH safety: prevents interception of inbound SSH listeners while permitting gateway outbound SSH connections, with interactive lockout protection.
   - Optional geographical country bypass ([Gateway Guide](WIKI/gateway_en.md)).
 - **Relay Testing & Diagnostics**:
@@ -31,7 +32,7 @@ Xray-Proxya is a Go-based manager for two primary roles: deploying proxy servers
   - Automated host health diagnostics (`doctor check`).
   - Safe system resource uninstallation and data wipeout (`purge`).
   - PathLink loopback ICMP diagnostics through upstream relays ([PathLink Guide](WIKI/pathlink_en.md)).
-  - Temporary runtime kernel parameter tuning without modifying `/etc/sysctl.conf` (`tune`).
+  - Temporary runtime kernel parameter tuning without modifying `/etc/sysctl.conf`, including intelligent 3-stage auto-diagnosis (`tune auto`) and pure relay/gateway line-tuning mode (`tune auto -r`).
   - SELinux security module support for Fedora Server ([SELinux Guide](WIKI/selinux-en.md)).
   - Managed systemd unit lifecycles and interactive full-screen TUI dashboard (`tui`).
 
@@ -155,11 +156,12 @@ xray-proxya purge -i config,core,service --dry-run
 - `diff`: Display structured differences between active and staging configurations.
 - `doctor`: Automated environment diagnostics (`check`), SELinux management, backup/rollback, and user linger checks.
 - `endpoint`: Manage connection endpoints and address providers for proxy nodes.
-- `gateway`: Manage declarative transparent gateway configuration (`gateway.conf`), TProxy/TUN dataplanes, DNS, and runtime routing state.
+- `gateway`: Manage declarative transparent gateway configuration (`gateway.conf`), TProxy/TUN dataplanes, DNS (`dns_mode`, `bootstrap_dns`, records), destination-domain routing (`domain`), and runtime routing state.
 - `guests`: Manage multi-tenant users, bandwidth quotas, alert triggers, and relay bindings.
 - `logs`: Inspect unified journal or service logs across managed services.
+- `mirror`: Manage the path-authenticated streaming HTTP/HTTPS mirror proxy mounted on active Web skins (Server role).
 - `path`: Manage loopback PathLink ICMP diagnostic agent and probe tools (root-only).
-- `presets`: Configure inbound protocol slots (Reality, Vision, KEM) and web camouflage.
+- `presets`: Configure inbound protocol slots (Reality, Vision, KEM, ML-DSA-65) and web camouflage.
 - `proxy`: Manage and run local SOCKS/HTTP proxy listeners, probe egress IPs, and export shell variables.
 - `purge`: Safely delete and purge specified resources (`config`, `service`, `core`, `selinux`, `all`).
 - `relay`: Manage relay nodes, upstream subscriptions (`relay sub`), and test suites (`test`, `info`, `speed`).
@@ -169,5 +171,5 @@ xray-proxya purge -i config,core,service --dry-run
 - `status`: Display systemd service overview, network state, and real-time traffic statistics.
 - `sub`: Configure and control server subscription distribution services.
 - `tui`: Launch the interactive terminal UI management dashboard.
-- `tune`: Apply and rollback temporary kernel sysctl profiles (root-only).
+- `tune`: Apply, rollback, and auto-diagnose (`tune auto` / `tune auto -r`) temporary runtime kernel sysctl profiles (root-only).
 - `version`: Display version, Go build environment, and active Xray-core path.

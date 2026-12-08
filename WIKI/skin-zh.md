@@ -90,7 +90,37 @@ xray-proxya apply
 
 ---
 
-## 5. 运维诊断与排查
+## 5. 路径鉴权镜像反代（Mirror Proxy）
+
+当 Server 角色至少启用了一个配置 Web 伪装（`--skin`）的预设时，可在 443 端口的活跃伪装站上按需挂载内置的**路径鉴权 HTTP/HTTPS 流式镜像反代**（例如用于内网或受限环境拉取 APT、APK、DNF 等 Linux 软件包仓库）：
+
+* **路径路由与隐蔽性**：仅当请求路径严格匹配 `https://<skin-domain>/<token>/https://...`（或 `http://...`）时，才会流式转发至目标源站；任何未携带或 Token 不匹配的请求均无缝回退至原有伪装站点，不暴露镜像端点。
+* **安全防线**：
+  * **只读方法限制**：仅放行 `GET` 与 `HEAD` 请求。
+  * **原始字节流转发**：禁用上游透明解压，保持原始字节流与 `Content-Length`，且不设置整体传输超时，适配大体积软件包下载。
+  * **SSRF 与 DNS 重绑定防护**：直连出站前先完成 DNS 解析并校验目标 IP，严格拦截回环地址、RFC1918 私网、IPv6 ULA、链路本地、多播、CGNAT（`100.64.0.0/10`）、基准测试网段（`198.18.0.0/15`）及广播地址；重定向最多 10 跳且自动剥离 `Cookie` / `Authorization` / `Proxy-Authorization` 请求头。
+* **Token 规范**：支持字母、数字、`-` 与 `_`；首次启用若未指定 Token，会自动生成 24 位随机字母数字密钥。
+
+```bash
+# 启用镜像反代（自动生成 24 位随机 Token，写入 STAGING）
+xray-proxya mirror set --up
+xray-proxya apply
+
+# 查看当前状态、Token 与 Base URL（支持 --staging 与 --json）
+xray-proxya mirror
+
+# 自定义 Token，或传空字符串重新生成随机 Token
+xray-proxya mirror set -t my-custom-token
+xray-proxya mirror set -t ""
+
+# 关闭镜像反代
+xray-proxya mirror set --down
+xray-proxya apply
+```
+
+---
+
+## 6. 运维诊断与排查
 
 * **80 端口冲突**：如果服务器上已运行了 Nginx、Caddy 或 Apache，申请证书或启动服务时会因 80 端口占用报错。建议将此类第三方 Web 服务器停止，或让 Xray-Proxya 独占 80 与 443 端口。
 * **环境体检**：使用 `xray-proxya doctor check` 执行自动化体检，可全面扫描端口占用冲突、UDP 连通性以及系统时钟偏差。

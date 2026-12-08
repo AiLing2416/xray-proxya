@@ -91,7 +91,37 @@ Once applied, visiting `https://sea.example.com` in a web browser displays the g
 
 ---
 
-## 5. Operations & Troubleshooting
+## 5. Path-Authenticated Mirror Proxy
+
+When a Server role has at least one enabled preset with a Web camouflage skin (`--skin`), you can optionally mount a built-in **path-authenticated HTTP/HTTPS streaming mirror proxy** on the active skin endpoints on port 443 (e.g., for Linux package repositories such as APT, APK, and DNF):
+
+* **Path Routing & Stealth**: Only requests matching `https://<skin-domain>/<token>/https://...` (or `http://...`) are streamed to the target origin. All other requests fall through seamlessly to the decoy Web skin without exposing the mirror service.
+* **Security Controls**:
+  * **Read-Only Methods**: Only `GET` and `HEAD` requests are permitted.
+  * **Raw Streaming Transport**: Disables transparent compression to preserve raw bytes and `Content-Length`, with no overall transfer timeout so large package downloads stream cleanly.
+  * **SSRF & DNS Rebinding Protection**: Resolves DNS once and dials validated IPs directly, blocking loopback, private, link-local, multicast, unspecified, CGNAT (`100.64.0.0/10`), benchmark (`198.18.0.0/15`), and broadcast addresses. Redirects are capped at 10 hops and strip `Cookie`, `Authorization`, and `Proxy-Authorization` headers.
+* **Token Rules**: Allows `A-Z`, `a-z`, `0-9`, `-`, and `_`. Enabling without an explicit token automatically generates a random 24-character alphanumeric token.
+
+```bash
+# Enable mirror proxy (auto-generates a 24-char token in STAGING)
+xray-proxya mirror set --up
+xray-proxya apply
+
+# Inspect active status, token, and Base URL (supports --staging and --json)
+xray-proxya mirror
+
+# Set a custom token, or pass "" to regenerate a random 24-char token
+xray-proxya mirror set -t my-custom-token
+xray-proxya mirror set -t ""
+
+# Disable mirror proxy
+xray-proxya mirror set --down
+xray-proxya apply
+```
+
+---
+
+## 6. Operations & Troubleshooting
 
 * **Port 80 Collisions**: If third-party web servers such as Nginx, Caddy, or Apache are already listening on port 80, certificate issuance and background renewals will fail due to port binding errors. Stop conflicting services or reserve ports 80 and 443 exclusively for Xray-Proxya.
 * **Health Diagnostics**: Run `xray-proxya doctor check` to perform automated host inspection, scanning for port collisions, UDP reachability, and clock synchronization skew.

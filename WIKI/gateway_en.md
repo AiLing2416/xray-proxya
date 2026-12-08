@@ -259,10 +259,18 @@ set dns_servers 223.5.5.5, 1.1.1.1, https://1.1.1.1/dns-query, tls://8.8.8.8:853
 # Bypass upstream DNS IPs (prevents recursive proxying loops)
 set bypass_dns 223.5.5.5, 1.1.1.1, 8.8.8.8
 
+# Pre-proxy bootstrap DNS (single server used to resolve proxy hostnames directly; supports plain IP, DoH, DoT)
+set bootstrap_dns https://223.5.5.5/dns-query
+
 # --- Static LAN DNS Records (A/AAAA) ---
 dns router.lan -> 10.0.82.1
 dns gateway.local -> 10.0.82.1, fd00:82::1
 dns nas.lan -> 10.0.82.50, fd00:82::50
+
+# --- Internal hosts mappings (Xray internal dns.hosts; supports three forms; 'host' is an alias) ---
+hosts dns.alidns.com 223.5.5.5 223.6.6.6
+hosts 10.0.82.20 upstream-a.internal upstream-b.internal
+hosts upstream-c.internal -> 10.0.82.21
 ```
 
 **DNS Takeover Modes (`set dns_mode` / `xray-proxya gateway dns set --mode`)**:
@@ -279,6 +287,40 @@ Additionally, when DNS hijacking is active (`intercept` / `local`):
 - Clients matching `direct` (`-> direct`) still resolve DNS through their zone default relay (or global default relay) so local ISP DNS poisoning cannot bypass proxy DNS protection.
 - Clients matching `block` (`-> block`) are dropped in `block_guard` before DNS hijacking, preventing both DNS resolution and outbound traffic.
 - `local -> <relay>` sets the host's independent `local_relay`, allowing host traffic via `lo` to use a different relay from `zone lan -> <relay>`.
+- When upstream relays use domain names, configure `set bootstrap_dns <server>` (or CLI `--bootstrap`) to provide a single direct/encrypted pre-proxy resolver, optionally paired with `hosts` mappings to avoid DNS bootstrap loops.
+
+### 7. Destination-Domain Routing (`domain`)
+Without FakeIP or GeoSite databases, the gateway can route HTTP/TLS/QUIC connections by destination domain to a specific relay, `direct`, or `block`. When domain rules are configured, Xray automatically enables `routeOnly: true` payload sniffing on gateway inbounds, preserving authentic DNS resolution while routing by domain in declaration order:
+
+```text
+# Syntax: domain <pattern> -> <target>
+# 1. Suffix match (matches example.com and *.example.com; domain:example.com is normalized to bare form)
+domain example.com -> hk-relay
+
+# 2. Exact match (matches api.example.com only)
+domain full:api.example.com -> direct
+
+# 3. Keyword substring match
+domain keyword:openai -> us-relay
+
+# 4. Regular expression match
+domain regexp:^cdn[0-9]+\. -> direct
+
+# 5. Block a specific domain
+domain ads.example.net -> block
+```
+
+> [!NOTE]
+> Only bare suffix domains, `domain:`, `full:`, `keyword:`, and `regexp:` patterns are supported. `geosite:`, `ext:`, IP literals, and wildcards (such as `*.example.com`) are explicitly rejected. Updating domain rules only regenerates Xray configuration without reloading nftables.
+
+Equivalent CLI commands (staged; run `xray-proxya apply` to commit):
+```bash
+xray-proxya gateway domain list
+xray-proxya gateway domain set example.com --to hk-relay
+xray-proxya gateway domain set full:api.example.com direct
+xray-proxya gateway domain remove example.com
+xray-proxya gateway domain clear
+```
 
 ---
 
@@ -535,11 +577,19 @@ xray-proxya apply                     # Compile gateway.conf and hot-reload runt
 # DNS & Static Record Management (STAGING)
 xray-proxya gateway dns set --mode local --off
 xray-proxya gateway dns set --mode intercept --servers 223.5.5.5,1.1.1.1 --listen :53
+xray-proxya gateway dns set --bootstrap https://223.5.5.5/dns-query
 xray-proxya gateway dns show
 xray-proxya gateway dns record set nas.lan 10.0.82.50 fd00:82::50
 xray-proxya gateway dns record list
 xray-proxya gateway dns record del nas.lan
 xray-proxya gateway dns status
+
+# Destination-Domain Routing (STAGING)
+xray-proxya gateway domain set example.com --to remote-v029
+xray-proxya gateway domain set full:api.example.com direct
+xray-proxya gateway domain list
+xray-proxya gateway domain remove example.com
+xray-proxya gateway domain clear
 
 # Interactive CLI configuration
 xray-proxya gateway set --relay remote-v029 --lan eth0

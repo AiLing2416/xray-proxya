@@ -259,10 +259,18 @@ set dns_servers 223.5.5.5, 1.1.1.1, https://1.1.1.1/dns-query, tls://8.8.8.8:853
 # 直连上游 DNS IP (防止 DNS 查询自身进入代理死循环)
 set bypass_dns 223.5.5.5, 1.1.1.1, 8.8.8.8
 
+# 代理前引导 DNS（单节点，仅用于直连解析代理服务器自身域名，支持纯 IP、DoH、DoT）
+set bootstrap_dns https://223.5.5.5/dns-query
+
 # --- 局域网静态解析记录 (A/AAAA) ---
 dns router.lan -> 10.0.82.1
 dns gateway.local -> 10.0.82.1, fd00:82::1
 dns nas.lan -> 10.0.82.50, fd00:82::50
+
+# --- 内部 hosts 映射（写入 Xray 内部 dns.hosts，支持三种写法；host 可作为 hosts 别名） ---
+hosts dns.alidns.com 223.5.5.5 223.6.6.6
+hosts 10.0.82.20 upstream-a.internal upstream-b.internal
+hosts upstream-c.internal -> 10.0.82.21
 ```
 
 **三种 DNS 接管模式 (`set dns_mode` / `xray-proxya gateway dns set --mode`)**：
@@ -279,6 +287,40 @@ dns nas.lan -> 10.0.82.50, fd00:82::50
 - 匹配 `direct` 规则的客户端，其 `:53` DNS 流量仍经所属区域默认 Relay（或全局默认 Relay）解析，防止本地运营商 DNS 污染；
 - 匹配 `block` 规则的客户端会在 `block_guard` 阶段（早于 `:53` 劫持）被直接丢弃，既禁出站也禁 DNS 解析；
 - `local -> <relay>` 绑定宿主机独立 `local_relay`，使本机通过 `lo` 的出站流量可与 `zone lan -> <relay>` 独立分流。
+- 当上游 Relay 节点使用域名地址时，可配置 `set bootstrap_dns <server>`（或 CLI `--bootstrap`）指定单个前置解析器直连解析代理域名，配合 `hosts` 静态映射可避免 DNS 鸡生蛋循环。
+
+### 7. 目的域名分流 (`domain`)
+无需 FakeIP 与 GeoSite 数据库，网关支持直接按目的域名将 HTTP/TLS/QUIC 流量分流至指定 Relay、`direct` 或 `block`。启用域名规则后，Xray 会在网关入站自动开启 `routeOnly: true` 的流量嗅探（Sniffing），从而在不破坏真实 DNS 解析结果的前提下完成按域名路由。规则按声明顺序匹配：
+
+```text
+# 语法：domain <pattern> -> <target>
+# 1. 后缀匹配（匹配 example.com 及 *.example.com；domain:example.com 会归一化为裸域名）
+domain example.com -> hk-relay
+
+# 2. 精确匹配（仅匹配 api.example.com）
+domain full:api.example.com -> direct
+
+# 3. 关键词子串匹配
+domain keyword:openai -> us-relay
+
+# 4. 正则表达式匹配
+domain regexp:^cdn[0-9]+\. -> direct
+
+# 5. 阻断特定域名
+domain ads.example.net -> block
+```
+
+> [!NOTE]
+> 仅支持裸域名（后缀）、`domain:`、`full:`、`keyword:`、`regexp:` 五种形式；明确拒绝 `geosite:`、`ext:`、纯 IP 字面量与通配符（如 `*.example.com`）。修改域名规则仅触发 Xray 配置重载，无需刷新 nftables。
+
+对应 CLI 命令（写入 STAGING，需 `xray-proxya apply` 生效）：
+```bash
+xray-proxya gateway domain list
+xray-proxya gateway domain set example.com --to hk-relay
+xray-proxya gateway domain set full:api.example.com direct
+xray-proxya gateway domain remove example.com
+xray-proxya gateway domain clear
+```
 
 ---
 
@@ -535,11 +577,19 @@ xray-proxya apply                     # 自动编译 gateway.conf 并热重载�
 # DNS & 静态解析管理 (STAGING)
 xray-proxya gateway dns set --mode local --off
 xray-proxya gateway dns set --mode intercept --servers 223.5.5.5,1.1.1.1 --listen :53
+xray-proxya gateway dns set --bootstrap https://223.5.5.5/dns-query
 xray-proxya gateway dns show
 xray-proxya gateway dns record set nas.lan 10.0.82.50 fd00:82::50
 xray-proxya gateway dns record list
 xray-proxya gateway dns record del nas.lan
 xray-proxya gateway dns status
+
+# 目的域名分流管理 (STAGING)
+xray-proxya gateway domain set example.com --to remote-v029
+xray-proxya gateway domain set full:api.example.com direct
+xray-proxya gateway domain list
+xray-proxya gateway domain remove example.com
+xray-proxya gateway domain clear
 
 # CLI 命令行交互配置
 xray-proxya gateway set --relay remote-v029 --lan eth0
