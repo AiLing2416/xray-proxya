@@ -119,6 +119,12 @@ func applyPendingLocked(opts Options) ([]string, error) {
 		}
 	}
 
+	if cfg.Role == config.RoleServer && cfg.Mirror.Enabled {
+		if err := config.ValidateMirror(cfg); err != nil {
+			return nil, err
+		}
+	}
+
 	if cfg.Role == config.RoleGateway {
 		if err := config.ValidateGatewayMode(cfg); err != nil {
 			return nil, err
@@ -286,6 +292,10 @@ func BuildImpact(activeCfg, stagingCfg *config.UserConfig) Impact {
 	if activeCfg.SkinPort != stagingCfg.SkinPort {
 		impact.XrayConfigChanged = true
 		mark("skin_port")
+	}
+	if activeCfg.Mirror != stagingCfg.Mirror {
+		impact.XrayConfigChanged = true
+		mark("mirror")
 	}
 	if !reflect.DeepEqual(activeCfg.Presets, stagingCfg.Presets) {
 		impact.XrayConfigChanged = true

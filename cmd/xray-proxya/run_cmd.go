@@ -16,6 +16,7 @@ import (
 	"xray-proxya/internal/config"
 	"xray-proxya/internal/endpoint"
 	"xray-proxya/internal/gateway"
+	"xray-proxya/internal/mirror"
 	"xray-proxya/internal/pathd"
 	"xray-proxya/internal/pathtun"
 	"xray-proxya/internal/quota"
@@ -254,7 +255,14 @@ var runCmd = &cobra.Command{
 				skinPort := cfg.EnsureSkinPort()
 				skinAddr := fmt.Sprintf("127.0.0.1:%d", skinPort)
 				defaultSkin := skinMappings[0].SkinType
-				srv, h3Srv, err := skin.StartMultiSkinServers(skinAddr, skinMappings, defaultSkin)
+				var skinOpts skin.MultiSkinOptions
+				if cfg.Mirror.Enabled && strings.TrimSpace(cfg.Mirror.Token) != "" {
+					skinOpts.Mirror = mirror.NewHandler(mirror.Config{
+						Enabled: true,
+						Token:   cfg.Mirror.Token,
+					})
+				}
+				srv, h3Srv, err := skin.StartMultiSkinServersWithOptions(skinAddr, skinMappings, defaultSkin, skinOpts)
 				if err == nil {
 					skinServers = append(skinServers, srv)
 					go func(s *http.Server) { _ = s.ListenAndServeTLS("", "") }(srv)
@@ -271,6 +279,9 @@ var runCmd = &cobra.Command{
 						h3Status = " (H1/H2 + native H3)"
 					}
 					fmt.Printf("Web Skin HTTPS%s server listening on %s for: %s\n", h3Status, skinAddr, strings.Join(domains, ", "))
+					if skinOpts.Mirror != nil {
+						fmt.Printf("Mirror proxy mounted on active skin domains (%d domain(s))\n", len(skinMappings))
+					}
 				} else {
 					fmt.Printf("▲ Failed to start Web Skin HTTPS server on %s: %v\n", skinAddr, err)
 				}

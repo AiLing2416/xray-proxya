@@ -204,6 +204,7 @@ type UserConfig struct {
 	Endpoints       map[string]EndpointConfig `json:"endpoints,omitempty"`
 	Certs         []ManagedCert         `json:"certs,omitempty"`
 	SkinPort      int                   `json:"skin_port,omitempty"`
+	Mirror        MirrorConfig          `json:"mirror,omitempty"`
 
 	// legacyIPv6Pool is populated only while decoding the pre-rotation
 	// schema. It is migrated to IPv6Rotation and intentionally not persisted.
@@ -213,6 +214,73 @@ type UserConfig struct {
 	// schema. They are intentionally not persisted.
 	legacyPathEnabled *bool
 	legacyPathSeen    bool
+}
+
+// MirrorConfig configures the path-authenticated streaming mirror proxy mounted
+// alongside active Web camouflage skins on port 443.
+type MirrorConfig struct {
+	Enabled bool   `json:"enabled,omitempty"`
+	Token   string `json:"token,omitempty"`
+}
+
+// ActiveSkinDomains returns the deduplicated list of domains bound to enabled
+// server presets that have a Web camouflage skin configured.
+func ActiveSkinDomains(cfg *UserConfig) []string {
+	if cfg == nil {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var domains []string
+	for _, m := range cfg.Presets {
+		if !m.Enabled || strings.TrimSpace(m.Skin) == "" {
+			continue
+		}
+		domain := strings.TrimSpace(m.SkinDomain)
+		if domain == "" {
+			domain = strings.TrimSpace(m.SNI)
+		}
+		if domain == "" {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSuffix(domain, "."))
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		domains = append(domains, domain)
+	}
+	return domains
+}
+
+// ValidateMirrorToken checks that a mirror path token is URL-path safe.
+func ValidateMirrorToken(token string) error {
+	if token == "" {
+		return fmt.Errorf("mirror token cannot be empty")
+	}
+	for _, ch := range token {
+		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' {
+			continue
+		}
+		return fmt.Errorf("mirror token contains invalid character %q (only A-Z, a-z, 0-9, '-', '_' are allowed)", ch)
+	}
+	return nil
+}
+
+// ValidateMirror validates that Mirror can be enabled on the given config.
+func ValidateMirror(cfg *UserConfig) error {
+	if cfg == nil || !cfg.Mirror.Enabled {
+		return nil
+	}
+	if cfg.Role != RoleServer {
+		return fmt.Errorf("mirror service can only be enabled on a Server role")
+	}
+	if err := ValidateMirrorToken(cfg.Mirror.Token); err != nil {
+		return err
+	}
+	if len(ActiveSkinDomains(cfg)) == 0 {
+		return fmt.Errorf("mirror requires at least one enabled preset with a Web camouflage skin configured (use 'xray-proxya presets set <slot> --skin <skin> --skin-domain <domain>')")
+	}
+	return nil
 }
 
 // PathConfig configures one loopback-only Pathd endpoint.  On a Server it is

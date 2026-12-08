@@ -478,6 +478,34 @@ func DiffUserConfig(active, staging *UserConfig) []string {
 		lines = append(lines, epDiffs...)
 	}
 
+	// 9. Mirror Proxy
+	if active.Mirror != staging.Mirror {
+		var mirrorDiffs []string
+		if active.Mirror.Enabled != staging.Mirror.Enabled {
+			actState, stgState := "OFF", "OFF"
+			if active.Mirror.Enabled {
+				actState = "ON"
+			}
+			if staging.Mirror.Enabled {
+				stgState = "ON"
+			}
+			mirrorDiffs = append(mirrorDiffs, fmt.Sprintf("  ~ Status: %s -> %s", actState, stgState))
+		}
+		if active.Mirror.Token != staging.Mirror.Token {
+			if active.Mirror.Token == "" {
+				mirrorDiffs = append(mirrorDiffs, "  + Token: configured")
+			} else if staging.Mirror.Token == "" {
+				mirrorDiffs = append(mirrorDiffs, "  - Token: cleared")
+			} else {
+				mirrorDiffs = append(mirrorDiffs, "  ~ Token: rotated")
+			}
+		}
+		if len(mirrorDiffs) > 0 {
+			lines = append(lines, "[Mirror]")
+			lines = append(lines, mirrorDiffs...)
+		}
+	}
+
 	return lines
 }
 

@@ -245,7 +245,18 @@ func (ch *certHolder) getCertificate() (*tls.Certificate, error) {
 	return ch.cert, nil
 }
 
-func buildMultiSkinHandlerAndTLS(addr string, mappings []DomainSkinMapping, defaultSkin string) (http.Handler, *tls.Config, int, error) {
+// PrefixHandler intercepts requests matching a secret path prefix before the decoy
+// skin handles them. Returning true means the response was fully written.
+type PrefixHandler interface {
+	MatchAndServe(w http.ResponseWriter, r *http.Request) bool
+}
+
+// MultiSkinOptions configures optional handlers mounted alongside Web camouflage skins.
+type MultiSkinOptions struct {
+	Mirror PrefixHandler
+}
+
+func buildMultiSkinHandlerAndTLS(addr string, mappings []DomainSkinMapping, defaultSkin string, opts MultiSkinOptions) (http.Handler, *tls.Config, int, error) {
 	if !Enabled {
 		return nil, nil, 0, ErrSkinDisabled
 	}
@@ -315,6 +326,19 @@ func buildMultiSkinHandlerAndTLS(addr string, mappings []DomainSkinMapping, defa
 		effectiveSkin := defaultSkin
 		if st, ok := domainSkinTypes[host]; ok {
 			effectiveSkin = st
+		}
+
+		// Mirror proxy intercepts secret-prefixed requests on active skin domains
+		// BEFORE sanitizingResponseWriter so upstream headers/status pass through untouched.
+		// Non-matching requests fall straight through to the decoy skin.
+		if opts.Mirror != nil {
+			_, knownDomain := handlers[host]
+			isLocal := (host == "127.0.0.1" || host == "localhost" || host == "::1") && firstHandler != nil
+			if knownDomain || isLocal {
+				if opts.Mirror.MatchAndServe(w, r) {
+					return
+				}
+			}
 		}
 
 		sw := &sanitizingResponseWriter{ResponseWriter: w, req: r, skinType: effectiveSkin, port: port}
@@ -401,7 +425,12 @@ func newSkinErrorLogger() *log.Logger {
 // It uses SNI in the TLS ClientHello to dynamically serve each domain's valid certificate,
 // and routes incoming HTTP requests to each domain's configured skin handler.
 func StartMultiSkinServer(addr string, mappings []DomainSkinMapping, defaultSkin string) (*http.Server, error) {
-	handler, tlsConfig, _, err := buildMultiSkinHandlerAndTLS(addr, mappings, defaultSkin)
+	return StartMultiSkinServerWithOptions(addr, mappings, defaultSkin, MultiSkinOptions{})
+}
+
+// StartMultiSkinServerWithOptions spins up an HTTPS listener with optional prefix hooks (e.g. mirror proxy).
+func StartMultiSkinServerWithOptions(addr string, mappings []DomainSkinMapping, defaultSkin string, opts MultiSkinOptions) (*http.Server, error) {
+	handler, tlsConfig, _, err := buildMultiSkinHandlerAndTLS(addr, mappings, defaultSkin, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -419,7 +448,12 @@ func StartMultiSkinServer(addr string, mappings []DomainSkinMapping, defaultSkin
 
 // StartMultiSkinH3Server spins up an HTTP/3 listener serving Web camouflage skins for multiple domains over native H3/QUIC.
 func StartMultiSkinH3Server(addr string, mappings []DomainSkinMapping, defaultSkin string) (*http3.Server, error) {
-	handler, tlsConfig, port, err := buildMultiSkinHandlerAndTLS(addr, mappings, defaultSkin)
+	return StartMultiSkinH3ServerWithOptions(addr, mappings, defaultSkin, MultiSkinOptions{})
+}
+
+// StartMultiSkinH3ServerWithOptions spins up an HTTP/3 listener with optional prefix hooks (e.g. mirror proxy).
+func StartMultiSkinH3ServerWithOptions(addr string, mappings []DomainSkinMapping, defaultSkin string, opts MultiSkinOptions) (*http3.Server, error) {
+	handler, tlsConfig, port, err := buildMultiSkinHandlerAndTLS(addr, mappings, defaultSkin, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -444,11 +478,16 @@ func StartMultiSkinH3Server(addr string, mappings []DomainSkinMapping, defaultSk
 
 // StartMultiSkinServers spins up both TCP HTTPS (H1/H2) and UDP HTTP/3 (H3) listeners on the target address.
 func StartMultiSkinServers(addr string, mappings []DomainSkinMapping, defaultSkin string) (*http.Server, *http3.Server, error) {
-	tcpSrv, err := StartMultiSkinServer(addr, mappings, defaultSkin)
+	return StartMultiSkinServersWithOptions(addr, mappings, defaultSkin, MultiSkinOptions{})
+}
+
+// StartMultiSkinServersWithOptions spins up TCP HTTPS and UDP HTTP/3 listeners with optional prefix hooks.
+func StartMultiSkinServersWithOptions(addr string, mappings []DomainSkinMapping, defaultSkin string, opts MultiSkinOptions) (*http.Server, *http3.Server, error) {
+	tcpSrv, err := StartMultiSkinServerWithOptions(addr, mappings, defaultSkin, opts)
 	if err != nil {
 		return nil, nil, err
 	}
-	h3Srv, err := StartMultiSkinH3Server(addr, mappings, defaultSkin)
+	h3Srv, err := StartMultiSkinH3ServerWithOptions(addr, mappings, defaultSkin, opts)
 	if err != nil {
 		return tcpSrv, nil, nil
 	}

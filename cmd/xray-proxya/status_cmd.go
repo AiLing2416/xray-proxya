@@ -229,6 +229,20 @@ func printServiceUnitStatus(cfg *config.UserConfig, isRoot bool) {
 		fmt.Print(formatServiceUnitLine("Pathd Daemon", pathdServiceUnit, stateStr, active, detail, colorEnabled))
 	}
 
+	// 3.5 Mirror proxy (Server only, when configured)
+	if cfg.Role == config.RoleServer && (cfg.Mirror.Enabled || cfg.Mirror.Token != "") {
+		mirrorDomains := config.ActiveSkinDomains(cfg)
+		stateStr := "Disabled"
+		detail := "-"
+		if cfg.Mirror.Enabled {
+			stateStr = "Enabled"
+			if len(mirrorDomains) > 0 {
+				detail = fmt.Sprintf("Domains: %s", strings.Join(mirrorDomains, ", "))
+			}
+		}
+		fmt.Print(formatServiceUnitLine("Mirror Proxy", "skin-443", stateStr, cfg.Mirror.Enabled, detail, colorEnabled))
+	}
+
 	// 4. Session linger (if non-root)
 	if !isRoot {
 		user := currentLingerUser()
