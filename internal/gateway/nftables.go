@@ -281,6 +281,7 @@ func ApplyFirewall(cfg *config.UserConfig) (err error) {
 	oldForwardHandles, _ := listFilterManagedHandles("forward")
 	oldInputHandles, _ := listFilterManagedHandles("input")
 	oldPostroutingHandles, _ := listFilterManagedHandles("postrouting")
+	oldFW4ForwardHandles, fw4ForwardExists, _ := listTableManagedHandles("fw4", "forward")
 
 	if err := run("nft", "-f", tmpFile); err != nil {
 		return err
@@ -377,6 +378,10 @@ func ApplyFirewall(cfg *config.UserConfig) (err error) {
 		}
 	}
 
+	if err := syncOpenWrtFW4ForwardRules(cfg, fw4ForwardExists, oldFW4ForwardHandles); err != nil {
+		return err
+	}
+
 	_ = deleteFilterHandles("forward", oldForwardHandles)
 	_ = deleteFilterHandles("input", oldInputHandles)
 	_ = deleteFilterHandles("postrouting", oldPostroutingHandles)
@@ -402,6 +407,8 @@ func CleanupFirewall() error {
 	record("filter input rules", cleanupFilterInputRules())
 	record("filter postrouting rules", cleanupFilterManagedRules("postrouting"))
 	record("filter block_guard chain", runDelete("nft", "delete", "chain", "inet", "filter", "block_guard"))
+	record("fw4 forward rules", cleanupTableManagedRules("fw4", "forward"))
+	record("fw4 forward include", removeIfExists(fw4ForwardIncludePath()))
 
 	rules, rulesErr := loadPolicyRules()
 	if rulesErr != nil {
@@ -805,6 +812,16 @@ func Verify(cfg *config.UserConfig) []string {
 			}
 		}
 	}
+	if fw4Ifaces := fw4TunnelInterfaces(cfg); len(fw4Ifaces) > 0 {
+		if out, err := execCommandCombinedOutput("nft", "-a", "list", "chain", "inet", "fw4", "forward"); err == nil {
+			chainOut := string(out)
+			for _, iface := range fw4Ifaces {
+				if !strings.Contains(chainOut, `iifname "`+iface+`" accept`) || !strings.Contains(chainOut, `oifname "`+iface+`" accept`) {
+					problems = append(problems, "OpenWrt fw4 forward chain is missing accept rules for "+iface+" (run 'xray-proxya gateway up' or reload)")
+				}
+			}
+		}
+	}
 	return problems
 }
 
@@ -1012,6 +1029,14 @@ func verifyNoManagedRuntime(state string) []string {
 			for _, line := range strings.Split(string(out), "\n") {
 				if strings.Contains(line, `comment "xray-proxya"`) {
 					problems = append(problems, "managed filter input rule still exists")
+					break
+				}
+			}
+		}
+		if out, err := execCommandCombinedOutput("nft", "-a", "list", "chain", "inet", "fw4", "forward"); err == nil {
+			for _, line := range strings.Split(string(out), "\n") {
+				if strings.Contains(line, `comment "xray-proxya"`) {
+					problems = append(problems, "managed fw4 forward rule still exists")
 					break
 				}
 			}
@@ -2100,16 +2125,83 @@ func run(name string, args ...string) error {
 	return runCommand(name, args...)
 }
 
+// insertTableRules inserts rules at the head of the given inet table/chain,
+// preserving the order in which they are supplied (first element ends up on
+// top). Each rule is tagged with the managed comment so cleanup can find it.
+func insertTableRules(table, chain string, rules ...[]string) error {
+	for i := len(rules) - 1; i >= 0; i-- {
+		args := append([]string{"insert", "rule", "inet", table, chain}, rules[i]...)
+		args = append(args, "comment", "\"xray-proxya\"")
+		if err := run("nft", args...); err != nil {
+			return fmt.Errorf("install %s %s rule %q: %w", table, chain, strings.Join(rules[i], " "), err)
+		}
+	}
+	return nil
+}
+
 // insertFilterRules inserts rules at the head of the given inet filter chain,
 // preserving the order in which they are supplied (first element ends up on
 // top). Each rule is tagged with the managed comment so cleanup can find it.
 func insertFilterRules(chain string, rules ...[]string) error {
-	for i := len(rules) - 1; i >= 0; i-- {
-		args := append([]string{"insert", "rule", "inet", "filter", chain}, rules[i]...)
-		args = append(args, "comment", "\"xray-proxya\"")
-		if err := run("nft", args...); err != nil {
-			return fmt.Errorf("install %s rule %q: %w", chain, strings.Join(rules[i], " "), err)
+	return insertTableRules("filter", chain, rules...)
+}
+
+var fw4NFTablesDir = "/usr/share/nftables.d"
+
+func fw4ForwardIncludePath() string {
+	return filepath.Join(fw4NFTablesDir, "chain-pre", "forward", "90-xray-proxya.nft")
+}
+
+func fw4TunnelInterfaces(cfg *config.UserConfig) []string {
+	if cfg == nil {
+		return nil
+	}
+	var ifaces []string
+	if cfg.Gateway.EffectiveTUNEnabled() {
+		ifaces = append(ifaces, tunName)
+	}
+	if pathTunnelEnabled(cfg) {
+		ifaces = append(ifaces, pathTunName)
+	}
+	return ifaces
+}
+
+func syncOpenWrtFW4ForwardRules(cfg *config.UserConfig, fw4ForwardExists bool, oldHandles []string) error {
+	ifaces := fw4TunnelInterfaces(cfg)
+	if fw4ForwardExists {
+		var rules [][]string
+		for _, iface := range ifaces {
+			rules = append(rules,
+				[]string{"iifname", iface, "accept"},
+				[]string{"oifname", iface, "accept"})
 		}
+		if len(rules) > 0 {
+			if err := insertTableRules("fw4", "forward", rules...); err != nil {
+				return err
+			}
+		}
+		_ = deleteTableHandles("fw4", "forward", oldHandles)
+	}
+
+	includePath := fw4ForwardIncludePath()
+	if len(ifaces) == 0 {
+		return removeIfExists(includePath)
+	}
+	info, err := os.Stat(fw4NFTablesDir)
+	if err != nil || !info.IsDir() {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(includePath), 0755); err != nil {
+		return fmt.Errorf("create fw4 nftables include dir: %w", err)
+	}
+	var b strings.Builder
+	b.WriteString("# Managed by xray-proxya; do not edit manually.\n")
+	for _, iface := range ifaces {
+		b.WriteString("iifname " + quoteIface(iface) + " accept comment \"xray-proxya\"\n")
+		b.WriteString("oifname " + quoteIface(iface) + " accept comment \"xray-proxya\"\n")
+	}
+	if err := os.WriteFile(includePath, []byte(b.String()), 0644); err != nil {
+		return fmt.Errorf("write fw4 forward include: %w", err)
 	}
 	return nil
 }
@@ -2274,13 +2366,13 @@ func syncPolicyRules(oldRules, newRules []policyRuleSpec) error {
 	return nil
 }
 
-func listFilterManagedHandles(chain string) ([]string, error) {
-	out, err := execCommandCombinedOutput("nft", "-a", "list", "chain", "inet", "filter", chain)
+func listTableManagedHandles(table, chain string) ([]string, bool, error) {
+	out, err := execCommandCombinedOutput("nft", "-a", "list", "chain", "inet", table, chain)
 	if err != nil {
 		if isMissingKernelObject(err, out) {
-			return nil, nil
+			return nil, false, nil
 		}
-		return nil, fmt.Errorf("list filter %s chain: %w (output: %q)", chain, err, strings.TrimSpace(string(out)))
+		return nil, false, fmt.Errorf("list %s %s chain: %w (output: %q)", table, chain, err, strings.TrimSpace(string(out)))
 	}
 	var handles []string
 	for _, line := range strings.Split(string(out), "\n") {
@@ -2302,25 +2394,38 @@ func listFilterManagedHandles(chain string) ([]string, error) {
 			}
 		}
 	}
-	return handles, nil
+	return handles, true, nil
 }
 
-func deleteFilterHandles(chain string, handles []string) error {
+func listFilterManagedHandles(chain string) ([]string, error) {
+	handles, _, err := listTableManagedHandles("filter", chain)
+	return handles, err
+}
+
+func deleteTableHandles(table, chain string, handles []string) error {
 	var errs []error
 	for _, h := range handles {
-		if err := runDelete("nft", "delete", "rule", "inet", "filter", chain, "handle", h); err != nil {
+		if err := runDelete("nft", "delete", "rule", "inet", table, chain, "handle", h); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
 }
 
-func cleanupFilterManagedRules(chain string) error {
-	handles, err := listFilterManagedHandles(chain)
+func deleteFilterHandles(chain string, handles []string) error {
+	return deleteTableHandles("filter", chain, handles)
+}
+
+func cleanupTableManagedRules(table, chain string) error {
+	handles, _, err := listTableManagedHandles(table, chain)
 	if err != nil {
 		return err
 	}
-	return deleteFilterHandles(chain, handles)
+	return deleteTableHandles(table, chain, handles)
+}
+
+func cleanupFilterManagedRules(chain string) error {
+	return cleanupTableManagedRules("filter", chain)
 }
 
 func cleanupFilterForwardRules() error {

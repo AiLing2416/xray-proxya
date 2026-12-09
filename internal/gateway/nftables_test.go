@@ -2044,11 +2044,11 @@ func TestBuildNFT_DNSMode(t *testing.T) {
 	if _, err := exec.LookPath("nft"); err == nil {
 		if _, err := exec.LookPath("unshare"); err == nil {
 			for name, script := range map[string]string{
-				"intercept":            interceptNFT,
-				"local":                localNFT,
-				"off":                  offNFT,
-				"local-fail-closed":    localFailClosed,
-				"off-fail-closed":      offFailClosed,
+				"intercept":         interceptNFT,
+				"local":             localNFT,
+				"off":               offNFT,
+				"local-fail-closed": localFailClosed,
+				"off-fail-closed":   offFailClosed,
 			} {
 				cmd := exec.Command("unshare", "-rn", "nft", "-c", "-f", "-")
 				cmd.Stdin = strings.NewReader(script)
@@ -2057,5 +2057,105 @@ func TestBuildNFT_DNSMode(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestSyncOpenWrtFW4ForwardRules(t *testing.T) {
+	origRun := runCommand
+	origCombined := execCommandCombinedOutput
+	origFW4Dir := fw4NFTablesDir
+	defer func() {
+		runCommand = origRun
+		execCommandCombinedOutput = origCombined
+		fw4NFTablesDir = origFW4Dir
+	}()
+
+	tmpDir := t.TempDir()
+	fw4NFTablesDir = tmpDir
+
+	var recorded [][]string
+	runCommand = func(name string, args ...string) error {
+		recorded = append(recorded, append([]string{name}, args...))
+		return nil
+	}
+	execCommandCombinedOutput = func(name string, args ...string) ([]byte, error) {
+		recorded = append(recorded, append([]string{name}, args...))
+		return nil, nil
+	}
+
+	cfg := &config.UserConfig{
+		Role: config.RoleGateway,
+		CustomOutbounds: []config.CustomOutbound{
+			{
+				Alias:   "proxy",
+				Enabled: true,
+				Path:    &config.PathConfig{Token: "tok"},
+			},
+		},
+		Gateway: config.GatewayConfig{
+			Mode:          "tproxy",
+			State:         "proxy",
+			LANEnabled:    true,
+			LANInterfaces: []string{"br-lan"},
+			RelayAlias:    "proxy",
+		},
+	}
+
+	if err := syncOpenWrtFW4ForwardRules(cfg, true, []string{"42"}); err != nil {
+		t.Fatalf("syncOpenWrtFW4ForwardRules() error = %v", err)
+	}
+
+	var gotInsertIn, gotInsertOut, gotDeleteOld bool
+	for _, cmd := range recorded {
+		joined := strings.Join(cmd, " ")
+		if joined == `nft insert rule inet fw4 forward iifname path-tun accept comment "xray-proxya"` {
+			gotInsertIn = true
+		}
+		if joined == `nft insert rule inet fw4 forward oifname path-tun accept comment "xray-proxya"` {
+			gotInsertOut = true
+		}
+		if joined == `nft delete rule inet fw4 forward handle 42` {
+			gotDeleteOld = true
+		}
+	}
+	if !gotInsertIn || !gotInsertOut {
+		t.Fatalf("expected iifname/oifname path-tun accept rules inserted into inet fw4 forward, got: %v", recorded)
+	}
+	if !gotDeleteOld {
+		t.Fatalf("expected old handle 42 deleted from inet fw4 forward, got: %v", recorded)
+	}
+
+	includePath := fw4ForwardIncludePath()
+	data, err := os.ReadFile(includePath)
+	if err != nil {
+		t.Fatalf("expected fw4 forward include file at %s: %v", includePath, err)
+	}
+	content := string(data)
+	for _, want := range []string{
+		`iifname "path-tun" accept comment "xray-proxya"`,
+		`oifname "path-tun" accept comment "xray-proxya"`,
+	} {
+		if !strings.Contains(content, want) {
+			t.Fatalf("fw4 include missing %q:\n%s", want, content)
+		}
+	}
+
+	// Disabling PathLink should clean up both live handles and the include file.
+	recorded = nil
+	cfg.CustomOutbounds[0].Path = nil
+	if err := syncOpenWrtFW4ForwardRules(cfg, true, []string{"99"}); err != nil {
+		t.Fatalf("syncOpenWrtFW4ForwardRules(disabled) error = %v", err)
+	}
+	if _, err := os.Stat(includePath); !os.IsNotExist(err) {
+		t.Fatalf("expected fw4 include file removed when tunnel disabled, stat err = %v", err)
+	}
+	foundDel99 := false
+	for _, cmd := range recorded {
+		if strings.Join(cmd, " ") == `nft delete rule inet fw4 forward handle 99` {
+			foundDel99 = true
+		}
+	}
+	if !foundDel99 {
+		t.Fatalf("expected old handle 99 deleted when tunnel disabled, got: %v", recorded)
 	}
 }
