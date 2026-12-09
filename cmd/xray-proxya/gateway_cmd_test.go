@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -735,38 +736,173 @@ func TestGatewayExportCmd(t *testing.T) {
 }
 
 func TestGatewayEditCmd(t *testing.T) {
-	setupTestConfigDir(t)
-
-	cfg := &config.UserConfig{
-		Role: config.RoleGateway,
-		Gateway: config.GatewayConfig{
-			Mode:          "tproxy",
-			WANInterface:  "eth0",
-			LANInterfaces: []string{"eth1"},
-			LocalEnabled:  true,
-			LANEnabled:    true,
-			RelayAlias:    "relay-hk",
-		},
-		CustomOutbounds: []config.CustomOutbound{
-			{Alias: "relay-hk", Enabled: true},
-		},
-	}
-	if err := cfg.SaveEx(false); err != nil {
-		t.Fatalf("save active config: %v", err)
-	}
-
-	// Use 'true' as a dummy editor that exits 0 immediately without error
-	t.Setenv("EDITOR", "true")
-
-	if err := gatewayEditCmd.RunE(gatewayEditCmd, nil); err != nil {
-		t.Fatalf("gateway edit with dummy editor error: %v", err)
+	newTestConfig := func(t *testing.T) {
+		t.Helper()
+		setupTestConfigDir(t)
+		cfg := &config.UserConfig{
+			Role: config.RoleGateway,
+			Gateway: config.GatewayConfig{
+				Mode:          "tproxy",
+				WANInterface:  "eth0",
+				LANInterfaces: []string{"eth1"},
+				LocalEnabled:  true,
+				LANEnabled:    true,
+				RelayAlias:    "relay-hk",
+			},
+			CustomOutbounds: []config.CustomOutbound{
+				{Alias: "relay-hk", Enabled: true},
+			},
+		}
+		if err := cfg.SaveEx(false); err != nil {
+			t.Fatalf("save active config: %v", err)
+		}
 	}
 
-	// Confirm gateway.conf was created and valid
-	confPath := config.GetGatewayConfPath()
-	if !config.GatewayConfExists() {
-		t.Fatalf("expected %s to exist after edit", confPath)
+	writeEditorScript := func(t *testing.T, body string) string {
+		t.Helper()
+		script := filepath.Join(t.TempDir(), "editor.sh")
+		if err := os.WriteFile(script, []byte("#!/bin/sh\n"+body+"\n"), 0700); err != nil {
+			t.Fatalf("write editor script: %v", err)
+		}
+		return script
 	}
+
+	runEdit := func(t *testing.T) (string, error) {
+		t.Helper()
+		var buf bytes.Buffer
+		gatewayEditCmd.SetIn(strings.NewReader(""))
+		gatewayEditCmd.SetOut(&buf)
+		t.Cleanup(func() {
+			gatewayEditCmd.SetIn(nil)
+			gatewayEditCmd.SetOut(nil)
+		})
+		err := gatewayEditCmd.RunE(gatewayEditCmd, nil)
+		return buf.String(), err
+	}
+
+	t.Run("no changes without prior staging does not create staging or prompt apply", func(t *testing.T) {
+		newTestConfig(t)
+		t.Setenv("EDITOR", "true")
+
+		out, err := runEdit(t)
+		if err != nil {
+			t.Fatalf("gateway edit error: %v", err)
+		}
+		if config.GatewayConfStaged() {
+			t.Fatalf("expected no staging file when no changes were made")
+		}
+		if !strings.Contains(out, "No changes made.") {
+			t.Errorf("expected 'No changes made.' notice, got:\n%s", out)
+		}
+		if strings.Contains(out, "xray-proxya apply") {
+			t.Errorf("did not expect apply prompt when unchanged, got:\n%s", out)
+		}
+		matches, _ := filepath.Glob(filepath.Join(config.GetConfigDir(), ".gateway.conf.edit-*"))
+		if len(matches) > 0 {
+			t.Errorf("temporary edit files left behind: %v", matches)
+		}
+	})
+
+	t.Run("valid modification writes staging and prompts apply", func(t *testing.T) {
+		newTestConfig(t)
+		editor := writeEditorScript(t, `printf '\n# edited by test\n' >> "$1"`)
+		t.Setenv("EDITOR", editor)
+
+		out, err := runEdit(t)
+		if err != nil {
+			t.Fatalf("gateway edit error: %v", err)
+		}
+		if !config.GatewayConfStaged() {
+			t.Fatalf("expected staging file to be created after edit")
+		}
+		stgData, err := os.ReadFile(config.GetGatewayConfPathEx(true))
+		if err != nil {
+			t.Fatalf("read staging file: %v", err)
+		}
+		if !strings.Contains(string(stgData), "# edited by test") {
+			t.Errorf("staging file missing edited content:\n%s", string(stgData))
+		}
+		if !strings.Contains(out, "syntax validated successfully") || !strings.Contains(out, "xray-proxya apply") {
+			t.Errorf("expected validation success and apply prompt, got:\n%s", out)
+		}
+	})
+
+	t.Run("no changes with existing staging preserves staging and reminds user", func(t *testing.T) {
+		newTestConfig(t)
+		actData, err := os.ReadFile(config.GetGatewayConfPathEx(false))
+		if err != nil {
+			t.Fatalf("read active conf: %v", err)
+		}
+		priorStaged := append(append([]byte{}, actData...), []byte("\n# prior staged edit\n")...)
+		if err := os.WriteFile(config.GetGatewayConfPathEx(true), priorStaged, 0600); err != nil {
+			t.Fatalf("write prior staging: %v", err)
+		}
+		t.Setenv("EDITOR", "true")
+
+		out, err := runEdit(t)
+		if err != nil {
+			t.Fatalf("gateway edit error: %v", err)
+		}
+		if !config.GatewayConfStaged() {
+			t.Fatalf("expected prior staging file to remain")
+		}
+		gotStaged, err := os.ReadFile(config.GetGatewayConfPathEx(true))
+		if err != nil {
+			t.Fatalf("read staging file: %v", err)
+		}
+		if !bytes.Equal(gotStaged, priorStaged) {
+			t.Errorf("prior staging content was altered")
+		}
+		if !strings.Contains(out, "No changes made in this session.") {
+			t.Errorf("expected session no-change notice, got:\n%s", out)
+		}
+		if !strings.Contains(out, "Existing staged changes remain.") {
+			t.Errorf("expected reminder about existing staged changes, got:\n%s", out)
+		}
+	})
+
+	t.Run("reverting staged content back to active clears staging", func(t *testing.T) {
+		newTestConfig(t)
+		actPath := config.GetGatewayConfPathEx(false)
+		actData, err := os.ReadFile(actPath)
+		if err != nil {
+			t.Fatalf("read active conf: %v", err)
+		}
+		priorStaged := append(append([]byte{}, actData...), []byte("\n# temporary change\n")...)
+		if err := os.WriteFile(config.GetGatewayConfPathEx(true), priorStaged, 0600); err != nil {
+			t.Fatalf("write prior staging: %v", err)
+		}
+		editor := writeEditorScript(t, `cp "`+actPath+`" "$1"`)
+		t.Setenv("EDITOR", editor)
+
+		out, err := runEdit(t)
+		if err != nil {
+			t.Fatalf("gateway edit error: %v", err)
+		}
+		if config.GatewayConfStaged() {
+			t.Fatalf("expected staging file to be removed when matching active conf")
+		}
+		if !strings.Contains(out, "cleared staging file") {
+			t.Errorf("expected cleared staging notice, got:\n%s", out)
+		}
+		if strings.Contains(out, "xray-proxya apply") {
+			t.Errorf("did not expect apply prompt after reverting to active, got:\n%s", out)
+		}
+	})
+
+	t.Run("syntax error in non-interactive mode keeps edited content in staging", func(t *testing.T) {
+		newTestConfig(t)
+		editor := writeEditorScript(t, `printf '\ninvalid_directive foo bar\n' >> "$1"`)
+		t.Setenv("EDITOR", editor)
+
+		_, err := runEdit(t)
+		if err == nil {
+			t.Fatalf("expected syntax error from invalid directive")
+		}
+		if !config.GatewayConfStaged() {
+			t.Fatalf("expected staging file to preserve edited content on syntax error")
+		}
+	})
 }
 
 func TestGatewaySetFailOpenFlags(t *testing.T) {

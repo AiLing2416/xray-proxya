@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -1220,35 +1221,37 @@ var gatewayEditCmd = &cobra.Command{
 		return gatewayRequireRoot("gateway edit")
 	},
 	RunE: func(cmd *cobra.Command, args []string) error {
+		out := cmd.OutOrStdout()
 		confPath := config.GetGatewayConfPathEx(true)
+		actPath := config.GetGatewayConfPathEx(false)
+		wasStaged := config.GatewayConfStaged()
 
-		if !config.GatewayConfStaged() {
-			actPath := config.GetGatewayConfPathEx(false)
-			var content string
-			if actData, err := os.ReadFile(actPath); err == nil {
-				content = string(actData)
+		actData, actErr := os.ReadFile(actPath)
+		hasActive := actErr == nil
+
+		var initialData []byte
+		if wasStaged {
+			data, err := os.ReadFile(confPath)
+			if err != nil {
+				return fmt.Errorf("failed to read %s: %w", confPath, err)
+			}
+			initialData = data
+		} else if hasActive {
+			initialData = actData
+		} else {
+			cfg, _ := config.LoadConfigEx(true)
+			if cfg == nil {
+				cfg, _ = config.LoadConfigEx(false)
+			}
+			if cfg != nil {
+				initialData = []byte(gatewayconf.GenerateFromUserConfig(cfg))
 			} else {
-				cfg, _ := config.LoadConfigEx(true)
-				if cfg == nil {
-					cfg, _ = config.LoadConfigEx(false)
-				}
-				if cfg != nil {
-					content = gatewayconf.GenerateFromUserConfig(cfg)
-				} else {
-					content = gatewayconf.Generate(&config.GatewayConfig{
-						Mode:         "tproxy",
-						LocalEnabled: true,
-						LANEnabled:   true,
-					})
-				}
+				initialData = []byte(gatewayconf.Generate(&config.GatewayConfig{
+					Mode:         "tproxy",
+					LocalEnabled: true,
+					LANEnabled:   true,
+				}))
 			}
-			if err := os.MkdirAll(filepath.Dir(confPath), 0700); err != nil {
-				return fmt.Errorf("failed to create config directory: %w", err)
-			}
-			if err := os.WriteFile(confPath, []byte(content), 0600); err != nil {
-				return fmt.Errorf("failed to create initial %s: %w", confPath, err)
-			}
-			fmt.Println(ui.Notice(fmt.Sprintf("Initialized staging gateway configuration at %s", confPath)))
 		}
 
 		editor := os.Getenv("EDITOR")
@@ -1267,13 +1270,62 @@ var gatewayEditCmd = &cobra.Command{
 			return fmt.Errorf("no editor found. Please set $EDITOR or install nano/vim")
 		}
 
+		confDir := filepath.Dir(confPath)
+		if err := os.MkdirAll(confDir, 0700); err != nil {
+			return fmt.Errorf("failed to create config directory: %w", err)
+		}
+
+		tmpFile, err := os.CreateTemp(confDir, ".gateway.conf.edit-*.conf")
+		if err != nil {
+			return fmt.Errorf("failed to create temporary edit file: %w", err)
+		}
+		tmpPath := tmpFile.Name()
+		defer os.Remove(tmpPath)
+
+		if _, err := tmpFile.Write(initialData); err != nil {
+			_ = tmpFile.Close()
+			return fmt.Errorf("failed to write temporary edit file: %w", err)
+		}
+		if err := tmpFile.Close(); err != nil {
+			return fmt.Errorf("failed to close temporary edit file: %w", err)
+		}
+
+		writeStaging := func(data []byte) error {
+			stageTmp, err := os.CreateTemp(confDir, ".gateway.conf.staging.tmp.*")
+			if err != nil {
+				return fmt.Errorf("failed to create temporary staging file: %w", err)
+			}
+			stageTmpPath := stageTmp.Name()
+			if _, err := stageTmp.Write(data); err != nil {
+				_ = stageTmp.Close()
+				_ = os.Remove(stageTmpPath)
+				return fmt.Errorf("failed to write staging %s: %w", confPath, err)
+			}
+			if err := stageTmp.Close(); err != nil {
+				_ = os.Remove(stageTmpPath)
+				return fmt.Errorf("failed to close temporary staging file: %w", err)
+			}
+			if err := os.Chmod(stageTmpPath, 0600); err != nil {
+				_ = os.Remove(stageTmpPath)
+				return fmt.Errorf("failed to chmod temporary staging file: %w", err)
+			}
+			if err := os.Rename(stageTmpPath, confPath); err != nil {
+				_ = os.Remove(stageTmpPath)
+				return fmt.Errorf("failed to save staging %s: %w", confPath, err)
+			}
+			return nil
+		}
+
+		in := cmd.InOrStdin()
 		isTerm := false
-		if fi, err := os.Stdin.Stat(); err == nil && (fi.Mode()&os.ModeCharDevice) != 0 {
-			isTerm = true
+		if f, ok := in.(*os.File); ok {
+			if fi, err := f.Stat(); err == nil && (fi.Mode()&os.ModeCharDevice) != 0 {
+				isTerm = true
+			}
 		}
 
 		for {
-			c := exec.Command(editor, confPath)
+			c := exec.Command(editor, tmpPath)
 			c.Stdin = os.Stdin
 			c.Stdout = os.Stdout
 			c.Stderr = os.Stderr
@@ -1281,21 +1333,56 @@ var gatewayEditCmd = &cobra.Command{
 				return fmt.Errorf("editor %q exited with error: %w", editor, err)
 			}
 
-			data, err := os.ReadFile(confPath)
+			data, err := os.ReadFile(tmpPath)
 			if err != nil {
-				return fmt.Errorf("failed to read %s: %w", confPath, err)
+				return fmt.Errorf("failed to read %s: %w", tmpPath, err)
+			}
+
+			if bytes.Equal(data, initialData) {
+				if !wasStaged {
+					fmt.Fprintln(out, ui.Notice("No changes made."))
+					return nil
+				}
+				if hasActive && bytes.Equal(data, actData) {
+					if err := os.Remove(confPath); err != nil && !os.IsNotExist(err) {
+						return fmt.Errorf("failed to remove redundant staging %s: %w", confPath, err)
+					}
+					fmt.Fprintln(out, ui.Notice("No changes made; cleared redundant staging file matching active gateway.conf."))
+					return nil
+				}
+				fmt.Fprintln(out, ui.Notice("No changes made in this session."))
+				fmt.Fprintln(out, ui.Notice("Existing staged changes remain. Run 'xray-proxya apply' to compile and apply changes, or 'xray-proxya undo' to discard."))
+				return nil
+			}
+
+			if hasActive && bytes.Equal(data, actData) {
+				if wasStaged {
+					if err := os.Remove(confPath); err != nil && !os.IsNotExist(err) {
+						return fmt.Errorf("failed to remove staging %s: %w", confPath, err)
+					}
+					fmt.Fprintln(out, ui.Notice("Configuration matches active gateway.conf; cleared staging file, no changes to apply."))
+				} else {
+					fmt.Fprintln(out, ui.Notice("No changes made."))
+				}
+				return nil
 			}
 
 			ast, parseErr := gatewayconf.Parse(string(data))
 			if parseErr != nil {
-				fmt.Printf("\n%s\n   %v\n", ui.Error("Syntax error in gateway.conf.staging:"), parseErr)
+				fmt.Fprintf(out, "\n%s\n   %v\n", ui.Error("Syntax error in gateway.conf:"), parseErr)
 				if !isTerm {
+					if err := writeStaging(data); err != nil {
+						return err
+					}
 					return parseErr
 				}
-				fmt.Print("Press 'e' to re-edit, or 'q' to quit (changes kept on disk): ")
+				fmt.Fprint(out, "Press 'e' to re-edit, or 'q' to quit (changes kept in staging): ")
 				var answer string
-				fmt.Scanln(&answer)
+				fmt.Fscanln(in, &answer)
 				if strings.ToLower(strings.TrimSpace(answer)) == "q" {
+					if err := writeStaging(data); err != nil {
+						return err
+					}
 					return parseErr
 				}
 				continue
@@ -1306,21 +1393,30 @@ var gatewayEditCmd = &cobra.Command{
 				userCfg, _ = config.LoadConfigEx(false)
 			}
 			if _, compileErr := gatewayconf.Compile(ast, gatewayconf.WithUserConfig(userCfg)); compileErr != nil {
-				fmt.Printf("\n%s\n   %v\n", ui.Warning("Compilation warning in gateway.conf.staging:"), compileErr)
+				fmt.Fprintf(out, "\n%s\n   %v\n", ui.Warning("Compilation warning in gateway.conf:"), compileErr)
 				if !isTerm {
+					if err := writeStaging(data); err != nil {
+						return err
+					}
 					return compileErr
 				}
-				fmt.Print("Press 'e' to re-edit, or 'q' to keep and exit: ")
+				fmt.Fprint(out, "Press 'e' to re-edit, or 'q' to keep and exit: ")
 				var answer string
-				fmt.Scanln(&answer)
+				fmt.Fscanln(in, &answer)
 				if strings.ToLower(strings.TrimSpace(answer)) != "e" {
+					if err := writeStaging(data); err != nil {
+						return err
+					}
 					break
 				}
 				continue
 			}
 
-			fmt.Println(ui.Success("gateway.conf.staging syntax validated successfully."))
-			fmt.Println(ui.Notice("Run 'xray-proxya apply' to compile and apply changes, or 'xray-proxya undo' to discard."))
+			if err := writeStaging(data); err != nil {
+				return err
+			}
+			fmt.Fprintln(out, ui.Success("gateway.conf.staging syntax validated successfully."))
+			fmt.Fprintln(out, ui.Notice("Run 'xray-proxya apply' to compile and apply changes, or 'xray-proxya undo' to discard."))
 			break
 		}
 
