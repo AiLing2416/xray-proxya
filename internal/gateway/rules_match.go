@@ -12,12 +12,87 @@ import (
 
 func quoteIface(name string) string { return `"` + name + `"` }
 
+type protoVerdict int
+
+const (
+	protoVerdictEmpty protoVerdict = iota
+	protoVerdictDirect
+	protoVerdictBlock // explicit "block" or inactive/dangling relay (fail-closed)
+	protoVerdictRelay // active enabled relay
+)
+
+type profileNFTPlan struct {
+	Profile    config.GatewayRouteProfile
+	TCP        protoVerdict
+	UDP        protoVerdict
+	TProxyPort int
+	UseTProxy  bool
+}
+
+func classifyProtoTarget(cfg *config.UserConfig, target string) protoVerdict {
+	t := config.NormalizeGatewayTarget(target)
+	switch {
+	case t == "":
+		return protoVerdictEmpty
+	case t == "direct":
+		return protoVerdictDirect
+	case t == "block":
+		return protoVerdictBlock
+	case config.GatewayRelayActive(cfg, t):
+		return protoVerdictRelay
+	default:
+		return protoVerdictBlock
+	}
+}
+
+func planProfileNFT(cfg *config.UserConfig, p config.GatewayRouteProfile, tproxyPorts map[string]int) profileNFTPlan {
+	plan := profileNFTPlan{
+		Profile: p,
+		TCP:     classifyProtoTarget(cfg, p.TCP),
+		UDP:     classifyProtoTarget(cfg, p.UDP),
+	}
+	if plan.TCP == protoVerdictRelay || plan.UDP == protoVerdictRelay {
+		port := tproxyPorts[p.ProfileKey()]
+		if port <= 0 && cfg != nil && p == cfg.Gateway.EffectiveDefaultProfile() {
+			port = cfg.Gateway.EffectiveTProxyPort()
+		}
+		if port > 0 {
+			plan.TProxyPort = port
+			plan.UseTProxy = true
+		} else {
+			if plan.TCP == protoVerdictRelay {
+				plan.TCP = protoVerdictBlock
+			}
+			if plan.UDP == protoVerdictRelay {
+				plan.UDP = protoVerdictBlock
+			}
+		}
+	}
+	return plan
+}
+
+func (p profileNFTPlan) isFullDrop() bool {
+	return !p.UseTProxy && p.TCP == protoVerdictBlock && p.UDP == protoVerdictBlock
+}
+
+func (p profileNFTPlan) isPureDirect() bool {
+	return !p.UseTProxy && p.TCP == protoVerdictDirect && p.UDP == protoVerdictDirect
+}
+
+func (p profileNFTPlan) hasPartialDrop() bool {
+	if p.UseTProxy {
+		return false
+	}
+	return (p.TCP == protoVerdictBlock && p.UDP == protoVerdictDirect) ||
+		(p.TCP == protoVerdictDirect && p.UDP == protoVerdictBlock)
+}
+
 func isBlockRule(r config.GatewayRule) bool {
-	return strings.EqualFold(strings.TrimSpace(r.Target), "block")
+	return r.EffectiveProfile().IsPureBlock()
 }
 
 func isDirectRule(r config.GatewayRule) bool {
-	return strings.EqualFold(strings.TrimSpace(r.Target), "direct")
+	return r.EffectiveProfile().IsPureDirect()
 }
 
 func isIPv6(ipOrCIDR string) bool {
@@ -147,26 +222,18 @@ type blockGuardEntry struct {
 }
 
 // blockGuardEntries builds the ordered sequence of return/drop rules up to the
-// last block or dangling-relay rule in sortedAllClientRules. Placing
+// last block, partial-drop, or dangling-relay rule in sortedAllClientRules. Placing
 // higher-priority non-block exceptions as "return" before broader "drop" rules
 // avoids negative single-family match tokens (e.g. `ip saddr != ...`) that
 // would leak IPv6 in table inet.
 func blockGuardEntries(cfg *config.UserConfig) []blockGuardEntry {
 	all := sortedAllClientRules(cfg)
 	tproxyPorts := config.GatewayTProxyPorts(cfg)
-	isRuleDrop := func(r config.GatewayRule) bool {
-		if isBlockRule(r) {
-			return true
-		}
-		if isDirectRule(r) {
-			return false
-		}
-		target := strings.TrimSpace(r.Target)
-		return tproxyPorts[target] <= 0 || !config.GatewayRelayActive(cfg, target)
-	}
+	plans := make([]profileNFTPlan, len(all))
 	lastDropIdx := -1
 	for i, r := range all {
-		if isRuleDrop(r) {
+		plans[i] = planProfileNFT(cfg, r.EffectiveProfile(), tproxyPorts)
+		if plans[i].isFullDrop() || plans[i].hasPartialDrop() {
 			lastDropIdx = i
 		}
 	}
@@ -180,11 +247,21 @@ func blockGuardEntries(cfg *config.UserConfig) []blockGuardEntry {
 		if len(tokens) == 0 {
 			continue
 		}
-		verdict := "return"
-		if isRuleDrop(r) {
-			verdict = "drop"
+		plan := plans[i]
+		switch {
+		case plan.isFullDrop():
+			entries = append(entries, blockGuardEntry{Tokens: tokens, Verdict: "drop"})
+		case plan.hasPartialDrop():
+			dropProto := "udp"
+			if plan.TCP == protoVerdictBlock {
+				dropProto = "tcp"
+			}
+			dropTokens := append(append([]string{}, tokens...), "meta", "l4proto", dropProto)
+			entries = append(entries, blockGuardEntry{Tokens: dropTokens, Verdict: "drop"})
+			entries = append(entries, blockGuardEntry{Tokens: tokens, Verdict: "return"})
+		default:
+			entries = append(entries, blockGuardEntry{Tokens: tokens, Verdict: "return"})
 		}
-		entries = append(entries, blockGuardEntry{Tokens: tokens, Verdict: verdict})
 	}
 	return entries
 }

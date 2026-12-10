@@ -111,10 +111,10 @@ func restartWithTunDisabled(disabled bool) error {
 				return err
 			}
 			if cfg != nil {
-				for alias, p := range config.GatewayTProxyPorts(cfg) {
-					if p != port {
-						if err := waitForTProxyListener(p); err != nil {
-							return fmt.Errorf("wait for relay %s tproxy listener on port %d: %w", alias, p, err)
+				for _, binding := range config.GatewayTProxyBindings(cfg) {
+					if binding.Port != port {
+						if err := waitForTProxyListener(binding.Port); err != nil {
+							return fmt.Errorf("wait for profile %s tproxy listener on port %d: %w", binding.Key, binding.Port, err)
 						}
 					}
 				}

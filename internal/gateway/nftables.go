@@ -190,10 +190,10 @@ func ApplyFirewall(cfg *config.UserConfig) (err error) {
 	if err := waitForTProxyListener(cfg.Gateway.EffectiveTProxyPort()); err != nil {
 		return err
 	}
-	for alias, p := range config.GatewayTProxyPorts(cfg) {
-		if p != cfg.Gateway.EffectiveTProxyPort() {
-			if err := waitForTProxyListener(p); err != nil {
-				return fmt.Errorf("wait for relay %s tproxy listener on port %d: %w", alias, p, err)
+	for _, binding := range config.GatewayTProxyBindings(cfg) {
+		if binding.Port != cfg.Gateway.EffectiveTProxyPort() {
+			if err := waitForTProxyListener(binding.Port); err != nil {
+				return fmt.Errorf("wait for profile %s tproxy listener on port %d: %w", binding.Key, binding.Port, err)
 			}
 		}
 	}
@@ -728,9 +728,9 @@ func Verify(cfg *config.UserConfig) []string {
 		if !isTProxyPortListening(cfg.Gateway.EffectiveTProxyPort()) {
 			problems = append(problems, fmt.Sprintf("tproxy port %d is not listening", cfg.Gateway.EffectiveTProxyPort()))
 		}
-		for alias, port := range config.GatewayTProxyPorts(cfg) {
-			if port != cfg.Gateway.EffectiveTProxyPort() && !isTProxyPortListening(port) {
-				problems = append(problems, fmt.Sprintf("tproxy port %d (relay %s) is not listening", port, alias))
+		for _, binding := range config.GatewayTProxyBindings(cfg) {
+			if binding.Port != cfg.Gateway.EffectiveTProxyPort() && !isTProxyPortListening(binding.Port) {
+				problems = append(problems, fmt.Sprintf("tproxy port %d (profile %s) is not listening", binding.Port, binding.Key))
 			}
 		}
 		if cfg.Gateway.EffectiveDNSMode() == config.DNSModeIntercept && cfg.Gateway.DNSListen != "" {
@@ -1124,40 +1124,45 @@ func buildNFT(cfg *config.UserConfig, lanIface, lanCIDR, lanIPv6CIDR string) str
 	return buildNFTMulti(cfg, lanIfaces, lanCIDRs, lanIPv6CIDRs, wanIface)
 }
 
-func resolveLocalProxyPort(cfg *config.UserConfig, tproxyPorts map[string]int, basePort int) (int, bool) {
+func resolveLocalProxyPlan(cfg *config.UserConfig, tproxyPorts map[string]int) profileNFTPlan {
 	if cfg == nil || !cfg.Gateway.LocalEnabled {
-		return 0, false
+		return profileNFTPlan{}
 	}
-	localRelay := cfg.Gateway.EffectiveLocalRelay()
-	if localRelay == "" || !config.GatewayRelayActive(cfg, localRelay) {
-		return 0, false
-	}
-	port := tproxyPorts[localRelay]
-	if port <= 0 && localRelay == strings.TrimSpace(cfg.Gateway.RelayAlias) {
-		port = basePort
-	}
-	if port <= 0 {
-		return 0, false
-	}
-	return port, true
+	return planProfileNFT(cfg, cfg.Gateway.EffectiveLocalProfile(), tproxyPorts)
 }
 
+func resolveLocalProxyPort(cfg *config.UserConfig, tproxyPorts map[string]int, basePort int) (int, bool) {
+	plan := resolveLocalProxyPlan(cfg, tproxyPorts)
+	if !plan.UseTProxy {
+		return 0, false
+	}
+	return plan.TProxyPort, true
+}
+
+// resolveZoneDNSPort returns the TProxy port for DNS anchoring on iface (anchored to
+// effective TCP target). Returns 0 when DNS should be left direct (no proxy TCP target).
 func resolveZoneDNSPort(cfg *config.UserConfig, iface string, tproxyPorts map[string]int, basePort int) int {
 	if cfg == nil {
 		return 0
 	}
-	if zRelay := cfg.Gateway.EffectiveRelayForInterface(iface); zRelay != "" && config.GatewayRelayActive(cfg, zRelay) {
-		if p := tproxyPorts[zRelay]; p > 0 {
+	zp := cfg.Gateway.EffectiveProfileForInterface(iface)
+	if config.IsRelayAliasTarget(zp.TCP) && config.GatewayRelayActive(cfg, zp.TCP) {
+		if p := tproxyPorts[zp.ProfileKey()]; p > 0 {
 			return p
 		}
-		if zRelay == strings.TrimSpace(cfg.Gateway.RelayAlias) {
+		if p := tproxyPorts[zp.TCP]; p > 0 {
+			return p
+		}
+		if zp == cfg.Gateway.EffectiveDefaultProfile() {
 			return basePort
 		}
 	}
-	if gRelay := strings.TrimSpace(cfg.Gateway.RelayAlias); gRelay != "" &&
-		!strings.EqualFold(gRelay, "direct") && !strings.EqualFold(gRelay, "block") &&
-		config.GatewayRelayActive(cfg, gRelay) {
-		if p := tproxyPorts[gRelay]; p > 0 {
+	dp := cfg.Gateway.EffectiveDefaultProfile()
+	if config.IsRelayAliasTarget(dp.TCP) && config.GatewayRelayActive(cfg, dp.TCP) {
+		if p := tproxyPorts[dp.ProfileKey()]; p > 0 {
+			return p
+		}
+		if p := tproxyPorts[dp.TCP]; p > 0 {
 			return p
 		}
 		return basePort
@@ -1168,6 +1173,78 @@ func resolveZoneDNSPort(cfg *config.UserConfig, iface string, tproxyPorts map[st
 		}
 	}
 	return 0
+}
+
+func hasAnyExplicitZoneDefault(cfg *config.UserConfig, lanIfaces []string) bool {
+	if cfg == nil {
+		return false
+	}
+	if len(cfg.Gateway.ZoneDefaultRelays) > 0 || len(cfg.Gateway.ZoneDefaultTCPRelays) > 0 || len(cfg.Gateway.ZoneDefaultUDPRelays) > 0 {
+		return true
+	}
+	for _, iface := range lanIfaces {
+		if cfg.Gateway.HasExplicitZoneDefault(iface) {
+			return true
+		}
+	}
+	return false
+}
+
+func writePrefixRule(b *strings.Builder, prefix, rule string) {
+	if prefix == "" {
+		b.WriteString("        " + rule + "\n")
+	} else {
+		b.WriteString("        " + prefix + " " + rule + "\n")
+	}
+}
+
+func writePreroutingPlanRules(b *strings.Builder, prefix string, tproxyFamily string, plan profileNFTPlan) {
+	switch {
+	case plan.UseTProxy:
+		writePrefixRule(b, prefix, "meta l4proto { tcp, udp } tproxy "+tproxyFamily+"to :"+strconv.Itoa(plan.TProxyPort)+" meta mark set "+tunMark+" accept")
+	case plan.isPureDirect():
+		if prefix != "" {
+			writePrefixRule(b, prefix, "return")
+		}
+	case plan.TCP == protoVerdictDirect && plan.UDP == protoVerdictBlock:
+		writePrefixRule(b, prefix, "meta l4proto udp drop")
+		writePrefixRule(b, prefix, "meta l4proto tcp return")
+	case plan.TCP == protoVerdictBlock && plan.UDP == protoVerdictDirect:
+		writePrefixRule(b, prefix, "meta l4proto tcp drop")
+		writePrefixRule(b, prefix, "meta l4proto udp return")
+	case plan.isFullDrop():
+		writePrefixRule(b, prefix, "drop")
+	}
+}
+
+func writeForwardPlanRules(b *strings.Builder, prefix, wanIface string, plan profileNFTPlan, hasManagedNAT bool) {
+	acceptWAN := func(protoPrefix string) {
+		rule := protoPrefix + "accept"
+		if wanIface != "" {
+			rule = protoPrefix + "oifname " + quoteIface(wanIface) + " accept"
+		}
+		writePrefixRule(b, prefix, rule)
+	}
+	switch {
+	case plan.UseTProxy:
+		writePrefixRule(b, prefix, "drop")
+	case plan.isPureDirect():
+		acceptWAN("")
+	case plan.Profile.IsEmpty():
+		if hasManagedNAT && wanIface != "" {
+			writePrefixRule(b, prefix, "oifname "+quoteIface(wanIface)+" accept")
+		}
+	case plan.TCP == protoVerdictDirect && plan.UDP == protoVerdictBlock:
+		writePrefixRule(b, prefix, "meta l4proto udp drop")
+		acceptWAN("meta l4proto tcp ")
+		writePrefixRule(b, prefix, "drop")
+	case plan.TCP == protoVerdictBlock && plan.UDP == protoVerdictDirect:
+		writePrefixRule(b, prefix, "meta l4proto tcp drop")
+		acceptWAN("meta l4proto udp ")
+		writePrefixRule(b, prefix, "drop")
+	default:
+		writePrefixRule(b, prefix, "drop")
+	}
 }
 
 func nftIfaceList(ifaces []string) string {
@@ -1287,7 +1364,8 @@ func buildNFTMultiWithOptions(cfg *config.UserConfig, lanIfaces []string, lanCID
 	tproxyPorts := config.GatewayTProxyPorts(cfg)
 	isoIfaces := cfg.Gateway.EffectiveIsolatedInterfaces()
 	dnsMode := cfg.Gateway.EffectiveDNSMode()
-	localPort, localProxyActive := resolveLocalProxyPort(cfg, tproxyPorts, basePort)
+	localPlan := resolveLocalProxyPlan(cfg, tproxyPorts)
+	localPort, localProxyActive := localPlan.TProxyPort, localPlan.UseTProxy
 	blockEntries := blockGuardEntries(cfg)
 	sortedRules := sortedAllClientRules(cfg)
 
@@ -1371,22 +1449,34 @@ func buildNFTMultiWithOptions(cfg *config.UserConfig, lanIfaces []string, lanCID
 				// Step 2: Port 53 DNS hijacking BEFORE LAN source subnet guards so IPv6
 				// fe80:: link-local DNS works; blocked devices were already dropped above.
 				for _, rule := range sortedRules {
-					if isBlockRule(rule) {
+					plan := planProfileNFT(cfg, rule.EffectiveProfile(), tproxyPorts)
+					if plan.isFullDrop() {
+						// Already dropped in block_guard before DNS hijacking.
 						continue
 					}
 					match := strings.Join(matchTokens(rule), " ")
 					tproxyFamily := ruleTProxyFamily(rule)
-					if !isDirectRule(rule) {
-						target := strings.TrimSpace(rule.Target)
-						port := tproxyPorts[target]
-						if port <= 0 || !config.GatewayRelayActive(cfg, target) {
-							// Already dropped in block_guard before DNS hijacking.
+					if plan.UseTProxy {
+						if plan.TCP == protoVerdictBlock {
+							// TCP target is block (or inactive relay): DNS anchors to TCP -> drop.
+							b.WriteString("        " + match + " meta l4proto { tcp, udp } th dport 53 drop\n")
 							continue
 						}
-						b.WriteString("        " + match + " meta l4proto { tcp, udp } th dport 53 tproxy " + tproxyFamily + "to :" + strconv.Itoa(port) + " meta mark set " + tunMark + " accept\n")
+						// TProxy inbound routes :53 to effective TCP target's dns-out (or direct if TCP=direct).
+						b.WriteString("        " + match + " meta l4proto { tcp, udp } th dport 53 tproxy " + tproxyFamily + "to :" + strconv.Itoa(plan.TProxyPort) + " meta mark set " + tunMark + " accept\n")
 						continue
 					}
-					// Direct devices still resolve DNS through zone/global relay to avoid poisoning.
+					if plan.TCP == protoVerdictBlock && plan.UDP == protoVerdictDirect {
+						// TCP is block, UDP is direct (no TProxy): DNS anchors to TCP -> drop.
+						b.WriteString("        " + match + " meta l4proto { tcp, udp } th dport 53 drop\n")
+						continue
+					}
+					if plan.TCP == protoVerdictDirect && plan.UDP == protoVerdictBlock {
+						// UDP already dropped in block_guard; allow direct TCP DNS.
+						b.WriteString("        " + match + " meta l4proto tcp th dport 53 return\n")
+						continue
+					}
+					// Pure direct devices still resolve DNS through zone/global relay to avoid poisoning.
 					if rule.Interface != "" || len(lanIfaces) <= 1 {
 						iface := rule.Interface
 						if iface == "" && len(lanIfaces) == 1 {
@@ -1428,28 +1518,46 @@ func buildNFTMultiWithOptions(cfg *config.UserConfig, lanIfaces []string, lanCID
 				}
 				// Default LAN :53 hijacking per zone or uniform across all LAN interfaces.
 				if len(lanIfaces) > 0 {
-					firstDNSPort := resolveZoneDNSPort(cfg, lanIfaces[0], tproxyPorts, basePort)
-					firstExplicitBlock := strings.EqualFold(strings.TrimSpace(cfg.Gateway.ZoneDefaultRelays[lanIfaces[0]]), "block")
-					uniformDNS := !firstExplicitBlock
+					type zoneDNSAction struct {
+						drop bool
+						port int
+					}
+					resolveZoneDNS := func(liface string) zoneDNSAction {
+						zp := cfg.Gateway.EffectiveZoneDefaultProfile(liface)
+						zPlan := planProfileNFT(cfg, zp, tproxyPorts)
+						if zPlan.TCP == protoVerdictBlock {
+							return zoneDNSAction{drop: true}
+						}
+						if zPlan.UseTProxy {
+							return zoneDNSAction{port: zPlan.TProxyPort}
+						}
+						if zPlan.TCP == protoVerdictDirect && zPlan.UDP == protoVerdictBlock {
+							return zoneDNSAction{port: 0}
+						}
+						return zoneDNSAction{port: resolveZoneDNSPort(cfg, liface, tproxyPorts, basePort)}
+					}
+					firstAct := resolveZoneDNS(lanIfaces[0])
+					uniformDNS := !firstAct.drop
 					for _, liface := range lanIfaces[1:] {
-						if strings.EqualFold(strings.TrimSpace(cfg.Gateway.ZoneDefaultRelays[liface]), "block") ||
-							resolveZoneDNSPort(cfg, liface, tproxyPorts, basePort) != firstDNSPort {
+						act := resolveZoneDNS(liface)
+						if act.drop || act.port != firstAct.port {
 							uniformDNS = false
 							break
 						}
 					}
 					if uniformDNS {
-						if firstDNSPort > 0 {
-							b.WriteString("        meta l4proto { tcp, udp } th dport 53 tproxy to :" + strconv.Itoa(firstDNSPort) + " meta mark set " + tunMark + " accept\n")
+						if firstAct.port > 0 {
+							b.WriteString("        meta l4proto { tcp, udp } th dport 53 tproxy to :" + strconv.Itoa(firstAct.port) + " meta mark set " + tunMark + " accept\n")
 						}
 					} else {
 						for _, liface := range lanIfaces {
-							if strings.EqualFold(strings.TrimSpace(cfg.Gateway.ZoneDefaultRelays[liface]), "block") {
+							act := resolveZoneDNS(liface)
+							if act.drop {
 								b.WriteString("        iifname " + quoteIface(liface) + " meta l4proto { tcp, udp } th dport 53 drop\n")
 								continue
 							}
-							if p := resolveZoneDNSPort(cfg, liface, tproxyPorts, basePort); p > 0 {
-								b.WriteString("        iifname " + quoteIface(liface) + " meta l4proto { tcp, udp } th dport 53 tproxy to :" + strconv.Itoa(p) + " meta mark set " + tunMark + " accept\n")
+							if act.port > 0 {
+								b.WriteString("        iifname " + quoteIface(liface) + " meta l4proto { tcp, udp } th dport 53 tproxy to :" + strconv.Itoa(act.port) + " meta mark set " + tunMark + " accept\n")
 							}
 						}
 					}
@@ -1486,18 +1594,8 @@ func buildNFTMultiWithOptions(cfg *config.UserConfig, lanIfaces []string, lanCID
 					continue
 				}
 				match := strings.Join(matchTokens(rule), " ")
-				if isDirectRule(rule) {
-					b.WriteString("        " + match + " return\n")
-					continue
-				}
-				target := strings.TrimSpace(rule.Target)
-				port := tproxyPorts[target]
-				if port <= 0 || !config.GatewayRelayActive(cfg, target) {
-					b.WriteString("        " + match + " drop\n")
-					continue
-				}
-				tproxyFamily := ruleTProxyFamily(rule)
-				b.WriteString("        " + match + " meta l4proto { tcp, udp } tproxy " + tproxyFamily + "to :" + strconv.Itoa(port) + " meta mark set " + tunMark + " accept\n")
+				plan := planProfileNFT(cfg, rule.EffectiveProfile(), tproxyPorts)
+				writePreroutingPlanRules(&b, match, ruleTProxyFamily(rule), plan)
 			}
 
 			// Default Gateway Policy
@@ -1505,28 +1603,13 @@ func buildNFTMultiWithOptions(cfg *config.UserConfig, lanIfaces []string, lanCID
 				b.WriteString("        icmp type echo-request meta mark set " + pathTunMark + "\n")
 				b.WriteString("        icmpv6 type echo-request meta mark set " + pathTunMark + "\n")
 			}
-			if len(cfg.Gateway.ZoneDefaultRelays) == 0 {
-				if cfg.Gateway.RelayAlias != "" && !strings.EqualFold(cfg.Gateway.RelayAlias, "direct") && !strings.EqualFold(cfg.Gateway.RelayAlias, "block") {
-					if port := tproxyPorts[cfg.Gateway.RelayAlias]; port > 0 && config.GatewayRelayActive(cfg, cfg.Gateway.RelayAlias) {
-						b.WriteString("        meta l4proto { tcp, udp } tproxy to :" + strconv.Itoa(port) + " meta mark set " + tunMark + " accept\n")
-					}
-				}
+			if !hasAnyExplicitZoneDefault(cfg, lanIfaces) {
+				dPlan := planProfileNFT(cfg, cfg.Gateway.EffectiveDefaultProfile(), tproxyPorts)
+				writePreroutingPlanRules(&b, "", "", dPlan)
 			} else {
 				for _, liface := range lanIfaces {
-					explicit := strings.TrimSpace(cfg.Gateway.ZoneDefaultRelays[liface])
-					switch {
-					case strings.EqualFold(explicit, "block"):
-						b.WriteString("        iifname " + quoteIface(liface) + " drop\n")
-					case strings.EqualFold(explicit, "direct"):
-						b.WriteString("        iifname " + quoteIface(liface) + " return\n")
-					default:
-						zRelay := cfg.Gateway.EffectiveRelayForInterface(liface)
-						if explicit != "" && !config.GatewayRelayActive(cfg, explicit) {
-							b.WriteString("        iifname " + quoteIface(liface) + " drop\n")
-						} else if zRelay != "" && config.GatewayRelayActive(cfg, zRelay) && tproxyPorts[zRelay] > 0 {
-							b.WriteString("        iifname " + quoteIface(liface) + " meta l4proto { tcp, udp } tproxy to :" + strconv.Itoa(tproxyPorts[zRelay]) + " meta mark set " + tunMark + " accept\n")
-						}
-					}
+					zPlan := planProfileNFT(cfg, cfg.Gateway.EffectiveZoneDefaultProfile(liface), tproxyPorts)
+					writePreroutingPlanRules(&b, "iifname "+quoteIface(liface), "", zPlan)
 				}
 			}
 		}
@@ -1550,6 +1633,16 @@ func buildNFTMultiWithOptions(cfg *config.UserConfig, lanIfaces []string, lanCID
 		}
 		if localProxyActive {
 			b.WriteString("        meta l4proto { tcp, udp } meta mark set " + tunMark + "\n")
+		} else if !localPlan.Profile.IsEmpty() {
+			// Fail-closed for explicit non-direct local targets when no active relay handles them.
+			switch {
+			case localPlan.TCP == protoVerdictBlock && localPlan.UDP == protoVerdictBlock:
+				b.WriteString("        meta l4proto { tcp, udp } drop\n")
+			case localPlan.TCP == protoVerdictBlock:
+				b.WriteString("        meta l4proto tcp drop\n")
+			case localPlan.UDP == protoVerdictBlock:
+				b.WriteString("        meta l4proto udp drop\n")
+			}
 		}
 		b.WriteString("    }\n")
 	}
@@ -1654,51 +1747,17 @@ func buildNFTMultiWithOptions(cfg *config.UserConfig, lanIfaces []string, lanCID
 					continue
 				}
 				match := strings.Join(matchTokens(rule), " ")
-				if isDirectRule(rule) {
-					if wanIface != "" {
-						b.WriteString("        " + match + " oifname " + quoteIface(wanIface) + " accept\n")
-					} else {
-						b.WriteString("        " + match + " accept\n")
-					}
-				} else {
-					b.WriteString("        " + match + " drop\n")
-				}
+				plan := planProfileNFT(cfg, rule.EffectiveProfile(), tproxyPorts)
+				writeForwardPlanRules(&b, match, wanIface, plan, hasManagedNAT)
 			}
 			// Zone / global default policy for remaining LAN -> WAN / non-LAN traffic.
-			if len(cfg.Gateway.ZoneDefaultRelays) == 0 {
-				if strings.EqualFold(cfg.Gateway.RelayAlias, "direct") || cfg.Gateway.RelayAlias == "" {
-					if hasManagedNAT {
-						b.WriteString("        iifname " + lanMatch + " oifname " + quoteIface(wanIface) + " accept\n")
-					}
-				} else {
-					// Proxy or block default: drop any remaining LAN -> non-LAN traffic
-					// (non-TCP/UDP, spoofed source IP, WAN-side RFC1918, etc.).
-					b.WriteString("        iifname " + lanMatch + " drop\n")
-				}
+			if !hasAnyExplicitZoneDefault(cfg, lanIfaces) {
+				dPlan := planProfileNFT(cfg, cfg.Gateway.EffectiveDefaultProfile(), tproxyPorts)
+				writeForwardPlanRules(&b, "iifname "+lanMatch, wanIface, dPlan, hasManagedNAT)
 			} else {
 				for _, liface := range lanIfaces {
-					explicit := strings.TrimSpace(cfg.Gateway.ZoneDefaultRelays[liface])
-					switch {
-					case strings.EqualFold(explicit, "block"):
-						b.WriteString("        iifname " + quoteIface(liface) + " drop\n")
-					case strings.EqualFold(explicit, "direct"):
-						if wanIface != "" {
-							b.WriteString("        iifname " + quoteIface(liface) + " oifname " + quoteIface(wanIface) + " accept\n")
-						} else {
-							b.WriteString("        iifname " + quoteIface(liface) + " accept\n")
-						}
-					default:
-						zRelay := cfg.Gateway.EffectiveRelayForInterface(liface)
-						if explicit != "" && !config.GatewayRelayActive(cfg, explicit) {
-							b.WriteString("        iifname " + quoteIface(liface) + " drop\n")
-						} else if zRelay != "" {
-							b.WriteString("        iifname " + quoteIface(liface) + " drop\n")
-						} else if strings.EqualFold(cfg.Gateway.RelayAlias, "block") {
-							b.WriteString("        iifname " + quoteIface(liface) + " drop\n")
-						} else if hasManagedNAT {
-							b.WriteString("        iifname " + quoteIface(liface) + " oifname " + quoteIface(wanIface) + " accept\n")
-						}
-					}
+					zPlan := planProfileNFT(cfg, cfg.Gateway.EffectiveZoneDefaultProfile(liface), tproxyPorts)
+					writeForwardPlanRules(&b, "iifname "+quoteIface(liface), wanIface, zPlan, hasManagedNAT)
 				}
 			}
 		} else if hasManagedNAT {
@@ -1730,11 +1789,34 @@ func buildFailClosedNFT(cfg *config.UserConfig, lanIfaces, lanCIDRs, lanIPv6CIDR
 	blockEntries := blockGuardEntries(cfg)
 	isoIfaces := cfg.Gateway.EffectiveIsolatedInterfaces()
 	sortedRules := sortedAllClientRules(cfg)
-	localRelay := ""
+	var localProfile config.GatewayRouteProfile
 	dnsMode := config.DNSModeIntercept
 	if cfg != nil {
-		localRelay = cfg.Gateway.EffectiveLocalRelay()
+		localProfile = cfg.Gateway.EffectiveLocalProfile()
 		dnsMode = cfg.Gateway.EffectiveDNSMode()
+	}
+
+	writeFailClosedProfileRule := func(prefix string, p config.GatewayRouteProfile, allowVerdict string) {
+		tcpDirect := p.TCP == "direct"
+		udpDirect := p.UDP == "direct"
+		switch {
+		case tcpDirect && udpDirect:
+			writePrefixRule(&b, prefix, allowVerdict)
+		case tcpDirect && !udpDirect:
+			writePrefixRule(&b, prefix, "meta l4proto udp drop")
+			writePrefixRule(&b, prefix, "meta l4proto tcp "+allowVerdict)
+			if allowVerdict == "accept" {
+				writePrefixRule(&b, prefix, "drop")
+			}
+		case !tcpDirect && udpDirect:
+			writePrefixRule(&b, prefix, "meta l4proto tcp drop")
+			writePrefixRule(&b, prefix, "meta l4proto udp "+allowVerdict)
+			if allowVerdict == "accept" {
+				writePrefixRule(&b, prefix, "drop")
+			}
+		default:
+			writePrefixRule(&b, prefix, "drop")
+		}
 	}
 
 	b.WriteString("table inet " + tableName + "\n")
@@ -1776,19 +1858,11 @@ func buildFailClosedNFT(cfg *config.UserConfig, lanIfaces, lanCIDRs, lanIPv6CIDR
 				continue
 			}
 			match := strings.Join(matchTokens(rule), " ")
-			if isDirectRule(rule) {
-				b.WriteString("        " + match + " return\n")
-			} else {
-				b.WriteString("        " + match + " drop\n")
-			}
+			writeFailClosedProfileRule(match, rule.EffectiveProfile(), "return")
 		}
 		for _, liface := range lanIfaces {
-			explicit := strings.TrimSpace(cfg.Gateway.ZoneDefaultRelays[liface])
-			if strings.EqualFold(explicit, "direct") {
-				b.WriteString("        iifname " + quoteIface(liface) + " return\n")
-			} else {
-				b.WriteString("        iifname " + quoteIface(liface) + " drop\n")
-			}
+			zp := cfg.Gateway.EffectiveZoneDefaultProfile(liface)
+			writeFailClosedProfileRule("iifname "+quoteIface(liface), zp, "return")
 		}
 		b.WriteString("    }\n")
 	}
@@ -1811,24 +1885,17 @@ func buildFailClosedNFT(cfg *config.UserConfig, lanIfaces, lanCIDRs, lanIPv6CIDR
 					continue
 				}
 				match := strings.Join(matchTokens(rule), " ")
-				if isDirectRule(rule) {
-					b.WriteString("        " + match + " accept\n")
-				} else {
-					b.WriteString("        " + match + " drop\n")
-				}
+				writeFailClosedProfileRule(match, rule.EffectiveProfile(), "accept")
 			}
 			for _, liface := range lanIfaces {
-				if strings.EqualFold(strings.TrimSpace(cfg.Gateway.ZoneDefaultRelays[liface]), "direct") {
-					b.WriteString("        iifname " + quoteIface(liface) + " accept\n")
-				} else {
-					b.WriteString("        iifname " + quoteIface(liface) + " drop\n")
-				}
+				zp := cfg.Gateway.EffectiveZoneDefaultProfile(liface)
+				writeFailClosedProfileRule("iifname "+quoteIface(liface), zp, "accept")
 			}
 		}
 		b.WriteString("    }\n")
 	}
 
-	if cfg != nil && cfg.Gateway.LocalEnabled && localRelay != "" {
+	if cfg != nil && cfg.Gateway.LocalEnabled && !localProfile.IsEmpty() && !localProfile.IsPureDirect() {
 		b.WriteString("    chain output {\n")
 		b.WriteString("        type route hook output priority mangle; policy accept;\n")
 		b.WriteString("        fib daddr type local return\n")
@@ -1836,7 +1903,14 @@ func buildFailClosedNFT(cfg *config.UserConfig, lanIfaces, lanCIDRs, lanIPv6CIDR
 		for _, port := range getSSHPorts() {
 			b.WriteString("        tcp sport " + port + " return\n")
 		}
-		b.WriteString("        meta l4proto { tcp, udp } drop\n")
+		switch {
+		case localProfile.TCP != "direct" && localProfile.UDP != "direct":
+			b.WriteString("        meta l4proto { tcp, udp } drop\n")
+		case localProfile.TCP != "direct":
+			b.WriteString("        meta l4proto tcp drop\n")
+		case localProfile.UDP != "direct":
+			b.WriteString("        meta l4proto udp drop\n")
+		}
 		b.WriteString("    }\n")
 	}
 
