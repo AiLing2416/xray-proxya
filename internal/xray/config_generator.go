@@ -1457,50 +1457,9 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 		return rule
 	}
 
-	var balancers []interface{}
-	balancerByPair := make(map[string]string)
-	usedBalancerTags := make(map[string]bool)
-	ensureBalancer := func(overrideAlias string, fallbackTag string) string {
-		pairKey := overrideAlias + "|" + fallbackTag
-		if existing, ok := balancerByPair[pairKey]; ok {
-			return existing
-		}
-		fallbackSuffix := fallbackTag
-		if strings.HasPrefix(fallbackTag, "outbound-") {
-			fallbackSuffix = strings.TrimPrefix(fallbackTag, "outbound-")
-		}
-		baseTag := "balancer-" + sanitizeTagComponent(overrideAlias) + "-fallback-" + sanitizeTagComponent(fallbackSuffix)
-		tag := baseTag
-		for n := 2; usedBalancerTags[tag]; n++ {
-			tag = fmt.Sprintf("%s-%d", baseTag, n)
-		}
-		usedBalancerTags[tag] = true
-		balancerByPair[pairKey] = tag
-		// Omit fallbackTag in Phase 1: Xray requires an observatory block whenever
-		// fallbackTag is set. Phase 1 keeps zero background probes while keeping
-		// distinct (override, fallback) balancer tags + RoutingService ready for
-		// Phase 2 gRPC OverrideBalancerTarget.
-		balancers = append(balancers, map[string]interface{}{
-			"tag":      tag,
-			"selector": []string{"outbound-" + overrideAlias},
-		})
-		return tag
-	}
+	balancerReg := newGatewayBalancerRegistry(userCfg)
 
-	resolveFallbackTag := func(primary string) string {
-		switch {
-		case primary == "direct":
-			return "direct"
-		case primary == "block" || primary == "":
-			return "blocked"
-		case isEnabledCustomOutbound(userCfg, primary):
-			return "outbound-" + primary
-		default:
-			return "blocked"
-		}
-	}
-
-	resolveProtocolAction := func(profile config.GatewayRouteProfile, target string) (act routeAction, allowPrivate bool, isBlocked bool) {
+	resolveProtocolAction := func(profile config.GatewayRouteProfile, target string, proto string) (act routeAction, allowPrivate bool, isBlocked bool) {
 		switch {
 		case target == "direct":
 			return routeAction{outboundTag: "direct"}, false, false
@@ -1512,7 +1471,7 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 		default:
 			allowPriv := allowPrivateByAlias[target]
 			if profile.IsSplit() && target != profile.Primary {
-				balTag := ensureBalancer(target, resolveFallbackTag(profile.Primary))
+				balTag := balancerReg.ensure(target, profile.Primary, proto)
 				return routeAction{balancerTag: balTag}, allowPriv, false
 			}
 			return routeAction{outboundTag: "outbound-" + target}, allowPriv, false
@@ -1532,15 +1491,19 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 		case config.QUICPolicyDirect:
 			return true, routeAction{outboundTag: "direct"}, false, false
 		case config.QUICPolicyTCP:
-			tcpAct, tcpAllowPriv, tcpBlocked := resolveProtocolAction(profile, profile.TCP)
+			tcpAct, tcpAllowPriv, tcpBlocked := resolveProtocolAction(profile, profile.TCP, "quic")
 			return true, tcpAct, tcpAllowPriv, tcpBlocked
 		default:
 			// Explicit quic=<relay_alias>: route via single-selector balancer (no fallbackTag, no observatory)
-			// or fail-closed to "blocked" if relay is inactive/disabled.
+			// when distinct from primary, direct outbound when equal to primary, or fail-closed to "blocked"
+			// if relay is inactive/disabled.
 			if !isEnabledCustomOutbound(userCfg, action) {
 				return true, routeAction{outboundTag: "blocked"}, false, true
 			}
-			balTag := ensureBalancer(action, resolveFallbackTag(profile.Primary))
+			if action == profile.Primary {
+				return true, routeAction{outboundTag: "outbound-" + action}, allowPrivateByAlias[action], false
+			}
+			balTag := balancerReg.ensure(action, profile.Primary, "quic")
 			return true, routeAction{balancerTag: balTag}, allowPrivateByAlias[action], false
 		}
 	}
@@ -1569,8 +1532,8 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 	appendSplitOrQUICPrivateRules := func(gr gatewayRoute) {
 		quicActive, quicAct, quicAllowPriv, quicBlocked := resolveQUICAction(gr.profile)
 		if gr.profile.IsSplit() {
-			tcpAct, tcpAllowPriv, tcpBlocked := resolveProtocolAction(gr.profile, gr.profile.TCP)
-			udpAct, udpAllowPriv, udpBlocked := resolveProtocolAction(gr.profile, gr.profile.UDP)
+			tcpAct, tcpAllowPriv, tcpBlocked := resolveProtocolAction(gr.profile, gr.profile.TCP, "tcp")
+			udpAct, udpAllowPriv, udpBlocked := resolveProtocolAction(gr.profile, gr.profile.UDP, "udp")
 			if quicActive {
 				appendQUICPrivateRule(gr, quicAct, quicAllowPriv, quicBlocked, udpAllowPriv || udpBlocked)
 			}
@@ -1592,7 +1555,7 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 			}
 			return
 		}
-		baseAct, baseAllowPriv, baseBlocked := resolveProtocolAction(gr.profile, gr.profile.TCP)
+		baseAct, baseAllowPriv, baseBlocked := resolveProtocolAction(gr.profile, gr.profile.TCP, "")
 		if quicActive {
 			appendQUICPrivateRule(gr, quicAct, quicAllowPriv, quicBlocked, baseAllowPriv || baseBlocked)
 		}
@@ -1608,8 +1571,8 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 	appendSplitOrQUICPublicRules := func(gr gatewayRoute) {
 		quicActive, quicAct, _, quicBlocked := resolveQUICAction(gr.profile)
 		if gr.profile.IsSplit() {
-			tcpAct, _, tcpBlocked := resolveProtocolAction(gr.profile, gr.profile.TCP)
-			udpAct, _, udpBlocked := resolveProtocolAction(gr.profile, gr.profile.UDP)
+			tcpAct, _, tcpBlocked := resolveProtocolAction(gr.profile, gr.profile.TCP, "tcp")
+			udpAct, _, udpBlocked := resolveProtocolAction(gr.profile, gr.profile.UDP, "udp")
 			if (!tcpBlocked || !udpBlocked) && (config.IsRelayAliasTarget(gr.profile.TCP) || config.IsRelayAliasTarget(gr.profile.UDP) || (quicActive && !quicBlocked && gr.profile.UsesRelay())) {
 				appendBypassCountries(gr.inboundTag)
 			}
@@ -1632,7 +1595,7 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 			}, udpAct))
 			return
 		}
-		baseAct, _, baseBlocked := resolveProtocolAction(gr.profile, gr.profile.TCP)
+		baseAct, _, baseBlocked := resolveProtocolAction(gr.profile, gr.profile.TCP, "")
 		if !baseBlocked && (config.IsRelayAliasTarget(gr.profile.TCP) || (quicActive && !quicBlocked && gr.profile.UsesRelay())) {
 			appendBypassCountries(gr.inboundTag)
 		}
@@ -1676,7 +1639,7 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 				appendSplitOrQUICPrivateRules(gr)
 				continue
 			}
-			act, allowPriv, isBlocked := resolveProtocolAction(gr.profile, gr.profile.TCP)
+			act, allowPriv, isBlocked := resolveProtocolAction(gr.profile, gr.profile.TCP, "")
 			if allowPriv || isBlocked {
 				rules = append(rules, applyAction(map[string]interface{}{
 					"type":       "field",
@@ -1694,7 +1657,7 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 				appendSplitOrQUICPrivateRules(gr)
 				continue
 			}
-			act, allowPriv, isBlocked := resolveProtocolAction(gr.profile, gr.profile.TCP)
+			act, allowPriv, isBlocked := resolveProtocolAction(gr.profile, gr.profile.TCP, "")
 			if allowPriv || isBlocked {
 				if allowPriv {
 					appendBypassCountries(gr.inboundTag)
@@ -1758,7 +1721,7 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 				appendSplitOrQUICPublicRules(gr)
 				continue
 			}
-			act, _, isBlocked := resolveProtocolAction(gr.profile, gr.profile.TCP)
+			act, _, isBlocked := resolveProtocolAction(gr.profile, gr.profile.TCP, "")
 			if !isBlocked {
 				appendBypassCountries(gr.inboundTag)
 			}
@@ -1774,7 +1737,7 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 				appendSplitOrQUICPublicRules(gr)
 				continue
 			}
-			act, allowPriv, isBlocked := resolveProtocolAction(gr.profile, gr.profile.TCP)
+			act, allowPriv, isBlocked := resolveProtocolAction(gr.profile, gr.profile.TCP, "")
 			if !allowPriv && !isBlocked {
 				appendBypassCountries(gr.inboundTag)
 				rules = append(rules, applyAction(map[string]interface{}{
@@ -1805,9 +1768,16 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 	rules = append(rules, map[string]interface{}{"type": "field", "user": []string{"service-user"}, "outboundTag": "direct"})
 	rules = append(rules, map[string]interface{}{"type": "field", "network": "tcp,udp", "outboundTag": "direct"})
 
+	balancers := balancerReg.XrayBalancers()
 	routingCfg := map[string]interface{}{"domainStrategy": "IPIfNonMatch", "rules": rules}
 	if len(balancers) > 0 {
 		routingCfg["balancers"] = balancers
+		if isGateway && userCfg.Gateway.EffectiveFailoverMode() == config.FailoverModePassive {
+			xc["log"] = map[string]interface{}{
+				"loglevel": "info",
+				"access":   "none",
+			}
+		}
 	}
 	xc["routing"] = routingCfg
 	xc["stats"] = map[string]interface{}{}

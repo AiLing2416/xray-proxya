@@ -39,6 +39,7 @@ func Generate(gw *config.GatewayConfig) string {
 	b.WriteString("#    * <target> can be 'direct', 'block', or an active relay alias.\n")
 	b.WriteString("#    * <q> can be 'udp', 'tcp', 'block', 'direct', or an active relay alias.\n")
 	b.WriteString("#    * Global split defaults: set tcp_relay <t>, set udp_relay <u>, set quic <udp|tcp|block>\n")
+	b.WriteString("#    * Passive failover: set failover <passive|off>, set failover_probe_url <http(s)://url|off>\n")
 	b.WriteString("#\n")
 	b.WriteString("# 4. Port Forwarding & Internal DNS / Hosts:\n")
 	b.WriteString("#    forward <wan_port> -> <target>:<port> [proto=tcp|udp]\n")
@@ -136,6 +137,14 @@ func Generate(gw *config.GatewayConfig) string {
 	}
 	if gw.QUICPolicy != "" {
 		b.WriteString(fmt.Sprintf("set quic %s\n", gw.QUICPolicy))
+		hasGlobal = true
+	}
+	if gw.EffectiveFailoverMode() != config.FailoverModePassive {
+		b.WriteString(fmt.Sprintf("set failover %s\n", gw.EffectiveFailoverMode()))
+		hasGlobal = true
+	}
+	if probeURL := strings.TrimSpace(gw.FailoverProbeURL); probeURL != "" {
+		b.WriteString(fmt.Sprintf("set failover_probe_url %s\n", probeURL))
 		hasGlobal = true
 	}
 	if gw.TUNEnabled {

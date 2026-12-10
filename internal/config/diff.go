@@ -255,6 +255,12 @@ func DiffUserConfig(active, staging *UserConfig) []string {
 	if active.Gateway.EffectiveQUICPolicy() != staging.Gateway.EffectiveQUICPolicy() {
 		gwDiffs = append(gwDiffs, fmt.Sprintf("  ~ QUIC Policy: %s -> %s", active.Gateway.EffectiveQUICPolicy(), staging.Gateway.EffectiveQUICPolicy()))
 	}
+	if active.Gateway.EffectiveFailoverMode() != staging.Gateway.EffectiveFailoverMode() {
+		gwDiffs = append(gwDiffs, fmt.Sprintf("  ~ Failover Mode: %s -> %s", active.Gateway.EffectiveFailoverMode(), staging.Gateway.EffectiveFailoverMode()))
+	}
+	if active.Gateway.EffectiveFailoverProbeURL() != staging.Gateway.EffectiveFailoverProbeURL() {
+		gwDiffs = append(gwDiffs, fmt.Sprintf("  ~ Failover Probe URL: %s -> %s", active.Gateway.EffectiveFailoverProbeURL(), staging.Gateway.EffectiveFailoverProbeURL()))
+	}
 	if active.Gateway.LocalEnabled != staging.Gateway.LocalEnabled {
 		gwDiffs = append(gwDiffs, fmt.Sprintf("  ~ Local Proxy: %v -> %v", active.Gateway.LocalEnabled, staging.Gateway.LocalEnabled))
 	}

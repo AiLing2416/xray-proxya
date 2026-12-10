@@ -36,6 +36,8 @@ func matchSetKey(field, targetKey string) bool {
 			return "udp_relay"
 		case "quic", "quic_policy":
 			return "quic"
+		case "failover", "failover_mode":
+			return "failover"
 		case "local", "local_enabled":
 			return "local"
 		case "lan", "lan_enabled":

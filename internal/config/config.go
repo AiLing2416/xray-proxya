@@ -617,6 +617,10 @@ const (
 	QUICPolicyTCP    = "tcp"
 	QUICPolicyBlock  = "block"
 	QUICPolicyDirect = "direct"
+
+	FailoverModePassive     = "passive"
+	FailoverModeOff         = "off"
+	DefaultFailoverProbeURL = "https://www.gstatic.com/generate_204"
 )
 
 // GatewayRouteProfile describes the resolved effective targets for a gateway traffic path.
@@ -649,6 +653,8 @@ type GatewayConfig struct {
 	TCPRelay             string              `json:"tcp_relay,omitempty"`               // global TCP override (set tcp_relay <target>)
 	UDPRelay             string              `json:"udp_relay,omitempty"`               // global UDP override (set udp_relay <target>)
 	QUICPolicy           string              `json:"quic_policy,omitempty"`             // global QUIC policy on split paths ("udp", "tcp", "block")
+	FailoverMode         string              `json:"failover_mode,omitempty"`           // passive failover mode ("passive" default when empty, or "off")
+	FailoverProbeURL     string              `json:"failover_probe_url,omitempty"`      // optional custom HTTP/HTTPS probe URL for confirmation & recovery probes
 	LocalRelay              string            `json:"local_relay,omitempty"`               // dedicated primary target for local host traffic (local -> <target>)
 	LocalTCPRelay           string            `json:"local_tcp_relay,omitempty"`           // dedicated TCP override for local host traffic (local -> ... tcp=<target>)
 	LocalUDPRelay           string            `json:"local_udp_relay,omitempty"`           // dedicated UDP override for local host traffic (local -> ... udp=<target>)
@@ -1029,6 +1035,74 @@ func (g GatewayConfig) EffectiveQUICPolicy() string {
 	default:
 		return QUICPolicyUDP
 	}
+}
+
+// NormalizeFailoverMode validates and normalizes gateway failover mode ("passive" or "off").
+// Aliases "on"/"auto" normalize to "passive"; "none"/"disabled" normalize to "off".
+func NormalizeFailoverMode(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case FailoverModePassive, "on", "auto":
+		return FailoverModePassive, nil
+	case FailoverModeOff, "none", "disabled":
+		return FailoverModeOff, nil
+	default:
+		return "", fmt.Errorf("invalid failover mode %q: must be passive or off", raw)
+	}
+}
+
+// EffectiveFailoverMode returns the effective gateway failover mode ("passive" when unset).
+func (g GatewayConfig) EffectiveFailoverMode() string {
+	switch strings.ToLower(strings.TrimSpace(g.FailoverMode)) {
+	case FailoverModeOff, "none", "disabled":
+		return FailoverModeOff
+	default:
+		return FailoverModePassive
+	}
+}
+
+// NormalizeFailoverProbeURL validates and normalizes the optional gateway failover probe URL.
+// Empty values (including quoted ""/'') or "off"/"none"/"disabled" reset to default ("").
+// Non-empty values must be valid http:// or https:// URLs with a non-empty host.
+func NormalizeFailoverProbeURL(raw string) (string, error) {
+	v := strings.TrimSpace(raw)
+	if len(v) >= 2 && ((v[0] == '"' && v[len(v)-1] == '"') || (v[0] == '\'' && v[len(v)-1] == '\'')) {
+		v = strings.TrimSpace(v[1 : len(v)-1])
+	}
+	if v == "" || strings.EqualFold(v, "off") || strings.EqualFold(v, "none") || strings.EqualFold(v, "disabled") {
+		return "", nil
+	}
+	for _, r := range v {
+		if r <= 0x20 || r == 0x7f {
+			return "", fmt.Errorf("probe URL %q contains whitespace or control characters", raw)
+		}
+	}
+	u, err := url.Parse(v)
+	if err != nil {
+		return "", fmt.Errorf("invalid probe URL %q: %w", raw, err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", fmt.Errorf("invalid probe URL %q: scheme must be http or https", raw)
+	}
+	if u.Hostname() == "" {
+		return "", fmt.Errorf("invalid probe URL %q: host is required", raw)
+	}
+	if portStr := u.Port(); portStr != "" {
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port < 1 || port > 65535 {
+			return "", fmt.Errorf("invalid probe URL %q: port must be between 1 and 65535", raw)
+		}
+	}
+	u.Scheme = scheme
+	return u.String(), nil
+}
+
+// EffectiveFailoverProbeURL returns the configured failover probe URL, or DefaultFailoverProbeURL when unset.
+func (g GatewayConfig) EffectiveFailoverProbeURL() string {
+	if norm, err := NormalizeFailoverProbeURL(g.FailoverProbeURL); err == nil && norm != "" {
+		return norm
+	}
+	return DefaultFailoverProbeURL
 }
 
 // NormalizeRuleQUICPolicy trims and normalizes a rule-level QUIC policy value.
@@ -1968,13 +2042,36 @@ func ValidateGatewayPorts(userCfg *UserConfig) error {
 	return conflict
 }
 
+// ValidateGatewayFailover verifies that Gateway.FailoverMode and Gateway.FailoverProbeURL
+// are valid when configured.
+func ValidateGatewayFailover(userCfg *UserConfig) error {
+	if userCfg == nil {
+		return nil
+	}
+	gw := &userCfg.Gateway
+	if strings.TrimSpace(gw.FailoverMode) != "" {
+		if _, err := NormalizeFailoverMode(gw.FailoverMode); err != nil {
+			return fmt.Errorf("gateway %w", err)
+		}
+	}
+	if strings.TrimSpace(gw.FailoverProbeURL) != "" {
+		if _, err := NormalizeFailoverProbeURL(gw.FailoverProbeURL); err != nil {
+			return fmt.Errorf("gateway failover_probe_url: %w", err)
+		}
+	}
+	return nil
+}
+
 // ValidateGatewayRuleTargets verifies that every relay target referenced by the
 // gateway configuration (default RelayAlias/TCPRelay/UDPRelay, Local*, ZoneDefault*,
 // Rules, and DomainRules) still names an existing, enabled custom outbound, and
-// validates global QUIC policy and TCP/UDP split completeness.
+// validates global QUIC policy, failover settings, and TCP/UDP split completeness.
 func ValidateGatewayRuleTargets(userCfg *UserConfig) error {
 	if userCfg == nil {
 		return nil
+	}
+	if err := ValidateGatewayFailover(userCfg); err != nil {
+		return err
 	}
 	gw := &userCfg.Gateway
 	if strings.TrimSpace(gw.QUICPolicy) != "" {
@@ -3518,6 +3615,18 @@ func defaultGatewayConfLoader(staging bool, userCfg *UserConfig) (*GatewayConfig
 				gw.UDPRelay = NormalizeGatewayTarget(v)
 			case "quic", "quic_policy":
 				gw.QUICPolicy = strings.ToLower(strings.TrimSpace(v))
+			case "failover", "failover_mode":
+				if norm, err := NormalizeFailoverMode(v); err == nil {
+					gw.FailoverMode = norm
+				} else {
+					gw.FailoverMode = strings.ToLower(strings.TrimSpace(v))
+				}
+			case "failover_probe_url":
+				if norm, err := NormalizeFailoverProbeURL(v); err == nil {
+					gw.FailoverProbeURL = norm
+				} else {
+					gw.FailoverProbeURL = strings.TrimSpace(v)
+				}
 			case "local", "local_enabled":
 				vLow := strings.ToLower(v)
 				gw.LocalEnabled = (vLow == "true" || vLow == "1" || vLow == "yes" || vLow == "on")

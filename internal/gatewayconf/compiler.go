@@ -408,6 +408,18 @@ func Compile(ast *ConfigAST, opts ...CompileOption) (*config.GatewayConfig, erro
 				return nil, &CompileError{Line: s.Line, Msg: err.Error()}
 			}
 			gwConfig.QUICPolicy = norm
+		case "failover", "failover_mode":
+			norm, err := config.NormalizeFailoverMode(v)
+			if err != nil {
+				return nil, &CompileError{Line: s.Line, Msg: err.Error()}
+			}
+			gwConfig.FailoverMode = norm
+		case "failover_probe_url":
+			norm, err := config.NormalizeFailoverProbeURL(v)
+			if err != nil {
+				return nil, &CompileError{Line: s.Line, Msg: fmt.Sprintf("invalid failover_probe_url %q: %v", v, err)}
+			}
+			gwConfig.FailoverProbeURL = norm
 		case "local", "local_enabled":
 			b, err := parseBoolValue(v)
 			if err != nil {

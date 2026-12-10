@@ -359,6 +359,11 @@ func BuildImpact(activeCfg, stagingCfg *config.UserConfig) Impact {
 		}
 		mark("gateway.quic")
 	}
+	if activeCfg.Gateway.EffectiveFailoverMode() != stagingCfg.Gateway.EffectiveFailoverMode() ||
+		activeCfg.Gateway.EffectiveFailoverProbeURL() != stagingCfg.Gateway.EffectiveFailoverProbeURL() {
+		impact.XrayConfigChanged = true
+		mark("gateway.failover")
+	}
 	if !reflect.DeepEqual(activeCfg.Gateway.BypassCountries, stagingCfg.Gateway.BypassCountries) {
 		impact.XrayConfigChanged = true
 		impact.GatewayRuntimeChanged = true
