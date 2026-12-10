@@ -777,6 +777,53 @@ func TestBuildImpact_GatewaySplitProxy(t *testing.T) {
 	if !impZS.XrayConfigChanged || !impZS.GatewayRuntimeChanged {
 		t.Fatalf("ZoneDefaultUDPRelays change must set XrayConfigChanged and GatewayRuntimeChanged: %+v", impZS)
 	}
+
+	// Rule-level QUIC changes on local, zone, and client rules trigger both XrayConfigChanged and GatewayRuntimeChanged
+	stgLocalQUIC := makeBase()
+	stgLocalQUIC.Gateway.LocalQUICPolicy = config.QUICPolicyBlock
+	impLQ := BuildImpact(base, stgLocalQUIC)
+	if !impLQ.XrayConfigChanged || !impLQ.GatewayRuntimeChanged {
+		t.Fatalf("LocalQUICPolicy change must set XrayConfigChanged and GatewayRuntimeChanged: %+v", impLQ)
+	}
+
+	stgZoneQUIC := makeBase()
+	stgZoneQUIC.Gateway.ZoneDefaultQUICPolicies = map[string]string{"eth1": config.QUICPolicyBlock}
+	impZQ := BuildImpact(base, stgZoneQUIC)
+	if !impZQ.XrayConfigChanged || !impZQ.GatewayRuntimeChanged {
+		t.Fatalf("ZoneDefaultQUICPolicies change must set XrayConfigChanged and GatewayRuntimeChanged: %+v", impZQ)
+	}
+
+	stgRuleQUIC := makeBase()
+	stgRuleQUIC.Gateway.Rules = []config.GatewayRule{{MAC: "52:54:00:83:00:11", Target: "r1", QUICPolicy: config.QUICPolicyBlock}}
+	impRQ := BuildImpact(base, stgRuleQUIC)
+	if !impRQ.XrayConfigChanged || !impRQ.GatewayRuntimeChanged {
+		t.Fatalf("GatewayRule.QUICPolicy change must set XrayConfigChanged and GatewayRuntimeChanged: %+v", impRQ)
+	}
+
+	// Global QUICPolicy change that alters TProxy bindings (direct udp=block under quic=udp vs quic=tcp)
+	// must also trigger GatewayRuntimeChanged.
+	baseDirBlk := makeBase()
+	baseDirBlk.Gateway.RelayAlias = "direct"
+	baseDirBlk.Gateway.Rules = []config.GatewayRule{{MAC: "52:54:00:83:00:11", Target: "direct", UDPTarget: "block"}}
+	stgDirBlk := makeBase()
+	stgDirBlk.Gateway.RelayAlias = "direct"
+	stgDirBlk.Gateway.QUICPolicy = config.QUICPolicyTCP
+	stgDirBlk.Gateway.Rules = []config.GatewayRule{{MAC: "52:54:00:83:00:11", Target: "direct", UDPTarget: "block"}}
+	impDirBlk := BuildImpact(baseDirBlk, stgDirBlk)
+	if !impDirBlk.XrayConfigChanged || !impDirBlk.GatewayRuntimeChanged {
+		t.Fatalf("global QUICPolicy change altering TProxy bindings must set both XrayConfigChanged and GatewayRuntimeChanged: %+v", impDirBlk)
+	}
+
+	// Initial apply with LocalQUICPolicy / ZoneDefaultQUICPolicies sets GatewayRuntimeChanged
+	initCfg := &config.UserConfig{
+		Role: config.RoleGateway,
+		Gateway: config.GatewayConfig{
+			LocalQUICPolicy: config.QUICPolicyBlock,
+		},
+	}
+	if impInit := BuildImpact(nil, initCfg); !impInit.GatewayRuntimeChanged {
+		t.Fatalf("initial apply with LocalQUICPolicy must set GatewayRuntimeChanged: %+v", impInit)
+	}
 }
 
 

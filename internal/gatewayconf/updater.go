@@ -427,7 +427,8 @@ func ClearDomainRules(content string) string {
 func UpdateRule(content string, rule config.GatewayRule) string {
 	if strings.ContainsAny(rule.MAC, "\r\n") || strings.ContainsAny(rule.IP, "\r\n") ||
 		strings.ContainsAny(rule.Interface, "\r\n") || strings.ContainsAny(rule.Target, "\r\n") ||
-		strings.ContainsAny(rule.TCPTarget, "\r\n") || strings.ContainsAny(rule.UDPTarget, "\r\n") {
+		strings.ContainsAny(rule.TCPTarget, "\r\n") || strings.ContainsAny(rule.UDPTarget, "\r\n") ||
+		strings.ContainsAny(rule.QUICPolicy, "\r\n") {
 		return content
 	}
 	normRule, _ := config.ValidateGatewayRule(rule)
@@ -566,7 +567,7 @@ func formatGatewayRule(r config.GatewayRule) string {
 	if target == "" {
 		target = "direct"
 	}
-	protoSuffix := formatProtoSuffix(r.TCPTarget, r.UDPTarget)
+	protoSuffix := formatProtoSuffix(r.TCPTarget, r.UDPTarget, r.QUICPolicy)
 
 	criteriaCount := 0
 	if r.MAC != "" {

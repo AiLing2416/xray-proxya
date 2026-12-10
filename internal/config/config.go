@@ -592,12 +592,13 @@ func CleanGuestAlias(raw string) (string, error) {
 }
 
 type GatewayRule struct {
-	MAC       string `json:"mac,omitempty"`        // normalized lowercase MAC e.g. "52:54:00:83:00:11"
-	IP        string `json:"ip,omitempty"`         // normalized IP or CIDR e.g. "192.168.1.95" or "10.0.0.0/24"
-	Interface string `json:"interface,omitempty"`  // LAN interface e.g. "eth1"
-	Target    string `json:"target"`               // "direct", "block", or relay alias (primary/fallback target)
-	TCPTarget string `json:"tcp_target,omitempty"` // optional TCP override ("direct", "block", or relay alias)
-	UDPTarget string `json:"udp_target,omitempty"` // optional UDP override ("direct", "block", or relay alias)
+	MAC        string `json:"mac,omitempty"`         // normalized lowercase MAC e.g. "52:54:00:83:00:11"
+	IP         string `json:"ip,omitempty"`          // normalized IP or CIDR e.g. "192.168.1.95" or "10.0.0.0/24"
+	Interface  string `json:"interface,omitempty"`   // LAN interface e.g. "eth1"
+	Target     string `json:"target"`                // "direct", "block", or relay alias (primary/fallback target)
+	TCPTarget  string `json:"tcp_target,omitempty"`  // optional TCP override ("direct", "block", or relay alias)
+	UDPTarget  string `json:"udp_target,omitempty"`  // optional UDP override ("direct", "block", or relay alias)
+	QUICPolicy string `json:"quic_policy,omitempty"` // optional rule-level QUIC policy ("udp", "tcp", "block", "direct", or relay alias)
 }
 
 // GatewayDomainRule maps a destination domain pattern (matched via Xray sniffing
@@ -612,19 +613,22 @@ const (
 	DNSModeLocal     = "local"
 	DNSModeOff       = "off"
 
-	QUICPolicyUDP   = "udp"
-	QUICPolicyTCP   = "tcp"
-	QUICPolicyBlock = "block"
+	QUICPolicyUDP    = "udp"
+	QUICPolicyTCP    = "tcp"
+	QUICPolicyBlock  = "block"
+	QUICPolicyDirect = "direct"
 )
 
 // GatewayRouteProfile describes the resolved effective targets for a gateway traffic path.
 // Primary is the explicit primary/fallback target (used for non-overridden protocols and
 // failover fallbackTag). TCP and UDP are the effective targets for TCP and UDP traffic.
-// Each target is "", "direct", "block", or an enabled relay alias.
+// QUIC holds the explicit rule-level quic= override ("", "udp", "tcp", "block", "direct", or relay alias).
+// Each TCP/UDP target is "", "direct", "block", or an enabled relay alias.
 type GatewayRouteProfile struct {
 	Primary string `json:"primary,omitempty"`
 	TCP     string `json:"tcp,omitempty"`
 	UDP     string `json:"udp,omitempty"`
+	QUIC    string `json:"quic,omitempty"`
 }
 
 // GatewayTProxyBinding binds a distinct proxy-using GatewayRouteProfile to a TProxy port.
@@ -645,12 +649,14 @@ type GatewayConfig struct {
 	TCPRelay             string              `json:"tcp_relay,omitempty"`               // global TCP override (set tcp_relay <target>)
 	UDPRelay             string              `json:"udp_relay,omitempty"`               // global UDP override (set udp_relay <target>)
 	QUICPolicy           string              `json:"quic_policy,omitempty"`             // global QUIC policy on split paths ("udp", "tcp", "block")
-	LocalRelay           string              `json:"local_relay,omitempty"`             // dedicated primary target for local host traffic (local -> <target>)
-	LocalTCPRelay        string              `json:"local_tcp_relay,omitempty"`         // dedicated TCP override for local host traffic (local -> ... tcp=<target>)
-	LocalUDPRelay        string              `json:"local_udp_relay,omitempty"`         // dedicated UDP override for local host traffic (local -> ... udp=<target>)
-	ZoneDefaultRelays    map[string]string   `json:"zone_default_relays,omitempty"`     // per-interface default primary target from zone rules
-	ZoneDefaultTCPRelays map[string]string   `json:"zone_default_tcp_relays,omitempty"` // per-interface TCP override from zone rules
-	ZoneDefaultUDPRelays map[string]string   `json:"zone_default_udp_relays,omitempty"` // per-interface UDP override from zone rules
+	LocalRelay              string            `json:"local_relay,omitempty"`               // dedicated primary target for local host traffic (local -> <target>)
+	LocalTCPRelay           string            `json:"local_tcp_relay,omitempty"`           // dedicated TCP override for local host traffic (local -> ... tcp=<target>)
+	LocalUDPRelay           string            `json:"local_udp_relay,omitempty"`           // dedicated UDP override for local host traffic (local -> ... udp=<target>)
+	LocalQUICPolicy         string            `json:"local_quic_policy,omitempty"`         // dedicated QUIC override for local host traffic (local -> ... quic=<value>)
+	ZoneDefaultRelays       map[string]string `json:"zone_default_relays,omitempty"`       // per-interface default primary target from zone rules
+	ZoneDefaultTCPRelays    map[string]string `json:"zone_default_tcp_relays,omitempty"`   // per-interface TCP override from zone rules
+	ZoneDefaultUDPRelays    map[string]string `json:"zone_default_udp_relays,omitempty"`   // per-interface UDP override from zone rules
+	ZoneDefaultQUICPolicies map[string]string `json:"zone_default_quic_policies,omitempty"` // per-interface QUIC override from zone rules
 	LANInterface         string              `json:"lan_interface"`
 	LANInterfaces        []string            `json:"lan_interfaces,omitempty"`
 	WANInterface         string              `json:"wan_interface,omitempty"`
@@ -1025,12 +1031,60 @@ func (g GatewayConfig) EffectiveQUICPolicy() string {
 	}
 }
 
-// ResolveGatewayRouteProfile computes a normalized GatewayRouteProfile from a primary target
-// and optional TCP/UDP overrides. Unset overrides fall back to primary.
-func ResolveGatewayRouteProfile(primary, tcpOverride, udpOverride string) GatewayRouteProfile {
+// NormalizeRuleQUICPolicy trims and normalizes a rule-level QUIC policy value.
+// Reserved keywords ("udp", "tcp", "block", "direct") are normalized to lowercase;
+// custom relay aliases preserve their original case.
+func NormalizeRuleQUICPolicy(raw string) string {
+	t := strings.TrimSpace(raw)
+	switch strings.ToLower(t) {
+	case "":
+		return ""
+	case QUICPolicyUDP:
+		return QUICPolicyUDP
+	case QUICPolicyTCP:
+		return QUICPolicyTCP
+	case QUICPolicyBlock:
+		return QUICPolicyBlock
+	case QUICPolicyDirect:
+		return QUICPolicyDirect
+	default:
+		return t
+	}
+}
+
+// ValidateRuleQUICPolicy validates and normalizes a rule-level QUIC policy value.
+// An empty value is allowed (meaning inherit global policy / no explicit override).
+func ValidateRuleQUICPolicy(raw string) (string, error) {
+	q := NormalizeRuleQUICPolicy(raw)
+	if q == "" {
+		return "", nil
+	}
+	for _, r := range q {
+		if r <= 0x20 || r == 0x7f {
+			return "", fmt.Errorf("invalid rule quic policy %q: contains whitespace or control characters", raw)
+		}
+	}
+	return q, nil
+}
+
+// IsRelayAliasQUICTarget reports whether a rule-level QUIC policy value names a custom relay alias
+// (i.e. non-empty and not one of the built-in keywords "udp", "tcp", "block", "direct").
+func IsRelayAliasQUICTarget(policy string) bool {
+	q := NormalizeRuleQUICPolicy(policy)
+	return q != "" &&
+		q != QUICPolicyUDP &&
+		q != QUICPolicyTCP &&
+		q != QUICPolicyBlock &&
+		q != QUICPolicyDirect
+}
+
+// ResolveGatewayRouteProfileWithQUIC computes a normalized GatewayRouteProfile from a primary target
+// and optional TCP/UDP/QUIC overrides. Unset TCP/UDP overrides fall back to primary.
+func ResolveGatewayRouteProfileWithQUIC(primary, tcpOverride, udpOverride, quicOverride string) GatewayRouteProfile {
 	p := NormalizeGatewayTarget(primary)
 	t := NormalizeGatewayTarget(tcpOverride)
 	u := NormalizeGatewayTarget(udpOverride)
+	q := NormalizeRuleQUICPolicy(quicOverride)
 	if t == "" {
 		t = p
 	}
@@ -1041,7 +1095,14 @@ func ResolveGatewayRouteProfile(primary, tcpOverride, udpOverride string) Gatewa
 		Primary: p,
 		TCP:     t,
 		UDP:     u,
+		QUIC:    q,
 	}
+}
+
+// ResolveGatewayRouteProfile computes a normalized GatewayRouteProfile from a primary target
+// and optional TCP/UDP overrides. Unset overrides fall back to primary.
+func ResolveGatewayRouteProfile(primary, tcpOverride, udpOverride string) GatewayRouteProfile {
+	return ResolveGatewayRouteProfileWithQUIC(primary, tcpOverride, udpOverride, "")
 }
 
 // IsSplit reports whether effective TCP and UDP targets differ.
@@ -1049,14 +1110,27 @@ func (p GatewayRouteProfile) IsSplit() bool {
 	return p.TCP != p.UDP
 }
 
-// UsesRelay reports whether at least one of effective TCP or UDP targets names a proxy relay alias.
+// UsesRelay reports whether effective TCP, UDP, or explicit rule-level QUIC target names a proxy relay alias
+// on a non-pure-block profile.
 func (p GatewayRouteProfile) UsesRelay() bool {
-	return IsRelayAliasTarget(p.TCP) || IsRelayAliasTarget(p.UDP)
+	if p.IsPureBlock() {
+		return false
+	}
+	return IsRelayAliasTarget(p.TCP) || IsRelayAliasTarget(p.UDP) || IsRelayAliasQUICTarget(p.QUIC)
 }
 
-// IsPureDirect reports whether both effective TCP and UDP targets are "direct".
+// IsPureDirect reports whether TCP, UDP, and any explicit QUIC override all resolve to "direct"
+// (no proxy relay, no block, and no non-direct QUIC override).
 func (p GatewayRouteProfile) IsPureDirect() bool {
-	return p.TCP == "direct" && p.UDP == "direct"
+	if p.TCP != "direct" || p.UDP != "direct" {
+		return false
+	}
+	switch NormalizeRuleQUICPolicy(p.QUIC) {
+	case "", QUICPolicyUDP, QUICPolicyTCP, QUICPolicyDirect:
+		return true
+	default:
+		return false
+	}
 }
 
 // IsPureBlock reports whether both effective TCP and UDP targets are "block".
@@ -1064,37 +1138,114 @@ func (p GatewayRouteProfile) IsPureBlock() bool {
 	return p.TCP == "block" && p.UDP == "block"
 }
 
-// IsEmpty reports whether no target is configured at all.
+// IsEmpty reports whether no target or QUIC policy is configured at all.
 func (p GatewayRouteProfile) IsEmpty() bool {
-	return p.Primary == "" && p.TCP == "" && p.UDP == ""
+	return p.Primary == "" && p.TCP == "" && p.UDP == "" && NormalizeRuleQUICPolicy(p.QUIC) == ""
 }
 
-// RelayAliases returns the distinct relay aliases referenced by Primary, TCP, and UDP in deterministic order.
+// EffectiveQUICAction resolves the effective QUIC override action for this profile given the
+// global QUIC policy ("udp", "tcp", or "block").
+// Returns:
+//   - "" or "udp": no-op (QUIC follows this profile's UDP target)
+//   - "tcp": route QUIC via this profile's effective TCP target (only when TCP != UDP)
+//   - "block": block QUIC via Xray sniffing
+//   - "direct": route QUIC direct via Xray sniffing
+//   - "<relay_alias>": route QUIC via the named relay alias via Xray sniffing
+func (p GatewayRouteProfile) EffectiveQUICAction(globalPolicy string) string {
+	if p.IsEmpty() || p.IsPureBlock() {
+		return ""
+	}
+	if q := NormalizeRuleQUICPolicy(p.QUIC); q != "" {
+		if q == QUICPolicyUDP {
+			return QUICPolicyUDP
+		}
+		if q == QUICPolicyTCP && !p.IsSplit() {
+			return ""
+		}
+		return q
+	}
+	if p.IsSplit() {
+		switch strings.ToLower(strings.TrimSpace(globalPolicy)) {
+		case QUICPolicyTCP:
+			return QUICPolicyTCP
+		case QUICPolicyBlock:
+			return QUICPolicyBlock
+		}
+	}
+	return ""
+}
+
+// ResolvedQUICTarget returns the concrete routing target ("direct", "block", or relay alias)
+// when this profile has an active QUIC override, or "" when QUIC follows UDP without override.
+func (p GatewayRouteProfile) ResolvedQUICTarget(globalPolicy string) string {
+	action := p.EffectiveQUICAction(globalPolicy)
+	switch action {
+	case "", QUICPolicyUDP:
+		return ""
+	case QUICPolicyTCP:
+		return p.TCP
+	default:
+		return action
+	}
+}
+
+// NeedsQUICSniffing reports whether this profile requires Xray QUIC protocol sniffing
+// to route QUIC differently from its effective UDP target.
+func (p GatewayRouteProfile) NeedsQUICSniffing(globalPolicy string) bool {
+	if p.IsEmpty() || p.IsPureBlock() {
+		return false
+	}
+	target := p.ResolvedQUICTarget(globalPolicy)
+	if target == "" {
+		return false
+	}
+	return target != p.UDP
+}
+
+// NeedsTProxy reports whether traffic matching this profile must be intercepted through Xray TProxy
+// (either because it uses a proxy relay or because an effective QUIC override requires Xray sniffing
+// on a non-block profile).
+func (p GatewayRouteProfile) NeedsTProxy(globalPolicy string) bool {
+	if p.IsEmpty() || p.IsPureBlock() {
+		return false
+	}
+	return p.UsesRelay() || p.NeedsQUICSniffing(globalPolicy)
+}
+
+// RelayAliases returns the distinct relay aliases referenced by Primary, TCP, UDP, and QUIC in deterministic order.
 func (p GatewayRouteProfile) RelayAliases() []string {
 	var res []string
-	seen := make(map[string]bool, 3)
+	seen := make(map[string]bool, 4)
 	for _, t := range []string{p.Primary, p.TCP, p.UDP} {
 		if IsRelayAliasTarget(t) && !seen[t] {
 			seen[t] = true
 			res = append(res, t)
 		}
 	}
+	if q := NormalizeRuleQUICPolicy(p.QUIC); IsRelayAliasQUICTarget(q) && !seen[q] {
+		seen[q] = true
+		res = append(res, q)
+	}
 	return res
 }
 
 // ProfileKey returns a canonical key uniquely identifying this routing profile.
-// For backward compatibility, a non-split single-relay profile whose Primary is either empty
-// or equal to the relay alias returns the relay alias itself.
+// For backward compatibility, when QUIC is empty and this is a non-split single-relay profile
+// whose Primary is either empty or equal to the relay alias, it returns the relay alias itself.
 func (p GatewayRouteProfile) ProfileKey() string {
-	if IsRelayAliasTarget(p.TCP) && p.TCP == p.UDP && (p.Primary == "" || p.Primary == p.TCP) {
-		return p.TCP
+	q := NormalizeRuleQUICPolicy(p.QUIC)
+	if q == "" {
+		if IsRelayAliasTarget(p.TCP) && p.TCP == p.UDP && (p.Primary == "" || p.Primary == p.TCP) {
+			return p.TCP
+		}
+		return fmt.Sprintf("p:%s|t:%s|u:%s", p.Primary, p.TCP, p.UDP)
 	}
-	return fmt.Sprintf("p:%s|t:%s|u:%s", p.Primary, p.TCP, p.UDP)
+	return fmt.Sprintf("p:%s|t:%s|u:%s|q:%s", p.Primary, p.TCP, p.UDP, q)
 }
 
 // EffectiveProfile returns the resolved routing profile for a GatewayRule.
 func (r GatewayRule) EffectiveProfile() GatewayRouteProfile {
-	return ResolveGatewayRouteProfile(r.Target, r.TCPTarget, r.UDPTarget)
+	return ResolveGatewayRouteProfileWithQUIC(r.Target, r.TCPTarget, r.UDPTarget, r.QUICPolicy)
 }
 
 // EffectiveDefaultProfile returns the resolved global default routing profile.
@@ -1102,11 +1253,12 @@ func (g GatewayConfig) EffectiveDefaultProfile() GatewayRouteProfile {
 	return ResolveGatewayRouteProfile(g.RelayAlias, g.TCPRelay, g.UDPRelay)
 }
 
-// HasExplicitLocalProfile reports whether any explicit local routing target or protocol override is set.
+// HasExplicitLocalProfile reports whether any explicit local routing target, protocol override, or QUIC policy is set.
 func (g GatewayConfig) HasExplicitLocalProfile() bool {
 	return strings.TrimSpace(g.LocalRelay) != "" ||
 		strings.TrimSpace(g.LocalTCPRelay) != "" ||
-		strings.TrimSpace(g.LocalUDPRelay) != ""
+		strings.TrimSpace(g.LocalUDPRelay) != "" ||
+		strings.TrimSpace(g.LocalQUICPolicy) != ""
 }
 
 // EffectiveLocalProfile returns the resolved routing profile for local host traffic.
@@ -1115,7 +1267,7 @@ func (g GatewayConfig) HasExplicitLocalProfile() bool {
 // or returns an empty profile if LocalEnabled is false.
 func (g GatewayConfig) EffectiveLocalProfile() GatewayRouteProfile {
 	if g.HasExplicitLocalProfile() {
-		return ResolveGatewayRouteProfile(g.LocalRelay, g.LocalTCPRelay, g.LocalUDPRelay)
+		return ResolveGatewayRouteProfileWithQUIC(g.LocalRelay, g.LocalTCPRelay, g.LocalUDPRelay, g.LocalQUICPolicy)
 	}
 	if !g.LocalEnabled {
 		return GatewayRouteProfile{}
@@ -1123,7 +1275,7 @@ func (g GatewayConfig) EffectiveLocalProfile() GatewayRouteProfile {
 	return g.EffectiveDefaultProfile()
 }
 
-// HasExplicitZoneDefault reports whether iface has an explicit zone default target or protocol override.
+// HasExplicitZoneDefault reports whether iface has an explicit zone default target, protocol override, or QUIC policy.
 func (g GatewayConfig) HasExplicitZoneDefault(iface string) bool {
 	iface = strings.TrimSpace(iface)
 	if iface == "" {
@@ -1138,6 +1290,9 @@ func (g GatewayConfig) HasExplicitZoneDefault(iface string) bool {
 	if strings.TrimSpace(g.ZoneDefaultUDPRelays[iface]) != "" {
 		return true
 	}
+	if strings.TrimSpace(g.ZoneDefaultQUICPolicies[iface]) != "" {
+		return true
+	}
 	return false
 }
 
@@ -1147,10 +1302,11 @@ func (g GatewayConfig) HasExplicitZoneDefault(iface string) bool {
 func (g GatewayConfig) EffectiveZoneDefaultProfile(iface string) GatewayRouteProfile {
 	iface = strings.TrimSpace(iface)
 	if iface != "" && g.HasExplicitZoneDefault(iface) {
-		return ResolveGatewayRouteProfile(
+		return ResolveGatewayRouteProfileWithQUIC(
 			g.ZoneDefaultRelays[iface],
 			g.ZoneDefaultTCPRelays[iface],
 			g.ZoneDefaultUDPRelays[iface],
+			g.ZoneDefaultQUICPolicies[iface],
 		)
 	}
 	return g.EffectiveDefaultProfile()
@@ -1163,10 +1319,11 @@ func (g GatewayConfig) EffectiveProfileForInterface(iface string) GatewayRoutePr
 	iface = strings.TrimSpace(iface)
 	if iface != "" {
 		if g.HasExplicitZoneDefault(iface) {
-			return ResolveGatewayRouteProfile(
+			return ResolveGatewayRouteProfileWithQUIC(
 				g.ZoneDefaultRelays[iface],
 				g.ZoneDefaultTCPRelays[iface],
 				g.ZoneDefaultUDPRelays[iface],
+				g.ZoneDefaultQUICPolicies[iface],
 			)
 		}
 		for _, rule := range g.Rules {
@@ -1189,6 +1346,9 @@ func (g GatewayConfig) sortedZoneDefaultInterfaces() []string {
 		ifaceSet[iface] = true
 	}
 	for iface := range g.ZoneDefaultUDPRelays {
+		ifaceSet[iface] = true
+	}
+	for iface := range g.ZoneDefaultQUICPolicies {
 		ifaceSet[iface] = true
 	}
 	if len(ifaceSet) == 0 {
@@ -1224,6 +1384,29 @@ func (g GatewayConfig) HasAnySplitProfile() bool {
 	return false
 }
 
+// NeedsQUICSniffing reports whether any active gateway path (global default, local, zone default, or rule)
+// requires Xray QUIC protocol sniffing.
+func (g GatewayConfig) NeedsQUICSniffing() bool {
+	globalPolicy := g.EffectiveQUICPolicy()
+	if g.EffectiveDefaultProfile().NeedsQUICSniffing(globalPolicy) {
+		return true
+	}
+	if (g.LocalEnabled || g.HasExplicitLocalProfile()) && g.EffectiveLocalProfile().NeedsQUICSniffing(globalPolicy) {
+		return true
+	}
+	for _, iface := range g.sortedZoneDefaultInterfaces() {
+		if g.EffectiveZoneDefaultProfile(iface).NeedsQUICSniffing(globalPolicy) {
+			return true
+		}
+	}
+	for _, rule := range g.Rules {
+		if rule.EffectiveProfile().NeedsQUICSniffing(globalPolicy) {
+			return true
+		}
+	}
+	return false
+}
+
 // EffectiveRelayForInterface returns the effective proxy relay alias for traffic
 // arriving on iface: first checking ZoneDefault*, then interface-level
 // rules (Interface == iface, MAC == "", IP == ""), and finally falling back to
@@ -1239,6 +1422,9 @@ func (g GatewayConfig) EffectiveRelayForInterface(iface string) string {
 			if IsRelayAliasTarget(zp.UDP) {
 				return zp.UDP
 			}
+			if IsRelayAliasQUICTarget(zp.QUIC) {
+				return zp.QUIC
+			}
 		}
 		for _, rule := range g.Rules {
 			if strings.TrimSpace(rule.Interface) == iface &&
@@ -1250,6 +1436,9 @@ func (g GatewayConfig) EffectiveRelayForInterface(iface string) string {
 				}
 				if IsRelayAliasTarget(rp.UDP) {
 					return rp.UDP
+				}
+				if IsRelayAliasQUICTarget(rp.QUIC) {
+					return rp.QUIC
 				}
 			}
 		}
@@ -1279,6 +1468,9 @@ func (g GatewayConfig) EffectiveLocalRelay() string {
 	}
 	if IsRelayAliasTarget(p.UDP) {
 		return p.UDP
+	}
+	if IsRelayAliasQUICTarget(p.QUIC) {
+		return p.QUIC
 	}
 	return ""
 }
@@ -1415,6 +1607,11 @@ func ValidateGatewayRule(rule GatewayRule) (GatewayRule, error) {
 	norm.Target = target
 	norm.TCPTarget = NormalizeGatewayTarget(rule.TCPTarget)
 	norm.UDPTarget = NormalizeGatewayTarget(rule.UDPTarget)
+	quicNorm, err := ValidateRuleQUICPolicy(rule.QUICPolicy)
+	if err != nil {
+		return rule, err
+	}
+	norm.QUICPolicy = quicNorm
 	return norm, nil
 }
 
@@ -1819,6 +2016,15 @@ func ValidateGatewayRuleTargets(userCfg *UserConfig) error {
 			return fmt.Errorf("gateway local udp relay %q does not exist or is disabled; update local rule or enable the outbound first", localUDP)
 		}
 	}
+	if strings.TrimSpace(gw.LocalQUICPolicy) != "" {
+		localQUIC, err := ValidateRuleQUICPolicy(gw.LocalQUICPolicy)
+		if err != nil {
+			return fmt.Errorf("gateway local %w", err)
+		}
+		if IsRelayAliasQUICTarget(localQUIC) && !GatewayRelayActive(userCfg, localQUIC) {
+			return fmt.Errorf("gateway local quic relay %q does not exist or is disabled; update local rule or enable the outbound first", localQUIC)
+		}
+	}
 	if gw.LocalEnabled && gw.EffectiveLocalProfile().TCP == "block" {
 		return fmt.Errorf("gateway local rule cannot resolve TCP target to 'block'")
 	}
@@ -1838,6 +2044,15 @@ func ValidateGatewayRuleTargets(userCfg *UserConfig) error {
 				return fmt.Errorf("gateway zone %q udp relay %q does not exist or is disabled; update zone rule or enable the outbound first", iface, zu)
 			}
 		}
+		if rawZQ := strings.TrimSpace(gw.ZoneDefaultQUICPolicies[iface]); rawZQ != "" {
+			zq, err := ValidateRuleQUICPolicy(rawZQ)
+			if err != nil {
+				return fmt.Errorf("gateway zone %q %w", iface, err)
+			}
+			if IsRelayAliasQUICTarget(zq) && !GatewayRelayActive(userCfg, zq) {
+				return fmt.Errorf("gateway zone %q quic relay %q does not exist or is disabled; update zone rule or enable the outbound first", iface, zq)
+			}
+		}
 	}
 	for _, rule := range gw.Rules {
 		for _, target := range []string{rule.Target, rule.TCPTarget, rule.UDPTarget} {
@@ -1847,6 +2062,15 @@ func ValidateGatewayRuleTargets(userCfg *UserConfig) error {
 			}
 			if !GatewayRelayActive(userCfg, t) {
 				return fmt.Errorf("gateway rule (MAC=%q, IP=%q, Interface=%q) targets relay %q which does not exist or is disabled; delete or update the rule first", rule.MAC, rule.IP, rule.Interface, t)
+			}
+		}
+		if strings.TrimSpace(rule.QUICPolicy) != "" {
+			rq, err := ValidateRuleQUICPolicy(rule.QUICPolicy)
+			if err != nil {
+				return fmt.Errorf("gateway rule (MAC=%q, IP=%q, Interface=%q) %w", rule.MAC, rule.IP, rule.Interface, err)
+			}
+			if IsRelayAliasQUICTarget(rq) && !GatewayRelayActive(userCfg, rq) {
+				return fmt.Errorf("gateway rule (MAC=%q, IP=%q, Interface=%q) quic targets relay %q which does not exist or is disabled; delete or update the rule first", rule.MAC, rule.IP, rule.Interface, rq)
 			}
 		}
 	}
@@ -1876,19 +2100,21 @@ func GatewayRelayActive(userCfg *UserConfig, alias string) bool {
 }
 
 // GatewayTProxyBindings returns the deduplicated, deterministically ordered list of
-// proxy-using GatewayRouteProfiles and their allocated TProxy listener ports.
-// The global default profile (if it uses a proxy relay) owns basePort (IsBase: true).
-// Otherwise, the first proxy-using profile from local, sorted zone defaults, or Gateway.Rules
+// GatewayRouteProfiles that require Xray TProxy interception (relay-using or QUIC-sniffing)
+// and their allocated TProxy listener ports.
+// The global default profile (if it needs TProxy) owns basePort (IsBase: true).
+// Otherwise, the first TProxy-needing profile from local, sorted zone defaults, or Gateway.Rules
 // owns basePort, and each subsequent distinct profile receives basePort + idx.
 func GatewayTProxyBindings(userCfg *UserConfig) []GatewayTProxyBinding {
 	if userCfg == nil {
 		return nil
 	}
 	basePort := userCfg.Gateway.EffectiveTProxyPort()
+	globalQUIC := userCfg.Gateway.EffectiveQUICPolicy()
 	var bindings []GatewayTProxyBinding
 	seen := make(map[string]bool)
 	addProfile := func(p GatewayRouteProfile) {
-		if !p.UsesRelay() {
+		if !p.NeedsTProxy(globalQUIC) {
 			return
 		}
 		key := p.ProfileKey()

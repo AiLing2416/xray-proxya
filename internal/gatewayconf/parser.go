@@ -620,6 +620,8 @@ func parseRule(line string, lineNum int, ast *ConfigAST) error {
 			kLower := strings.ToLower(k)
 			if kLower == "tcp" || kLower == "udp" {
 				v = config.NormalizeGatewayTarget(v)
+			} else if kLower == "quic" {
+				v = config.NormalizeRuleQUICPolicy(v)
 			}
 			options = append(options, RuleOption{Key: k, Value: v})
 			switch kLower {
@@ -643,6 +645,9 @@ func parseRule(line string, lineNum int, ast *ConfigAST) error {
 		} else {
 			if strings.EqualFold(optToken, "tcp") || strings.EqualFold(optToken, "udp") {
 				return &ParseError{Line: lineNum, Msg: fmt.Sprintf("option %q requires a target value, e.g. '%s=<target>'", optToken, strings.ToLower(optToken))}
+			}
+			if strings.EqualFold(optToken, "quic") {
+				return &ParseError{Line: lineNum, Msg: "option \"quic\" requires a value, e.g. 'quic=block' or 'quic=udp'"}
 			}
 			options = append(options, RuleOption{Key: optToken, Value: "true"})
 		}
@@ -833,6 +838,10 @@ func parseDomainRule(line string, lineNum int, ast *ConfigAST) error {
 				v := strings.TrimSpace(parts[1])
 				if k == "tcp" || k == "udp" {
 					options = append(options, RuleOption{Key: k, Value: config.NormalizeGatewayTarget(v)})
+					continue
+				}
+				if k == "quic" {
+					options = append(options, RuleOption{Key: k, Value: config.NormalizeRuleQUICPolicy(v)})
 					continue
 				}
 			}

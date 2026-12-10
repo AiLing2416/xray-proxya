@@ -373,9 +373,282 @@ func TestGatewayRule_ValidateAndJSONBackwardCompat(t *testing.T) {
 		t.Fatalf("marshal failed: %v", err)
 	}
 	outStr := string(out)
-	for _, omitted := range []string{"tcp_relay", "udp_relay", "quic_policy", "local_tcp_relay", "local_udp_relay", "tcp_target", "udp_target"} {
+	for _, omitted := range []string{"tcp_relay", "udp_relay", "quic_policy", "local_tcp_relay", "local_udp_relay", "local_quic_policy", "zone_default_quic_policies", "tcp_target", "udp_target"} {
 		if strings.Contains(outStr, omitted) {
 			t.Errorf("expected %q omitted in JSON for legacy config, got: %s", omitted, outStr)
 		}
+	}
+}
+
+func TestGatewayRouteProfile_RuleLevelQUIC(t *testing.T) {
+	// Normalization preserves relay alias case while lowercasing built-in keywords
+	if got := NormalizeRuleQUICPolicy(" BLOCK "); got != QUICPolicyBlock {
+		t.Fatalf("NormalizeRuleQUICPolicy(BLOCK) = %q, want block", got)
+	}
+	if got := NormalizeRuleQUICPolicy("DIRECT"); got != QUICPolicyDirect {
+		t.Fatalf("NormalizeRuleQUICPolicy(DIRECT) = %q, want direct", got)
+	}
+	if got := NormalizeRuleQUICPolicy("UDP"); got != QUICPolicyUDP {
+		t.Fatalf("NormalizeRuleQUICPolicy(UDP) = %q, want udp", got)
+	}
+	if got := NormalizeRuleQUICPolicy("TCP"); got != QUICPolicyTCP {
+		t.Fatalf("NormalizeRuleQUICPolicy(TCP) = %q, want tcp", got)
+	}
+	if got := NormalizeRuleQUICPolicy("HK-Relay1"); got != "HK-Relay1" {
+		t.Fatalf("NormalizeRuleQUICPolicy(HK-Relay1) = %q, want HK-Relay1", got)
+	}
+	if !IsRelayAliasQUICTarget("HK-Relay1") || IsRelayAliasQUICTarget("block") || IsRelayAliasQUICTarget("direct") || IsRelayAliasQUICTarget("udp") || IsRelayAliasQUICTarget("tcp") || IsRelayAliasQUICTarget("") {
+		t.Fatalf("unexpected IsRelayAliasQUICTarget classification")
+	}
+
+	// 1. Non-split relay with explicit quic=block
+	pNonSplitBlock := ResolveGatewayRouteProfileWithQUIC("r1", "", "", "block")
+	if pNonSplitBlock.IsSplit() || !pNonSplitBlock.UsesRelay() || pNonSplitBlock.IsPureDirect() || pNonSplitBlock.IsPureBlock() {
+		t.Fatalf("unexpected predicates for %+v", pNonSplitBlock)
+	}
+	if got := pNonSplitBlock.EffectiveQUICAction(QUICPolicyUDP); got != QUICPolicyBlock {
+		t.Fatalf("EffectiveQUICAction = %q, want block", got)
+	}
+	if !pNonSplitBlock.NeedsQUICSniffing(QUICPolicyUDP) || !pNonSplitBlock.NeedsTProxy(QUICPolicyUDP) {
+		t.Fatalf("expected NeedsQUICSniffing=true and NeedsTProxy=true for %+v", pNonSplitBlock)
+	}
+	if got := pNonSplitBlock.ProfileKey(); got != "p:r1|t:r1|u:r1|q:block" {
+		t.Fatalf("ProfileKey = %q, want p:r1|t:r1|u:r1|q:block", got)
+	}
+
+	// 2. Non-split direct with explicit quic=block (no relay, but MUST need TProxy & QUIC sniffing!)
+	pDirectBlock := ResolveGatewayRouteProfileWithQUIC("direct", "", "", "block")
+	if pDirectBlock.UsesRelay() || pDirectBlock.IsPureDirect() || pDirectBlock.IsPureBlock() {
+		t.Fatalf("unexpected predicates for %+v", pDirectBlock)
+	}
+	if got := pDirectBlock.EffectiveQUICAction(QUICPolicyUDP); got != QUICPolicyBlock {
+		t.Fatalf("EffectiveQUICAction = %q, want block", got)
+	}
+	if !pDirectBlock.NeedsQUICSniffing(QUICPolicyUDP) || !pDirectBlock.NeedsTProxy(QUICPolicyUDP) {
+		t.Fatalf("direct quic=block must require QUIC sniffing and TProxy")
+	}
+	if got := pDirectBlock.ProfileKey(); got != "p:direct|t:direct|u:direct|q:block" {
+		t.Fatalf("ProfileKey = %q, want p:direct|t:direct|u:direct|q:block", got)
+	}
+
+	// 3. Non-split direct with explicit quic=<relay> (uses relay AND needs TProxy & sniffing)
+	pDirectRelay := ResolveGatewayRouteProfileWithQUIC("direct", "", "", "r2")
+	if !pDirectRelay.UsesRelay() || pDirectRelay.IsPureDirect() {
+		t.Fatalf("direct quic=r2 must report UsesRelay=true and IsPureDirect=false: %+v", pDirectRelay)
+	}
+	if !reflect.DeepEqual(pDirectRelay.RelayAliases(), []string{"r2"}) {
+		t.Fatalf("RelayAliases = %v, want [r2]", pDirectRelay.RelayAliases())
+	}
+	if !pDirectRelay.NeedsQUICSniffing(QUICPolicyUDP) || !pDirectRelay.NeedsTProxy(QUICPolicyUDP) {
+		t.Fatalf("direct quic=r2 must require QUIC sniffing and TProxy")
+	}
+
+	// 4. Non-split direct with redundant quic=direct (still pure direct, no TProxy/sniffing needed)
+	pDirectDirect := ResolveGatewayRouteProfileWithQUIC("direct", "", "", "direct")
+	if !pDirectDirect.IsPureDirect() || pDirectDirect.UsesRelay() || pDirectDirect.NeedsQUICSniffing(QUICPolicyUDP) || pDirectDirect.NeedsTProxy(QUICPolicyUDP) {
+		t.Fatalf("direct quic=direct must stay pure direct without TProxy/sniffing: %+v", pDirectDirect)
+	}
+
+	// 5. Split profile with explicit quic=udp overrides global set quic block!
+	pSplitOptOut := ResolveGatewayRouteProfileWithQUIC("r1", "", "direct", "udp")
+	if got := pSplitOptOut.EffectiveQUICAction(QUICPolicyBlock); got != QUICPolicyUDP {
+		t.Fatalf("EffectiveQUICAction = %q, want udp", got)
+	}
+	if pSplitOptOut.NeedsQUICSniffing(QUICPolicyBlock) {
+		t.Fatalf("split profile with explicit quic=udp must NOT need QUIC sniffing even under global set quic block")
+	}
+	if !pSplitOptOut.NeedsTProxy(QUICPolicyBlock) {
+		t.Fatalf("split profile with TCP=r1 must still need TProxy")
+	}
+	pSplitInherit := ResolveGatewayRouteProfileWithQUIC("r1", "", "direct", "")
+	if pSplitOptOut.ProfileKey() == pSplitInherit.ProfileKey() {
+		t.Fatalf("quic=udp profile key (%q) must be distinct from unset quic profile key (%q)", pSplitOptOut.ProfileKey(), pSplitInherit.ProfileKey())
+	}
+	if got := pSplitInherit.EffectiveQUICAction(QUICPolicyBlock); got != QUICPolicyBlock || !pSplitInherit.NeedsQUICSniffing(QUICPolicyBlock) {
+		t.Fatalf("split profile without explicit quic must inherit global set quic block")
+	}
+
+	// 6. Non-split profile with quic=tcp is a no-op (TCP == UDP)
+	pNonSplitTCP := ResolveGatewayRouteProfileWithQUIC("r1", "", "", "tcp")
+	if got := pNonSplitTCP.EffectiveQUICAction(QUICPolicyUDP); got != "" {
+		t.Fatalf("non-split quic=tcp EffectiveQUICAction = %q, want empty", got)
+	}
+	if pNonSplitTCP.NeedsQUICSniffing(QUICPolicyUDP) {
+		t.Fatalf("non-split quic=tcp must not need QUIC sniffing")
+	}
+
+	// 7. Split direct/block profile: global set quic tcp needs TProxy; set quic udp/block does not
+	pDirBlk := ResolveGatewayRouteProfile("direct", "", "block")
+	if pDirBlk.NeedsTProxy(QUICPolicyUDP) || pDirBlk.NeedsTProxy(QUICPolicyBlock) {
+		t.Fatalf("direct udp=block should not need TProxy under global quic udp/block")
+	}
+	if !pDirBlk.NeedsTProxy(QUICPolicyTCP) || !pDirBlk.NeedsQUICSniffing(QUICPolicyTCP) {
+		t.Fatalf("direct udp=block must need TProxy and sniffing under global quic tcp")
+	}
+
+	// 8. Pure block profile with quic=r1 stays pure block (no TProxy, no sniffing)
+	pPureBlock := ResolveGatewayRouteProfileWithQUIC("block", "", "", "r1")
+	if !pPureBlock.IsPureBlock() || pPureBlock.UsesRelay() || pPureBlock.NeedsTProxy(QUICPolicyUDP) || pPureBlock.NeedsQUICSniffing(QUICPolicyUDP) {
+		t.Fatalf("pure block profile must never use relay/TProxy/sniffing: %+v", pPureBlock)
+	}
+}
+
+func TestGatewayConfig_NeedsQUICSniffingAndTProxyBindingsWithRuleQUIC(t *testing.T) {
+	// Non-split only with global set quic block -> NeedsQUICSniffing is false
+	gwNoSniff := GatewayConfig{
+		RelayAlias: "r1",
+		QUICPolicy: QUICPolicyBlock,
+	}
+	if gwNoSniff.NeedsQUICSniffing() {
+		t.Fatal("expected NeedsQUICSniffing=false for non-split config with global set quic block")
+	}
+
+	// Split rule opted out via quic=udp under global set quic block -> NeedsQUICSniffing is false
+	gwOptOut := GatewayConfig{
+		RelayAlias: "r1",
+		QUICPolicy: QUICPolicyBlock,
+		Rules: []GatewayRule{
+			{MAC: "52:54:00:00:00:01", Target: "r1", UDPTarget: "direct", QUICPolicy: QUICPolicyUDP},
+		},
+	}
+	if gwOptOut.NeedsQUICSniffing() {
+		t.Fatal("expected NeedsQUICSniffing=false when only split path opts out with quic=udp")
+	}
+
+	// Non-split local rule with quic=block -> NeedsQUICSniffing is true
+	gwLocal := GatewayConfig{
+		RelayAlias:      "direct",
+		LocalEnabled:    true,
+		LocalRelay:      "direct",
+		LocalQUICPolicy: QUICPolicyBlock,
+	}
+	if !gwLocal.NeedsQUICSniffing() {
+		t.Fatal("expected NeedsQUICSniffing=true for local -> direct quic=block")
+	}
+
+	// TProxy bindings allocate distinct ports for distinct QUIC policies, including direct quic=block
+	cfg := &UserConfig{
+		Role: RoleGateway,
+		Gateway: GatewayConfig{
+			TProxyPort:      12345,
+			RelayAlias:      "r1",
+			UDPRelay:        "r2",
+			QUICPolicy:      QUICPolicyBlock,
+			LocalEnabled:    true,
+			LocalRelay:      "r1",
+			LocalQUICPolicy: QUICPolicyBlock,
+			ZoneDefaultRelays: map[string]string{
+				"eth1": "direct",
+			},
+			ZoneDefaultQUICPolicies: map[string]string{
+				"eth1": QUICPolicyBlock,
+			},
+			Rules: []GatewayRule{
+				{MAC: "52:54:00:00:00:01", Target: "r1", UDPTarget: "r2", QUICPolicy: QUICPolicyUDP}, // distinct from global split!
+				{MAC: "52:54:00:00:00:02", Target: "direct", QUICPolicy: "r3"},                       // direct + quic=r3 -> needs TProxy
+				{MAC: "52:54:00:00:00:03", Target: "direct", QUICPolicy: QUICPolicyDirect},           // redundant -> NO TProxy
+				{MAC: "52:54:00:00:00:04", Target: "r1"},                                             // plain r1 -> backward compat key "r1"
+			},
+		},
+	}
+
+	bindings := GatewayTProxyBindings(cfg)
+	want := []GatewayTProxyBinding{
+		{Key: "p:r1|t:r1|u:r2", Port: 12345, IsBase: true, Profile: GatewayRouteProfile{Primary: "r1", TCP: "r1", UDP: "r2"}},
+		{Key: "p:r1|t:r1|u:r1|q:block", Port: 12346, IsBase: false, Profile: GatewayRouteProfile{Primary: "r1", TCP: "r1", UDP: "r1", QUIC: "block"}},
+		{Key: "p:direct|t:direct|u:direct|q:block", Port: 12347, IsBase: false, Profile: GatewayRouteProfile{Primary: "direct", TCP: "direct", UDP: "direct", QUIC: "block"}},
+		{Key: "p:r1|t:r1|u:r2|q:udp", Port: 12348, IsBase: false, Profile: GatewayRouteProfile{Primary: "r1", TCP: "r1", UDP: "r2", QUIC: "udp"}},
+		{Key: "p:direct|t:direct|u:direct|q:r3", Port: 12349, IsBase: false, Profile: GatewayRouteProfile{Primary: "direct", TCP: "direct", UDP: "direct", QUIC: "r3"}},
+		{Key: "r1", Port: 12350, IsBase: false, Profile: GatewayRouteProfile{Primary: "r1", TCP: "r1", UDP: "r1"}},
+	}
+	if !reflect.DeepEqual(bindings, want) {
+		t.Fatalf("bindings mismatch:\ngot:  %+v\nwant: %+v", bindings, want)
+	}
+}
+
+func TestValidateGatewayRuleTargets_RuleLevelQUIC(t *testing.T) {
+	base := func() *UserConfig {
+		return &UserConfig{
+			Role: RoleGateway,
+			CustomOutbounds: []CustomOutbound{
+				{Alias: "r1", Enabled: true},
+				{Alias: "r2", Enabled: true},
+				{Alias: "r-off", Enabled: false},
+			},
+			Gateway: GatewayConfig{
+				RelayAlias: "r1",
+			},
+		}
+	}
+
+	// Valid: local quic=block, zone quic=direct, rule quic=r2/udp/tcp/block
+	okCfg := base()
+	okCfg.Gateway.LocalEnabled = true
+	okCfg.Gateway.LocalRelay = "r1"
+	okCfg.Gateway.LocalQUICPolicy = QUICPolicyBlock
+	okCfg.Gateway.ZoneDefaultRelays = map[string]string{"eth1": "r1"}
+	okCfg.Gateway.ZoneDefaultQUICPolicies = map[string]string{"eth1": QUICPolicyDirect}
+	okCfg.Gateway.Rules = []GatewayRule{
+		{MAC: "52:54:00:00:00:01", Target: "direct", QUICPolicy: "r2"},
+		{MAC: "52:54:00:00:00:02", Target: "r1", UDPTarget: "direct", QUICPolicy: QUICPolicyUDP},
+		{MAC: "52:54:00:00:00:03", Target: "r1", UDPTarget: "direct", QUICPolicy: QUICPolicyTCP},
+		{MAC: "52:54:00:00:00:04", Target: "direct", QUICPolicy: QUICPolicyBlock},
+	}
+	if err := ValidateGatewayRuleTargets(okCfg); err != nil {
+		t.Fatalf("expected valid rule-level QUIC config, got: %v", err)
+	}
+
+	// Valid: local -> direct quic=block
+	localDirectBlock := base()
+	localDirectBlock.Gateway.LocalEnabled = true
+	localDirectBlock.Gateway.LocalRelay = "direct"
+	localDirectBlock.Gateway.LocalQUICPolicy = QUICPolicyBlock
+	if err := ValidateGatewayRuleTargets(localDirectBlock); err != nil {
+		t.Fatalf("expected local -> direct quic=block valid, got: %v", err)
+	}
+
+	// Error cases
+	cases := []struct {
+		name    string
+		mutate  func(*UserConfig)
+		wantErr string
+	}{
+		{
+			name:    "disabled local quic relay",
+			mutate:  func(c *UserConfig) { c.Gateway.LocalRelay = "r1"; c.Gateway.LocalQUICPolicy = "r-off" },
+			wantErr: "local quic relay",
+		},
+		{
+			name: "disabled zone quic relay",
+			mutate: func(c *UserConfig) {
+				c.Gateway.ZoneDefaultRelays = map[string]string{"eth1": "r1"}
+				c.Gateway.ZoneDefaultQUICPolicies = map[string]string{"eth1": "r-off"}
+			},
+			wantErr: "zone \"eth1\" quic relay",
+		},
+		{
+			name: "missing rule quic relay",
+			mutate: func(c *UserConfig) {
+				c.Gateway.Rules = []GatewayRule{{MAC: "52:54:00:00:00:01", Target: "r1", QUICPolicy: "r-missing"}}
+			},
+			wantErr: "quic targets relay",
+		},
+		{
+			name: "whitespace in rule quic policy",
+			mutate: func(c *UserConfig) {
+				c.Gateway.Rules = []GatewayRule{{MAC: "52:54:00:00:00:01", Target: "r1", QUICPolicy: "bad val"}}
+			},
+			wantErr: "invalid rule quic policy",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := base()
+			tc.mutate(cfg)
+			err := ValidateGatewayRuleTargets(cfg)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got: %v", tc.wantErr, err)
+			}
+		})
 	}
 }

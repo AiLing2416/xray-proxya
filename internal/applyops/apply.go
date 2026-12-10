@@ -253,10 +253,12 @@ func BuildImpact(activeCfg, stagingCfg *config.UserConfig) Impact {
 			stagingCfg.Gateway.LocalRelay != "" ||
 			stagingCfg.Gateway.LocalTCPRelay != "" ||
 			stagingCfg.Gateway.LocalUDPRelay != "" ||
+			stagingCfg.Gateway.LocalQUICPolicy != "" ||
 			stagingCfg.Gateway.FailOpen ||
 			len(stagingCfg.Gateway.ZoneDefaultRelays) > 0 ||
 			len(stagingCfg.Gateway.ZoneDefaultTCPRelays) > 0 ||
 			len(stagingCfg.Gateway.ZoneDefaultUDPRelays) > 0 ||
+			len(stagingCfg.Gateway.ZoneDefaultQUICPolicies) > 0 ||
 			len(stagingCfg.Gateway.Rules) > 0 ||
 			len(stagingCfg.Gateway.EffectiveLANInterfaces()) > 0 ||
 			len(stagingCfg.Gateway.PortForwards) > 0 ||
@@ -352,6 +354,9 @@ func BuildImpact(activeCfg, stagingCfg *config.UserConfig) Impact {
 	}
 	if activeCfg.Gateway.EffectiveQUICPolicy() != stagingCfg.Gateway.EffectiveQUICPolicy() {
 		impact.XrayConfigChanged = true
+		if !reflect.DeepEqual(config.GatewayTProxyBindings(activeCfg), config.GatewayTProxyBindings(stagingCfg)) {
+			impact.GatewayRuntimeChanged = true
+		}
 		mark("gateway.quic")
 	}
 	if !reflect.DeepEqual(activeCfg.Gateway.BypassCountries, stagingCfg.Gateway.BypassCountries) {
@@ -412,9 +417,11 @@ func BuildImpact(activeCfg, stagingCfg *config.UserConfig) Impact {
 		activeCfg.Gateway.LocalRelay != stagingCfg.Gateway.LocalRelay ||
 		activeCfg.Gateway.LocalTCPRelay != stagingCfg.Gateway.LocalTCPRelay ||
 		activeCfg.Gateway.LocalUDPRelay != stagingCfg.Gateway.LocalUDPRelay ||
+		activeCfg.Gateway.LocalQUICPolicy != stagingCfg.Gateway.LocalQUICPolicy ||
 		!reflect.DeepEqual(activeCfg.Gateway.ZoneDefaultRelays, stagingCfg.Gateway.ZoneDefaultRelays) ||
 		!reflect.DeepEqual(activeCfg.Gateway.ZoneDefaultTCPRelays, stagingCfg.Gateway.ZoneDefaultTCPRelays) ||
 		!reflect.DeepEqual(activeCfg.Gateway.ZoneDefaultUDPRelays, stagingCfg.Gateway.ZoneDefaultUDPRelays) ||
+		!reflect.DeepEqual(activeCfg.Gateway.ZoneDefaultQUICPolicies, stagingCfg.Gateway.ZoneDefaultQUICPolicies) ||
 		activeCfg.Gateway.Mode != stagingCfg.Gateway.Mode ||
 		activeCfg.Gateway.EffectiveTUNEnabled() != stagingCfg.Gateway.EffectiveTUNEnabled() ||
 		activeCfg.Gateway.LANInterface != stagingCfg.Gateway.LANInterface ||

@@ -438,5 +438,45 @@ func TestDiffUserConfig_GatewaySplitProxy(t *testing.T) {
 	}
 }
 
+func TestDiffUserConfig_GatewayRuleLevelQUIC(t *testing.T) {
+	active := &UserConfig{
+		Role: RoleGateway,
+		Gateway: GatewayConfig{
+			RelayAlias:        "r1",
+			LocalEnabled:      true,
+			LocalRelay:        "r1",
+			ZoneDefaultRelays: map[string]string{"eth1": "r1"},
+			Rules: []GatewayRule{
+				{MAC: "52:54:00:83:00:11", Target: "r1"},
+			},
+		},
+	}
+	staging := &UserConfig{
+		Role: RoleGateway,
+		Gateway: GatewayConfig{
+			RelayAlias:              "r1",
+			LocalEnabled:            true,
+			LocalRelay:              "r1",
+			LocalQUICPolicy:         QUICPolicyBlock,
+			ZoneDefaultRelays:       map[string]string{"eth1": "r1"},
+			ZoneDefaultQUICPolicies: map[string]string{"eth1": QUICPolicyDirect},
+			Rules: []GatewayRule{
+				{MAC: "52:54:00:83:00:11", Target: "r1", QUICPolicy: "r2"},
+			},
+		},
+	}
+
+	diffs := strings.Join(DiffUserConfig(active, staging), "\n")
+	for _, want := range []string{
+		"Local Target: r1 -> r1 quic=block",
+		"Zone eth1 Target: r1 -> r1 quic=direct",
+		"~ Rule: mac 52:54:00:83:00:11 (target: r1 -> r1 quic=r2)",
+	} {
+		if !strings.Contains(diffs, want) {
+			t.Errorf("expected diff containing %q, got:\n%s", want, diffs)
+		}
+	}
+}
+
 
 
