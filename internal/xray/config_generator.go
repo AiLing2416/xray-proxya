@@ -1005,20 +1005,19 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 	}
 
 	gatewayTUNActive := isGateway && userCfg.Gateway.EffectiveTUNEnabled() && !disableGatewayTun
-	hasActiveSplitPath := false
+	hasActiveQUICOverride := false
 	if gatewayTProxyEnabled {
 		for _, b := range tproxyBindings {
-			if b.Profile.IsSplit() {
-				hasActiveSplitPath = true
+			if b.Profile.NeedsQUICSniffing(quicPolicy) {
+				hasActiveQUICOverride = true
 				break
 			}
 		}
 	}
-	if !hasActiveSplitPath && gatewayTUNActive && userCfg.Gateway.EffectiveDefaultProfile().IsSplit() {
-		hasActiveSplitPath = true
+	if !hasActiveQUICOverride && gatewayTUNActive && userCfg.Gateway.EffectiveDefaultProfile().NeedsQUICSniffing(quicPolicy) {
+		hasActiveQUICOverride = true
 	}
-	enableQUICOverride := (quicPolicy == config.QUICPolicyTCP || quicPolicy == config.QUICPolicyBlock) && hasActiveSplitPath
-	enableGatewaySniffing := hasDomainRules || enableQUICOverride
+	enableGatewaySniffing := hasDomainRules || hasActiveQUICOverride
 
 	tproxyBindingTag := func(b config.GatewayTProxyBinding, used map[string]bool) string {
 		if b.IsBase {
@@ -1139,7 +1138,7 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 	}
 	if gatewayTUNActive {
 		tunProfile := userCfg.Gateway.EffectiveDefaultProfile()
-		if tunProfile.UsesRelay() || tunProfile.IsSplit() || tunProfile.IsPureBlock() {
+		if tunProfile.NeedsTProxy(quicPolicy) || tunProfile.IsSplit() || tunProfile.IsPureBlock() {
 			gatewayRoutes = append(gatewayRoutes, gatewayRoute{
 				key:        tunProfile.ProfileKey(),
 				inboundTag: "tun-in",
@@ -1520,89 +1519,134 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 		}
 	}
 
-	appendSplitPrivateRules := func(gr gatewayRoute) {
-		tcpAct, tcpAllowPriv, tcpBlocked := resolveProtocolAction(gr.profile, gr.profile.TCP)
-		udpAct, udpAllowPriv, udpBlocked := resolveProtocolAction(gr.profile, gr.profile.UDP)
-		if enableQUICOverride {
-			switch quicPolicy {
-			case config.QUICPolicyBlock:
-				rules = append(rules, map[string]interface{}{
-					"type":        "field",
-					"inboundTag":  []string{gr.inboundTag},
-					"protocol":    []string{"quic"},
-					"ip":          privateIPCIDRsCopy(),
-					"outboundTag": "blocked",
-				})
-			case config.QUICPolicyTCP:
-				if tcpAllowPriv || tcpBlocked {
-					rules = append(rules, applyAction(map[string]interface{}{
-						"type":       "field",
-						"inboundTag": []string{gr.inboundTag},
-						"protocol":   []string{"quic"},
-						"ip":         privateIPCIDRsCopy(),
-					}, tcpAct))
-				} else if udpAllowPriv || udpBlocked {
-					// Prevent private-IP QUIC (UDP) from falling into the UDP private-IP rule
-					// when TCP does not opt into AllowPrivateTargets.
-					rules = append(rules, map[string]interface{}{
-						"type":        "field",
-						"inboundTag":  []string{gr.inboundTag},
-						"protocol":    []string{"quic"},
-						"ip":          privateIPCIDRsCopy(),
-						"outboundTag": "direct",
-					})
-				}
+	resolveQUICAction := func(profile config.GatewayRouteProfile) (active bool, act routeAction, allowPrivate bool, isBlocked bool) {
+		if !profile.NeedsQUICSniffing(quicPolicy) {
+			return false, routeAction{}, false, false
+		}
+		action := profile.EffectiveQUICAction(quicPolicy)
+		switch action {
+		case "", config.QUICPolicyUDP:
+			return false, routeAction{}, false, false
+		case config.QUICPolicyBlock:
+			return true, routeAction{outboundTag: "blocked"}, false, true
+		case config.QUICPolicyDirect:
+			return true, routeAction{outboundTag: "direct"}, false, false
+		case config.QUICPolicyTCP:
+			tcpAct, tcpAllowPriv, tcpBlocked := resolveProtocolAction(profile, profile.TCP)
+			return true, tcpAct, tcpAllowPriv, tcpBlocked
+		default:
+			// Explicit quic=<relay_alias>: route via single-selector balancer (no fallbackTag, no observatory)
+			// or fail-closed to "blocked" if relay is inactive/disabled.
+			if !isEnabledCustomOutbound(userCfg, action) {
+				return true, routeAction{outboundTag: "blocked"}, false, true
 			}
-		}
-		if tcpAllowPriv || tcpBlocked {
-			rules = append(rules, applyAction(map[string]interface{}{
-				"type":       "field",
-				"inboundTag": []string{gr.inboundTag},
-				"network":    "tcp",
-				"ip":         privateIPCIDRsCopy(),
-			}, tcpAct))
-		}
-		if udpAllowPriv || udpBlocked {
-			rules = append(rules, applyAction(map[string]interface{}{
-				"type":       "field",
-				"inboundTag": []string{gr.inboundTag},
-				"network":    "udp",
-				"ip":         privateIPCIDRsCopy(),
-			}, udpAct))
+			balTag := ensureBalancer(action, resolveFallbackTag(profile.Primary))
+			return true, routeAction{balancerTag: balTag}, allowPrivateByAlias[action], false
 		}
 	}
 
-	appendSplitPublicRules := func(gr gatewayRoute) {
-		tcpAct, _, _ := resolveProtocolAction(gr.profile, gr.profile.TCP)
-		udpAct, _, _ := resolveProtocolAction(gr.profile, gr.profile.UDP)
-		appendBypassCountries(gr.inboundTag)
-		if enableQUICOverride {
-			switch quicPolicy {
-			case config.QUICPolicyBlock:
-				rules = append(rules, map[string]interface{}{
-					"type":        "field",
-					"inboundTag":  []string{gr.inboundTag},
-					"protocol":    []string{"quic"},
-					"outboundTag": "blocked",
-				})
-			case config.QUICPolicyTCP:
+	appendQUICPrivateRule := func(gr gatewayRoute, quicAct routeAction, quicAllowPriv, quicBlocked, udpHasPrivRule bool) {
+		if quicAllowPriv || quicBlocked {
+			rules = append(rules, applyAction(map[string]interface{}{
+				"type":       "field",
+				"inboundTag": []string{gr.inboundTag},
+				"protocol":   []string{"quic"},
+				"ip":         privateIPCIDRsCopy(),
+			}, quicAct))
+		} else if udpHasPrivRule {
+			// Prevent private-IP QUIC (UDP) from falling into the UDP/catch-all private-IP rule
+			// when the QUIC target is direct or a relay without AllowPrivateTargets.
+			rules = append(rules, map[string]interface{}{
+				"type":        "field",
+				"inboundTag":  []string{gr.inboundTag},
+				"protocol":    []string{"quic"},
+				"ip":          privateIPCIDRsCopy(),
+				"outboundTag": "direct",
+			})
+		}
+	}
+
+	appendSplitOrQUICPrivateRules := func(gr gatewayRoute) {
+		quicActive, quicAct, quicAllowPriv, quicBlocked := resolveQUICAction(gr.profile)
+		if gr.profile.IsSplit() {
+			tcpAct, tcpAllowPriv, tcpBlocked := resolveProtocolAction(gr.profile, gr.profile.TCP)
+			udpAct, udpAllowPriv, udpBlocked := resolveProtocolAction(gr.profile, gr.profile.UDP)
+			if quicActive {
+				appendQUICPrivateRule(gr, quicAct, quicAllowPriv, quicBlocked, udpAllowPriv || udpBlocked)
+			}
+			if tcpAllowPriv || tcpBlocked {
+				rules = append(rules, applyAction(map[string]interface{}{
+					"type":       "field",
+					"inboundTag": []string{gr.inboundTag},
+					"network":    "tcp",
+					"ip":         privateIPCIDRsCopy(),
+				}, tcpAct))
+			}
+			if udpAllowPriv || udpBlocked {
+				rules = append(rules, applyAction(map[string]interface{}{
+					"type":       "field",
+					"inboundTag": []string{gr.inboundTag},
+					"network":    "udp",
+					"ip":         privateIPCIDRsCopy(),
+				}, udpAct))
+			}
+			return
+		}
+		baseAct, baseAllowPriv, baseBlocked := resolveProtocolAction(gr.profile, gr.profile.TCP)
+		if quicActive {
+			appendQUICPrivateRule(gr, quicAct, quicAllowPriv, quicBlocked, baseAllowPriv || baseBlocked)
+		}
+		if baseAllowPriv || baseBlocked {
+			rules = append(rules, applyAction(map[string]interface{}{
+				"type":       "field",
+				"inboundTag": []string{gr.inboundTag},
+				"ip":         privateIPCIDRsCopy(),
+			}, baseAct))
+		}
+	}
+
+	appendSplitOrQUICPublicRules := func(gr gatewayRoute) {
+		quicActive, quicAct, _, quicBlocked := resolveQUICAction(gr.profile)
+		if gr.profile.IsSplit() {
+			tcpAct, _, tcpBlocked := resolveProtocolAction(gr.profile, gr.profile.TCP)
+			udpAct, _, udpBlocked := resolveProtocolAction(gr.profile, gr.profile.UDP)
+			if (!tcpBlocked || !udpBlocked) && (config.IsRelayAliasTarget(gr.profile.TCP) || config.IsRelayAliasTarget(gr.profile.UDP) || (quicActive && !quicBlocked && gr.profile.UsesRelay())) {
+				appendBypassCountries(gr.inboundTag)
+			}
+			if quicActive {
 				rules = append(rules, applyAction(map[string]interface{}{
 					"type":       "field",
 					"inboundTag": []string{gr.inboundTag},
 					"protocol":   []string{"quic"},
-				}, tcpAct))
+				}, quicAct))
 			}
+			rules = append(rules, applyAction(map[string]interface{}{
+				"type":       "field",
+				"inboundTag": []string{gr.inboundTag},
+				"network":    "tcp",
+			}, tcpAct))
+			rules = append(rules, applyAction(map[string]interface{}{
+				"type":       "field",
+				"inboundTag": []string{gr.inboundTag},
+				"network":    "udp",
+			}, udpAct))
+			return
+		}
+		baseAct, _, baseBlocked := resolveProtocolAction(gr.profile, gr.profile.TCP)
+		if !baseBlocked && (config.IsRelayAliasTarget(gr.profile.TCP) || (quicActive && !quicBlocked && gr.profile.UsesRelay())) {
+			appendBypassCountries(gr.inboundTag)
+		}
+		if quicActive {
+			rules = append(rules, applyAction(map[string]interface{}{
+				"type":       "field",
+				"inboundTag": []string{gr.inboundTag},
+				"protocol":   []string{"quic"},
+			}, quicAct))
 		}
 		rules = append(rules, applyAction(map[string]interface{}{
 			"type":       "field",
 			"inboundTag": []string{gr.inboundTag},
-			"network":    "tcp",
-		}, tcpAct))
-		rules = append(rules, applyAction(map[string]interface{}{
-			"type":       "field",
-			"inboundTag": []string{gr.inboundTag},
-			"network":    "udp",
-		}, udpAct))
+		}, baseAct))
 	}
 
 	if useDomainPhases {
@@ -1626,10 +1670,10 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 			})
 		}
 		// Remaining private-IP traffic on gateway inbounds whose targets opt into AllowPrivateTargets
-		// (or fail-closed blocked targets).
+		// (or fail-closed blocked targets / active QUIC overrides).
 		for _, gr := range gatewayRoutes {
-			if gr.profile.IsSplit() {
-				appendSplitPrivateRules(gr)
+			if gr.profile.IsSplit() || gr.profile.NeedsQUICSniffing(quicPolicy) {
+				appendSplitOrQUICPrivateRules(gr)
 				continue
 			}
 			act, allowPriv, isBlocked := resolveProtocolAction(gr.profile, gr.profile.TCP)
@@ -1643,10 +1687,11 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 		}
 	} else {
 		// 1. Relays with AllowPrivateTargets == true (and fail-closed blocked targets) placed ABOVE private-IP guard.
-		//    Split routes always evaluate private-IP targets per-protocol so a non-opted protocol never leaks.
+		//    Split routes and routes with active QUIC overrides evaluate private-IP targets per-protocol
+		//    so a non-opted protocol never leaks.
 		for _, gr := range gatewayRoutes {
-			if gr.profile.IsSplit() {
-				appendSplitPrivateRules(gr)
+			if gr.profile.IsSplit() || gr.profile.NeedsQUICSniffing(quicPolicy) {
+				appendSplitOrQUICPrivateRules(gr)
 				continue
 			}
 			act, allowPriv, isBlocked := resolveProtocolAction(gr.profile, gr.profile.TCP)
@@ -1698,7 +1743,7 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 	if useDomainPhases {
 		// Phase C (Public-IP traffic after private-IP guard):
 		// Evaluate all destination-domain rules in exact user-configured order before
-		// bypass_countries and per-inbound relay catch-alls.
+		// bypass_countries, QUIC rules, and per-inbound relay catch-alls.
 		for _, dr := range validatedDomainRules {
 			rules = append(rules, map[string]interface{}{
 				"type":        "field",
@@ -1709,8 +1754,8 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 		}
 		// All gateway inbound catch-alls for public IPs (private IPs were already handled in Phase A/B).
 		for _, gr := range gatewayRoutes {
-			if gr.profile.IsSplit() {
-				appendSplitPublicRules(gr)
+			if gr.profile.IsSplit() || gr.profile.NeedsQUICSniffing(quicPolicy) {
+				appendSplitOrQUICPublicRules(gr)
 				continue
 			}
 			act, _, isBlocked := resolveProtocolAction(gr.profile, gr.profile.TCP)
@@ -1723,10 +1768,10 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 			}, act))
 		}
 	} else {
-		// 2. Relays without AllowPrivateTargets (and public phase of split routes) placed AFTER private-IP guard
+		// 2. Relays without AllowPrivateTargets (and public phase of split/QUIC routes) placed AFTER private-IP guard
 		for _, gr := range gatewayRoutes {
-			if gr.profile.IsSplit() {
-				appendSplitPublicRules(gr)
+			if gr.profile.IsSplit() || gr.profile.NeedsQUICSniffing(quicPolicy) {
+				appendSplitOrQUICPublicRules(gr)
 				continue
 			}
 			act, allowPriv, isBlocked := resolveProtocolAction(gr.profile, gr.profile.TCP)

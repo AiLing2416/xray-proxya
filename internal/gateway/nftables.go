@@ -1179,7 +1179,7 @@ func hasAnyExplicitZoneDefault(cfg *config.UserConfig, lanIfaces []string) bool 
 	if cfg == nil {
 		return false
 	}
-	if len(cfg.Gateway.ZoneDefaultRelays) > 0 || len(cfg.Gateway.ZoneDefaultTCPRelays) > 0 || len(cfg.Gateway.ZoneDefaultUDPRelays) > 0 {
+	if len(cfg.Gateway.ZoneDefaultRelays) > 0 || len(cfg.Gateway.ZoneDefaultTCPRelays) > 0 || len(cfg.Gateway.ZoneDefaultUDPRelays) > 0 || len(cfg.Gateway.ZoneDefaultQUICPolicies) > 0 {
 		return true
 	}
 	for _, iface := range lanIfaces {
@@ -1791,14 +1791,26 @@ func buildFailClosedNFT(cfg *config.UserConfig, lanIfaces, lanCIDRs, lanIPv6CIDR
 	sortedRules := sortedAllClientRules(cfg)
 	var localProfile config.GatewayRouteProfile
 	dnsMode := config.DNSModeIntercept
+	globalQUIC := config.QUICPolicyUDP
 	if cfg != nil {
 		localProfile = cfg.Gateway.EffectiveLocalProfile()
 		dnsMode = cfg.Gateway.EffectiveDNSMode()
+		globalQUIC = cfg.Gateway.EffectiveQUICPolicy()
+	}
+
+	udpFailClosedDirect := func(p config.GatewayRouteProfile) bool {
+		if p.UDP != "direct" {
+			return false
+		}
+		if p.NeedsQUICSniffing(globalQUIC) && p.ResolvedQUICTarget(globalQUIC) != "direct" {
+			return false
+		}
+		return true
 	}
 
 	writeFailClosedProfileRule := func(prefix string, p config.GatewayRouteProfile, allowVerdict string) {
 		tcpDirect := p.TCP == "direct"
-		udpDirect := p.UDP == "direct"
+		udpDirect := udpFailClosedDirect(p)
 		switch {
 		case tcpDirect && udpDirect:
 			writePrefixRule(&b, prefix, allowVerdict)
@@ -1903,12 +1915,14 @@ func buildFailClosedNFT(cfg *config.UserConfig, lanIfaces, lanCIDRs, lanIPv6CIDR
 		for _, port := range getSSHPorts() {
 			b.WriteString("        tcp sport " + port + " return\n")
 		}
+		localTCPDirect := localProfile.TCP == "direct"
+		localUDPDirect := udpFailClosedDirect(localProfile)
 		switch {
-		case localProfile.TCP != "direct" && localProfile.UDP != "direct":
+		case !localTCPDirect && !localUDPDirect:
 			b.WriteString("        meta l4proto { tcp, udp } drop\n")
-		case localProfile.TCP != "direct":
+		case !localTCPDirect:
 			b.WriteString("        meta l4proto tcp drop\n")
-		case localProfile.UDP != "direct":
+		case !localUDPDirect:
 			b.WriteString("        meta l4proto udp drop\n")
 		}
 		b.WriteString("    }\n")

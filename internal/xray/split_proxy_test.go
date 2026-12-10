@@ -613,3 +613,538 @@ func TestGenerateXrayJSON_SplitWithDomainRulesAndBlockTCP(t *testing.T) {
 			foundDNSBlocked, foundTCPBlocked, foundUDPBalancer)
 	}
 }
+
+func TestGenerateXrayJSON_RuleLevelQUIC_NonSplitBlockDirectAndRelay(t *testing.T) {
+	cfg := &config.UserConfig{
+		Role:        config.RoleGateway,
+		APIInbound:  10085,
+		TestInbound: 10809,
+		Gateway: config.GatewayConfig{
+			State:         "proxy",
+			Mode:          "tproxy",
+			LANEnabled:    true,
+			TProxyPort:    12345,
+			RelayAlias:    "p1",
+			LANInterfaces: []string{"eth1"},
+			Rules: []config.GatewayRule{
+				{MAC: "52:54:00:83:00:11", Target: "p1", QUICPolicy: "block"},
+				{MAC: "52:54:00:83:00:12", Target: "p1", QUICPolicy: "direct"},
+				{MAC: "52:54:00:83:00:13", Target: "p1", QUICPolicy: "p2"},
+				{MAC: "52:54:00:83:00:14", Target: "direct", QUICPolicy: "block"},
+				{MAC: "52:54:00:83:00:15", Target: "direct", QUICPolicy: "p2"},
+				// Non-split with quic=tcp (TCP == UDP) must skip QUIC rule.
+				{MAC: "52:54:00:83:00:16", Target: "p1", QUICPolicy: "tcp"},
+			},
+		},
+		CustomOutbounds: []config.CustomOutbound{
+			{Alias: "p1", Enabled: true, Config: map[string]interface{}{"protocol": "freedom"}},
+			{Alias: "p2", Enabled: true, Config: map[string]interface{}{"protocol": "freedom"}},
+		},
+	}
+
+	parsed := decodeGeneratedXray(t, cfg)
+	if _, hasObs := parsed["observatory"]; hasObs {
+		t.Fatal("observatory must NOT be emitted in Phase 1")
+	}
+
+	bindings := config.GatewayTProxyBindings(cfg)
+	tagByKey := map[string]string{}
+	for _, b := range bindings {
+		tag := "tproxy-in"
+		if !b.IsBase {
+			tag = "tproxy-in-" + sanitizeTagComponent(b.Key)
+		}
+		tagByKey[b.Key] = tag
+		assertGatewayPayloadSniffing(t, findInboundByTag(parsed, tag), tag)
+	}
+
+	rules := parsed["routing"].(map[string]interface{})["rules"].([]interface{})
+	findPublicRules := func(inbTag string) (quicIdx, catchAllIdx int, quicRule, catchAllRule map[string]interface{}, hasDirectDNS bool) {
+		quicIdx, catchAllIdx = -1, -1
+		for i, raw := range rules {
+			r := raw.(map[string]interface{})
+			inbs := toStringSlice(r["inboundTag"])
+			if len(inbs) != 1 || inbs[0] != inbTag {
+				continue
+			}
+			if r["port"] == "53" && r["outboundTag"] == "direct" {
+				hasDirectDNS = true
+				continue
+			}
+			if len(toStringSlice(r["ip"])) > 0 {
+				continue
+			}
+			if protos := toStringSlice(r["protocol"]); len(protos) == 1 && protos[0] == "quic" {
+				quicIdx = i
+				quicRule = r
+			} else if r["network"] == nil && r["port"] == nil {
+				catchAllIdx = i
+				catchAllRule = r
+			}
+		}
+		return
+	}
+
+	// 1. p1 + quic=block
+	tBlock := tagByKey[cfg.Gateway.Rules[0].EffectiveProfile().ProfileKey()]
+	qIdx, cIdx, qRule, cRule, _ := findPublicRules(tBlock)
+	if !(qIdx >= 0 && cIdx > qIdx && qRule["outboundTag"] == "blocked" && cRule["outboundTag"] == "outbound-p1") {
+		t.Errorf("p1+quic=block: qIdx=%d cIdx=%d qRule=%v cRule=%v", qIdx, cIdx, qRule, cRule)
+	}
+
+	// 2. p1 + quic=direct
+	tDirect := tagByKey[cfg.Gateway.Rules[1].EffectiveProfile().ProfileKey()]
+	qIdx, cIdx, qRule, cRule, _ = findPublicRules(tDirect)
+	if !(qIdx >= 0 && cIdx > qIdx && qRule["outboundTag"] == "direct" && cRule["outboundTag"] == "outbound-p1") {
+		t.Errorf("p1+quic=direct: qIdx=%d cIdx=%d qRule=%v cRule=%v", qIdx, cIdx, qRule, cRule)
+	}
+
+	// 3. p1 + quic=p2 -> single-selector balancer without fallbackTag
+	tRelay := tagByKey[cfg.Gateway.Rules[2].EffectiveProfile().ProfileKey()]
+	qIdx, cIdx, qRule, cRule, _ = findPublicRules(tRelay)
+	if !(qIdx >= 0 && cIdx > qIdx && cRule["outboundTag"] == "outbound-p1") {
+		t.Fatalf("p1+quic=p2: qIdx=%d cIdx=%d qRule=%v cRule=%v", qIdx, cIdx, qRule, cRule)
+	}
+	balTag, _ := qRule["balancerTag"].(string)
+	bal := findBalancerByTag(parsed, balTag)
+	if bal == nil || balTag != "balancer-p2-fallback-p1" {
+		t.Fatalf("p1+quic=p2: expected balancer-p2-fallback-p1, got tag=%q bal=%v", balTag, bal)
+	}
+	if sel := toStringSlice(bal["selector"]); len(sel) != 1 || sel[0] != "outbound-p2" {
+		t.Errorf("p1+quic=p2 balancer selector = %v, want [outbound-p2]", sel)
+	}
+	if _, hasFallback := bal["fallbackTag"]; hasFallback {
+		t.Errorf("p1+quic=p2 balancer must omit fallbackTag, got %v", bal["fallbackTag"])
+	}
+
+	// 4. direct + quic=block -> :53 direct, QUIC blocked, catch-all direct
+	tDirBlock := tagByKey[cfg.Gateway.Rules[3].EffectiveProfile().ProfileKey()]
+	qIdx, cIdx, qRule, cRule, hasDirDNS := findPublicRules(tDirBlock)
+	if !(hasDirDNS && qIdx >= 0 && cIdx > qIdx && qRule["outboundTag"] == "blocked" && cRule["outboundTag"] == "direct") {
+		t.Errorf("direct+quic=block: hasDirDNS=%v qIdx=%d cIdx=%d qRule=%v cRule=%v", hasDirDNS, qIdx, cIdx, qRule, cRule)
+	}
+
+	// 5. direct + quic=p2 -> :53 direct, QUIC via balancer-p2-fallback-direct, catch-all direct
+	tDirRelay := tagByKey[cfg.Gateway.Rules[4].EffectiveProfile().ProfileKey()]
+	qIdx, cIdx, qRule, cRule, hasDirDNS = findPublicRules(tDirRelay)
+	if !(hasDirDNS && qIdx >= 0 && cIdx > qIdx && cRule["outboundTag"] == "direct") {
+		t.Fatalf("direct+quic=p2: hasDirDNS=%v qIdx=%d cIdx=%d qRule=%v cRule=%v", hasDirDNS, qIdx, cIdx, qRule, cRule)
+	}
+	dirBalTag, _ := qRule["balancerTag"].(string)
+	dirBal := findBalancerByTag(parsed, dirBalTag)
+	if dirBal == nil || dirBalTag != "balancer-p2-fallback-direct" {
+		t.Fatalf("direct+quic=p2: expected balancer-p2-fallback-direct, got tag=%q bal=%v", dirBalTag, dirBal)
+	}
+	if _, hasFallback := dirBal["fallbackTag"]; hasFallback {
+		t.Errorf("direct+quic=p2 balancer must omit fallbackTag, got %v", dirBal["fallbackTag"])
+	}
+
+	// 6. p1 + quic=tcp (non-split) -> NO QUIC rule
+	tNonSplitTCP := tagByKey[cfg.Gateway.Rules[5].EffectiveProfile().ProfileKey()]
+	qIdx, cIdx, _, cRule, _ = findPublicRules(tNonSplitTCP)
+	if qIdx >= 0 || cIdx < 0 || cRule["outboundTag"] != "outbound-p1" {
+		t.Errorf("non-split p1+quic=tcp must skip QUIC rule: qIdx=%d cIdx=%d cRule=%v", qIdx, cIdx, cRule)
+	}
+}
+
+func TestGenerateXrayJSON_RuleLevelQUIC_OptOutAndSplitTCP(t *testing.T) {
+	t.Run("opt_out_only_disables_sniffing", func(t *testing.T) {
+		cfg := &config.UserConfig{
+			Role:        config.RoleGateway,
+			APIInbound:  10085,
+			TestInbound: 10809,
+			Gateway: config.GatewayConfig{
+				State:           "proxy",
+				Mode:            "tproxy",
+				LocalEnabled:    true,
+				TProxyPort:      12345,
+				RelayAlias:      "direct",
+				QUICPolicy:      config.QUICPolicyBlock,
+				LocalRelay:      "p1",
+				LocalUDPRelay:   "p2",
+				LocalQUICPolicy: config.QUICPolicyUDP, // explicit opt-out from global block!
+			},
+			CustomOutbounds: []config.CustomOutbound{
+				{Alias: "p1", Enabled: true, Config: map[string]interface{}{"protocol": "freedom"}},
+				{Alias: "p2", Enabled: true, Config: map[string]interface{}{"protocol": "freedom"}},
+			},
+		}
+		parsed := decodeGeneratedXray(t, cfg)
+		tproxyIn := findInboundByTag(parsed, "tproxy-in")
+		if _, hasSniff := tproxyIn["sniffing"]; hasSniff {
+			t.Errorf("explicit quic=udp opt-out with no other active QUIC override must NOT enable sniffing")
+		}
+		rules := parsed["routing"].(map[string]interface{})["rules"].([]interface{})
+		for _, raw := range rules {
+			r := raw.(map[string]interface{})
+			if protos := toStringSlice(r["protocol"]); len(protos) > 0 {
+				t.Errorf("unexpected QUIC rule on opted-out inbound: %v", r)
+			}
+		}
+	})
+
+	t.Run("mixed_global_block_and_rule_opt_out", func(t *testing.T) {
+		cfg := &config.UserConfig{
+			Role:        config.RoleGateway,
+			APIInbound:  10085,
+			TestInbound: 10809,
+			Gateway: config.GatewayConfig{
+				State:        "proxy",
+				Mode:         "tproxy",
+				LANEnabled:   true,
+				TProxyPort:   12345,
+				RelayAlias:   "p1",
+				UDPRelay:     "p2", // inherits global quic=block
+				QUICPolicy:   config.QUICPolicyBlock,
+				Rules: []config.GatewayRule{
+					{MAC: "52:54:00:83:00:11", Target: "p1", UDPTarget: "p2", QUICPolicy: config.QUICPolicyUDP},
+				},
+			},
+			CustomOutbounds: []config.CustomOutbound{
+				{Alias: "p1", Enabled: true, Config: map[string]interface{}{"protocol": "freedom"}},
+				{Alias: "p2", Enabled: true, Config: map[string]interface{}{"protocol": "freedom"}},
+			},
+		}
+		parsed := decodeGeneratedXray(t, cfg)
+		assertGatewayPayloadSniffing(t, findInboundByTag(parsed, "tproxy-in"), "tproxy-in")
+		optOutKey := cfg.Gateway.Rules[0].EffectiveProfile().ProfileKey()
+		optOutTag := "tproxy-in-" + sanitizeTagComponent(optOutKey)
+		if findInboundByTag(parsed, optOutTag) == nil {
+			t.Fatalf("missing opt-out inbound %q", optOutTag)
+		}
+
+		rules := parsed["routing"].(map[string]interface{})["rules"].([]interface{})
+		baseHasQUICBlock := false
+		optOutHasQUIC := false
+		for _, raw := range rules {
+			r := raw.(map[string]interface{})
+			inbs := toStringSlice(r["inboundTag"])
+			if len(inbs) != 1 {
+				continue
+			}
+			if protos := toStringSlice(r["protocol"]); len(protos) == 1 && protos[0] == "quic" {
+				if inbs[0] == "tproxy-in" && r["outboundTag"] == "blocked" {
+					baseHasQUICBlock = true
+				}
+				if inbs[0] == optOutTag {
+					optOutHasQUIC = true
+				}
+			}
+		}
+		if !baseHasQUICBlock {
+			t.Errorf("expected base split inbound tproxy-in to inherit global quic=block")
+		}
+		if optOutHasQUIC {
+			t.Errorf("opt-out inbound %q with quic=udp must NOT emit protocol=[quic] rule", optOutTag)
+		}
+	})
+
+	t.Run("rule_quic_tcp_when_global_udp", func(t *testing.T) {
+		cfg := &config.UserConfig{
+			Role:        config.RoleGateway,
+			APIInbound:  10085,
+			TestInbound: 10809,
+			Gateway: config.GatewayConfig{
+				State:        "proxy",
+				Mode:         "tproxy",
+				LANEnabled:   true,
+				TProxyPort:   12345,
+				RelayAlias:   "p1",
+				QUICPolicy:   config.QUICPolicyUDP,
+				Rules: []config.GatewayRule{
+					{MAC: "52:54:00:83:00:11", Target: "block", TCPTarget: "p1", UDPTarget: "p2", QUICPolicy: config.QUICPolicyTCP},
+				},
+			},
+			CustomOutbounds: []config.CustomOutbound{
+				{Alias: "p1", Enabled: true, Config: map[string]interface{}{"protocol": "freedom"}},
+				{Alias: "p2", Enabled: true, Config: map[string]interface{}{"protocol": "freedom"}},
+			},
+		}
+		parsed := decodeGeneratedXray(t, cfg)
+		ruleTag := "tproxy-in-" + sanitizeTagComponent(cfg.Gateway.Rules[0].EffectiveProfile().ProfileKey())
+		assertGatewayPayloadSniffing(t, findInboundByTag(parsed, ruleTag), ruleTag)
+
+		rules := parsed["routing"].(map[string]interface{})["rules"].([]interface{})
+		quicIdx, udpIdx := -1, -1
+		var quicBal string
+		for i, raw := range rules {
+			r := raw.(map[string]interface{})
+			inbs := toStringSlice(r["inboundTag"])
+			if len(inbs) != 1 || inbs[0] != ruleTag || len(toStringSlice(r["ip"])) > 0 {
+				continue
+			}
+			if protos := toStringSlice(r["protocol"]); len(protos) == 1 && protos[0] == "quic" {
+				quicIdx = i
+				quicBal, _ = r["balancerTag"].(string)
+			}
+			if r["network"] == "udp" {
+				udpIdx = i
+			}
+		}
+		if quicIdx < 0 || udpIdx < 0 || quicIdx >= udpIdx {
+			t.Fatalf("expected quic=tcp rule (%d) BEFORE udp (%d)", quicIdx, udpIdx)
+		}
+		if quicBal != "balancer-p1-fallback-blocked" {
+			t.Errorf("quic=tcp balancerTag = %q, want balancer-p1-fallback-blocked", quicBal)
+		}
+	})
+}
+
+func TestGenerateXrayJSON_RuleLevelQUIC_OrderingAfterDomainAndDNS(t *testing.T) {
+	cfg := &config.UserConfig{
+		Role:        config.RoleGateway,
+		APIInbound:  10085,
+		TestInbound: 10809,
+		Gateway: config.GatewayConfig{
+			State:           "proxy",
+			Mode:            "tproxy",
+			LocalEnabled:    true,
+			TProxyPort:      12345,
+			RelayAlias:      "p1",
+			LocalRelay:      "p1",
+			LocalQUICPolicy: "block",
+			DomainRules: []config.GatewayDomainRule{
+				{Domain: "example.com", Target: "p2"},
+			},
+		},
+		CustomOutbounds: []config.CustomOutbound{
+			{Alias: "p1", Enabled: true, AllowPrivateTargets: true, Config: map[string]interface{}{"protocol": "freedom"}},
+			{Alias: "p2", Enabled: true, Config: map[string]interface{}{"protocol": "freedom"}},
+		},
+	}
+
+	parsed := decodeGeneratedXray(t, cfg)
+	rules := parsed["routing"].(map[string]interface{})["rules"].([]interface{})
+	localTag := "tproxy-in-" + sanitizeTagComponent(cfg.Gateway.EffectiveLocalProfile().ProfileKey())
+
+	dnsIdx := -1
+	privDomIdx, privQuicIdx, privCatchIdx := -1, -1, -1
+	privGuardIdx := -1
+	pubDomIdx, pubQuicIdx, pubCatchIdx := -1, -1, -1
+
+	for i, raw := range rules {
+		r := raw.(map[string]interface{})
+		inbs := toStringSlice(r["inboundTag"])
+		ips := toStringSlice(r["ip"])
+		doms := toStringSlice(r["domain"])
+		protos := toStringSlice(r["protocol"])
+		if r["port"] == "53" && len(inbs) == 0 {
+			dnsIdx = i
+		}
+		if len(ips) == len(privateIPCIDRs) && len(inbs) == 0 && r["outboundTag"] == "direct" {
+			privGuardIdx = i
+		}
+		if len(doms) > 0 && len(ips) > 0 {
+			privDomIdx = i
+		}
+		if len(doms) > 0 && len(ips) == 0 && len(inbs) > 0 && inbs[0] != "dns-internal" {
+			pubDomIdx = i
+		}
+		if len(inbs) == 1 && inbs[0] == "tproxy-in" && len(protos) > 0 {
+			t.Errorf("default inbound tproxy-in (no quic=) must NOT emit QUIC rule: %v", r)
+		}
+		if len(inbs) == 1 && inbs[0] == localTag {
+			if len(ips) == len(privateIPCIDRs) {
+				if len(protos) == 1 && protos[0] == "quic" && r["outboundTag"] == "blocked" {
+					privQuicIdx = i
+				} else if len(protos) == 0 && len(doms) == 0 && r["outboundTag"] == "outbound-p1" {
+					privCatchIdx = i
+				}
+			} else if len(ips) == 0 && r["port"] == nil {
+				if len(protos) == 1 && protos[0] == "quic" && r["outboundTag"] == "blocked" {
+					pubQuicIdx = i
+				} else if len(protos) == 0 && len(doms) == 0 && r["outboundTag"] == "outbound-p1" {
+					pubCatchIdx = i
+				}
+			}
+		}
+	}
+
+	if !(dnsIdx >= 0 && dnsIdx < privDomIdx && privDomIdx < privQuicIdx && privQuicIdx < privCatchIdx && privCatchIdx < privGuardIdx) {
+		t.Fatalf("invalid private-phase order: dns=%d privDom=%d privQuic=%d privCatch=%d privGuard=%d",
+			dnsIdx, privDomIdx, privQuicIdx, privCatchIdx, privGuardIdx)
+	}
+	if !(privGuardIdx < pubDomIdx && pubDomIdx < pubQuicIdx && pubQuicIdx < pubCatchIdx) {
+		t.Fatalf("invalid public-phase order: privGuard=%d pubDom=%d pubQuic=%d pubCatch=%d",
+			privGuardIdx, pubDomIdx, pubQuicIdx, pubCatchIdx)
+	}
+}
+
+func TestGenerateXrayJSON_RuleLevelQUIC_AllowPrivateAndFailClosed(t *testing.T) {
+	cfg := &config.UserConfig{
+		Role:        config.RoleGateway,
+		APIInbound:  10085,
+		TestInbound: 10809,
+		Gateway: config.GatewayConfig{
+			State:           "proxy",
+			Mode:            "tproxy",
+			LANEnabled:      true,
+			TProxyPort:      12345,
+			RelayAlias:      "pub",
+			BypassCountries: []string{"cn"},
+			Rules: []config.GatewayRule{
+				// priv base (AllowPrivateTargets=true) with quic=pub (AllowPrivateTargets=false):
+				// private QUIC must go direct, NOT leak to pub or priv!
+				{MAC: "52:54:00:83:00:11", Target: "priv", QUICPolicy: "pub"},
+				// direct base with quic=priv (AllowPrivateTargets=true):
+				// private QUIC goes to balancer-priv-fallback-direct above private guard!
+				{MAC: "52:54:00:83:00:12", Target: "direct", QUICPolicy: "priv"},
+				// direct base with disabled quic relay: fail-closed -> blocked, NO balancer, NO bypass_countries!
+				{MAC: "52:54:00:83:00:13", Target: "direct", QUICPolicy: "dead-relay"},
+			},
+		},
+		CustomOutbounds: []config.CustomOutbound{
+			{Alias: "pub", Enabled: true, AllowPrivateTargets: false, Config: map[string]interface{}{"protocol": "freedom"}},
+			{Alias: "priv", Enabled: true, AllowPrivateTargets: true, Config: map[string]interface{}{"protocol": "freedom"}},
+			{Alias: "dead-relay", Enabled: false, Config: map[string]interface{}{"protocol": "freedom"}},
+		},
+	}
+
+	parsed := decodeGeneratedXray(t, cfg)
+	routing := parsed["routing"].(map[string]interface{})
+	rules := routing["rules"].([]interface{})
+
+	// Must never emit a balancer for dead-relay.
+	if bals, ok := routing["balancers"].([]interface{}); ok {
+		for _, raw := range bals {
+			b := raw.(map[string]interface{})
+			for _, sel := range toStringSlice(b["selector"]) {
+				if sel == "outbound-dead-relay" {
+					t.Fatalf("must NOT emit balancer for disabled relay: %v", b)
+				}
+			}
+		}
+	}
+
+	tag1 := "tproxy-in-" + sanitizeTagComponent(cfg.Gateway.Rules[0].EffectiveProfile().ProfileKey())
+	tag2 := "tproxy-in-" + sanitizeTagComponent(cfg.Gateway.Rules[1].EffectiveProfile().ProfileKey())
+	tag3 := "tproxy-in-" + sanitizeTagComponent(cfg.Gateway.Rules[2].EffectiveProfile().ProfileKey())
+
+	privGuardIdx := -1
+	r1PrivQuicDirect, r1PrivBase := -1, -1
+	r2PrivQuicBal, r2PubQuicBal := -1, -1
+	r3PrivQuicBlocked, r3PubQuicBlocked := -1, -1
+	r3HasGeoIP := false
+
+	for i, raw := range rules {
+		r := raw.(map[string]interface{})
+		inbs := toStringSlice(r["inboundTag"])
+		ips := toStringSlice(r["ip"])
+		protos := toStringSlice(r["protocol"])
+		if len(ips) == len(privateIPCIDRs) && len(inbs) == 0 && r["outboundTag"] == "direct" {
+			privGuardIdx = i
+		}
+		if len(inbs) != 1 {
+			continue
+		}
+		switch inbs[0] {
+		case tag1:
+			if len(ips) == len(privateIPCIDRs) {
+				if len(protos) == 1 && protos[0] == "quic" && r["outboundTag"] == "direct" {
+					r1PrivQuicDirect = i
+				}
+				if len(protos) == 0 && r["outboundTag"] == "outbound-priv" {
+					r1PrivBase = i
+				}
+			}
+		case tag2:
+			if len(protos) == 1 && protos[0] == "quic" && r["balancerTag"] == "balancer-priv-fallback-direct" {
+				if len(ips) == len(privateIPCIDRs) {
+					r2PrivQuicBal = i
+				} else if len(ips) == 0 {
+					r2PubQuicBal = i
+				}
+			}
+		case tag3:
+			if len(ips) == 1 && ips[0] == "geoip:cn" {
+				r3HasGeoIP = true
+			}
+			if len(protos) == 1 && protos[0] == "quic" && r["outboundTag"] == "blocked" {
+				if len(ips) == len(privateIPCIDRs) {
+					r3PrivQuicBlocked = i
+				} else if len(ips) == 0 {
+					r3PubQuicBlocked = i
+				}
+			}
+		}
+	}
+
+	if !(r1PrivQuicDirect >= 0 && r1PrivQuicDirect < r1PrivBase && r1PrivBase < privGuardIdx) {
+		t.Errorf("rule1 private QUIC isolation failed: privQuicDirect=%d privBase=%d privGuard=%d", r1PrivQuicDirect, r1PrivBase, privGuardIdx)
+	}
+	if !(r2PrivQuicBal >= 0 && r2PrivQuicBal < privGuardIdx && privGuardIdx < r2PubQuicBal) {
+		t.Errorf("rule2 private+public QUIC balancer failed: privQuicBal=%d privGuard=%d pubQuicBal=%d", r2PrivQuicBal, privGuardIdx, r2PubQuicBal)
+	}
+	if !(r3PrivQuicBlocked >= 0 && r3PrivQuicBlocked < privGuardIdx && privGuardIdx < r3PubQuicBlocked) {
+		t.Errorf("rule3 fail-closed QUIC failed: privQuicBlocked=%d privGuard=%d pubQuicBlocked=%d", r3PrivQuicBlocked, privGuardIdx, r3PubQuicBlocked)
+	}
+	if r3HasGeoIP {
+		t.Errorf("rule3 (direct + disabled quic relay) must NOT emit bypass_countries geoip rule that could bypass fail-closed QUIC block")
+	}
+}
+
+func TestGenerateXrayJSON_RuleLevelQUIC_LocalDirectAndRelayBlock(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		localRelay     string
+		wantDNSDirect  bool
+		wantCatchAll   string
+	}{
+		{name: "local direct quic=block", localRelay: "direct", wantDNSDirect: true, wantCatchAll: "direct"},
+		{name: "local p1 quic=block", localRelay: "p1", wantDNSDirect: false, wantCatchAll: "outbound-p1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.UserConfig{
+				Role:        config.RoleGateway,
+				APIInbound:  10085,
+				TestInbound: 10809,
+				Gateway: config.GatewayConfig{
+					State:           "proxy",
+					Mode:            "tproxy",
+					LocalEnabled:    true,
+					LANEnabled:      false,
+					TProxyPort:      12345,
+					RelayAlias:      "direct",
+					LocalRelay:      tc.localRelay,
+					LocalQUICPolicy: "block",
+				},
+				CustomOutbounds: []config.CustomOutbound{
+					{Alias: "p1", Enabled: true, Config: map[string]interface{}{"protocol": "freedom"}},
+				},
+			}
+			parsed := decodeGeneratedXray(t, cfg)
+			assertGatewayPayloadSniffing(t, findInboundByTag(parsed, "tproxy-in"), "tproxy-in")
+
+			rules := parsed["routing"].(map[string]interface{})["rules"].([]interface{})
+			foundDirectDNS := false
+			pubQuicIdx, pubCatchIdx := -1, -1
+			var catchOut string
+			for i, raw := range rules {
+				r := raw.(map[string]interface{})
+				inbs := toStringSlice(r["inboundTag"])
+				if len(inbs) != 1 || inbs[0] != "tproxy-in" {
+					continue
+				}
+				if r["port"] == "53" && r["outboundTag"] == "direct" {
+					foundDirectDNS = true
+					continue
+				}
+				if len(toStringSlice(r["ip"])) > 0 {
+					continue
+				}
+				if protos := toStringSlice(r["protocol"]); len(protos) == 1 && protos[0] == "quic" && r["outboundTag"] == "blocked" {
+					pubQuicIdx = i
+				} else if r["port"] == nil && r["network"] == nil {
+					pubCatchIdx = i
+					catchOut, _ = r["outboundTag"].(string)
+				}
+			}
+			if foundDirectDNS != tc.wantDNSDirect {
+				t.Errorf("foundDirectDNS = %v, want %v", foundDirectDNS, tc.wantDNSDirect)
+			}
+			if !(pubQuicIdx >= 0 && pubCatchIdx > pubQuicIdx && catchOut == tc.wantCatchAll) {
+				t.Errorf("expected QUIC block (%d) before catch-all (%d -> %q, want %q)", pubQuicIdx, pubCatchIdx, catchOut, tc.wantCatchAll)
+			}
+		})
+	}
+}

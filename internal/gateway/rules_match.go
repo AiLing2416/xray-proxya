@@ -25,6 +25,8 @@ type profileNFTPlan struct {
 	Profile    config.GatewayRouteProfile
 	TCP        protoVerdict
 	UDP        protoVerdict
+	QUIC       protoVerdict
+	QUICActive bool
 	TProxyPort int
 	UseTProxy  bool
 }
@@ -46,12 +48,21 @@ func classifyProtoTarget(cfg *config.UserConfig, target string) protoVerdict {
 }
 
 func planProfileNFT(cfg *config.UserConfig, p config.GatewayRouteProfile, tproxyPorts map[string]int) profileNFTPlan {
-	plan := profileNFTPlan{
-		Profile: p,
-		TCP:     classifyProtoTarget(cfg, p.TCP),
-		UDP:     classifyProtoTarget(cfg, p.UDP),
+	globalQUIC := config.QUICPolicyUDP
+	if cfg != nil {
+		globalQUIC = cfg.Gateway.EffectiveQUICPolicy()
 	}
-	if plan.TCP == protoVerdictRelay || plan.UDP == protoVerdictRelay {
+	quicTarget := p.ResolvedQUICTarget(globalQUIC)
+	quicActive := p.NeedsQUICSniffing(globalQUIC)
+	plan := profileNFTPlan{
+		Profile:    p,
+		TCP:        classifyProtoTarget(cfg, p.TCP),
+		UDP:        classifyProtoTarget(cfg, p.UDP),
+		QUIC:       classifyProtoTarget(cfg, quicTarget),
+		QUICActive: quicActive,
+	}
+	needsQUICTProxy := quicActive && (plan.QUIC == protoVerdictRelay || plan.QUIC != plan.UDP)
+	if plan.TCP == protoVerdictRelay || plan.UDP == protoVerdictRelay || needsQUICTProxy {
 		port := tproxyPorts[p.ProfileKey()]
 		if port <= 0 && cfg != nil && p == cfg.Gateway.EffectiveDefaultProfile() {
 			port = cfg.Gateway.EffectiveTProxyPort()
@@ -63,7 +74,7 @@ func planProfileNFT(cfg *config.UserConfig, p config.GatewayRouteProfile, tproxy
 			if plan.TCP == protoVerdictRelay {
 				plan.TCP = protoVerdictBlock
 			}
-			if plan.UDP == protoVerdictRelay {
+			if plan.UDP == protoVerdictRelay || needsQUICTProxy {
 				plan.UDP = protoVerdictBlock
 			}
 		}
