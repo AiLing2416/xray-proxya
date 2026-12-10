@@ -1381,19 +1381,31 @@ func resolveRelayTargets(cfg *config.UserConfig, relayArgs []string) ([]config.C
 	}
 
 	addIfValid(cfg.Gateway.RelayAlias)
+	addIfValid(cfg.Gateway.TCPRelay)
+	addIfValid(cfg.Gateway.UDPRelay)
 	addIfValid(cfg.Gateway.LocalRelay)
-	if len(cfg.Gateway.ZoneDefaultRelays) > 0 {
-		ifaces := make([]string, 0, len(cfg.Gateway.ZoneDefaultRelays))
-		for iface := range cfg.Gateway.ZoneDefaultRelays {
+	addIfValid(cfg.Gateway.LocalTCPRelay)
+	addIfValid(cfg.Gateway.LocalUDPRelay)
+	addZoneMap := func(m map[string]string) {
+		if len(m) == 0 {
+			return
+		}
+		ifaces := make([]string, 0, len(m))
+		for iface := range m {
 			ifaces = append(ifaces, iface)
 		}
 		sort.Strings(ifaces)
 		for _, iface := range ifaces {
-			addIfValid(cfg.Gateway.ZoneDefaultRelays[iface])
+			addIfValid(m[iface])
 		}
 	}
+	addZoneMap(cfg.Gateway.ZoneDefaultRelays)
+	addZoneMap(cfg.Gateway.ZoneDefaultTCPRelays)
+	addZoneMap(cfg.Gateway.ZoneDefaultUDPRelays)
 	for _, rule := range cfg.Gateway.Rules {
 		addIfValid(rule.Target)
+		addIfValid(rule.TCPTarget)
+		addIfValid(rule.UDPTarget)
 	}
 	if len(selected) == 0 {
 		selected = selectAllOutbounds()

@@ -395,4 +395,48 @@ func TestDiffUserConfigMLDSA65(t *testing.T) {
 	}
 }
 
+func TestDiffUserConfig_GatewaySplitProxy(t *testing.T) {
+	active := &UserConfig{
+		Role: RoleGateway,
+		Gateway: GatewayConfig{
+			RelayAlias: "r1",
+			Rules: []GatewayRule{
+				{MAC: "52:54:00:83:00:11", Target: "r1"},
+			},
+		},
+	}
+	staging := &UserConfig{
+		Role: RoleGateway,
+		Gateway: GatewayConfig{
+			RelayAlias:           "r1",
+			TCPRelay:             "r2",
+			UDPRelay:             "r3",
+			QUICPolicy:           QUICPolicyTCP,
+			LocalRelay:           "block",
+			LocalTCPRelay:        "r2",
+			LocalUDPRelay:        "r1",
+			ZoneDefaultRelays:    map[string]string{"eth1": "r1"},
+			ZoneDefaultUDPRelays: map[string]string{"eth1": "r3"},
+			Rules: []GatewayRule{
+				{MAC: "52:54:00:83:00:11", Target: "r1", TCPTarget: "r2", UDPTarget: "direct"},
+			},
+		},
+	}
+
+	diffs := strings.Join(DiffUserConfig(active, staging), "\n")
+	for _, want := range []string{
+		"TCP Relay: (default) -> r2",
+		"UDP Relay: (default) -> r3",
+		"QUIC Policy: udp -> tcp",
+		"Local Target: (default) -> block tcp=r2 udp=r1",
+		"Zone eth1 Target: (default) -> r1 udp=r3",
+		"~ Rule: mac 52:54:00:83:00:11 (target: r1 -> r1 tcp=r2 udp=direct)",
+	} {
+		if !strings.Contains(diffs, want) {
+			t.Errorf("expected diff containing %q, got:\n%s", want, diffs)
+		}
+	}
+}
+
+
 

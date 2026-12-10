@@ -592,10 +592,12 @@ func CleanGuestAlias(raw string) (string, error) {
 }
 
 type GatewayRule struct {
-	MAC       string `json:"mac,omitempty"`       // normalized lowercase MAC e.g. "52:54:00:83:00:11"
-	IP        string `json:"ip,omitempty"`        // normalized IP or CIDR e.g. "192.168.1.95" or "10.0.0.0/24"
-	Interface string `json:"interface,omitempty"` // LAN interface e.g. "eth1"
-	Target    string `json:"target"`              // "direct", "block", or relay alias
+	MAC       string `json:"mac,omitempty"`        // normalized lowercase MAC e.g. "52:54:00:83:00:11"
+	IP        string `json:"ip,omitempty"`         // normalized IP or CIDR e.g. "192.168.1.95" or "10.0.0.0/24"
+	Interface string `json:"interface,omitempty"`  // LAN interface e.g. "eth1"
+	Target    string `json:"target"`               // "direct", "block", or relay alias (primary/fallback target)
+	TCPTarget string `json:"tcp_target,omitempty"` // optional TCP override ("direct", "block", or relay alias)
+	UDPTarget string `json:"udp_target,omitempty"` // optional UDP override ("direct", "block", or relay alias)
 }
 
 // GatewayDomainRule maps a destination domain pattern (matched via Xray sniffing
@@ -609,35 +611,64 @@ const (
 	DNSModeIntercept = "intercept"
 	DNSModeLocal     = "local"
 	DNSModeOff       = "off"
+
+	QUICPolicyUDP   = "udp"
+	QUICPolicyTCP   = "tcp"
+	QUICPolicyBlock = "block"
 )
 
+// GatewayRouteProfile describes the resolved effective targets for a gateway traffic path.
+// Primary is the explicit primary/fallback target (used for non-overridden protocols and
+// failover fallbackTag). TCP and UDP are the effective targets for TCP and UDP traffic.
+// Each target is "", "direct", "block", or an enabled relay alias.
+type GatewayRouteProfile struct {
+	Primary string `json:"primary,omitempty"`
+	TCP     string `json:"tcp,omitempty"`
+	UDP     string `json:"udp,omitempty"`
+}
+
+// GatewayTProxyBinding binds a distinct proxy-using GatewayRouteProfile to a TProxy port.
+type GatewayTProxyBinding struct {
+	Key     string
+	Port    int
+	IsBase  bool
+	Profile GatewayRouteProfile
+}
+
 type GatewayConfig struct {
-	LocalEnabled       bool                `json:"local_enabled"`
-	LANEnabled         bool                `json:"lan_enabled"`
-	Mode               string              `json:"mode,omitempty"`        // legacy mode field, superseded by TProxy as default
-	TUNEnabled         bool                `json:"tun_enabled,omitempty"` // standalone pure TUN adapter (proxya-tun) without nftables rules
-	FailOpen           bool                `json:"fail_open,omitempty"`   // allow traffic fallback if gateway startup/sync fails (default false = fail-closed)
-	RelayAlias         string              `json:"relay_alias"`
-	LocalRelay         string              `json:"local_relay,omitempty"`         // dedicated relay alias for local host traffic (local -> <relay>)
-	ZoneDefaultRelays  map[string]string   `json:"zone_default_relays,omitempty"` // per-interface default relay alias from zone rules
-	LANInterface       string              `json:"lan_interface"`
-	LANInterfaces      []string            `json:"lan_interfaces,omitempty"`
-	WANInterface       string              `json:"wan_interface,omitempty"`
-	NATDisabled        bool                `json:"nat_disabled,omitempty"`
-	Rules              []GatewayRule       `json:"rules,omitempty"`
-	DomainRules        []GatewayDomainRule `json:"domain_rules,omitempty"`
-	TProxyPort         int                 `json:"tproxy_port,omitempty"`
-	BypassDNS          []string            `json:"bypass_dns,omitempty"`
-	State              string              `json:"state,omitempty"` // "disabled", "forward-only", "proxy"
-	BypassCountries    []string            `json:"bypass_countries,omitempty"`
-	DNSMode            string              `json:"dns_mode,omitempty"` // "intercept" (default), "local", or "off"
-	DNSListen          string              `json:"dns_listen,omitempty"`
-	DNSStrategy        string              `json:"dns_strategy,omitempty"`
-	DNSServers         []string            `json:"dns_servers,omitempty"`
-	BootstrapDNS       string              `json:"bootstrap_dns,omitempty"` // single direct/encrypted DNS server for resolving proxy hostnames
-	DNSRecords         map[string][]string `json:"dns_records,omitempty"`
-	PortForwards       []PortForwardRule   `json:"port_forwards,omitempty"`
-	IsolatedInterfaces []string            `json:"isolated_interfaces,omitempty"`
+	LocalEnabled         bool                `json:"local_enabled"`
+	LANEnabled           bool                `json:"lan_enabled"`
+	Mode                 string              `json:"mode,omitempty"`        // legacy mode field, superseded by TProxy as default
+	TUNEnabled           bool                `json:"tun_enabled,omitempty"` // standalone pure TUN adapter (proxya-tun) without nftables rules
+	FailOpen             bool                `json:"fail_open,omitempty"`   // allow traffic fallback if gateway startup/sync fails (default false = fail-closed)
+	RelayAlias           string              `json:"relay_alias"`
+	TCPRelay             string              `json:"tcp_relay,omitempty"`               // global TCP override (set tcp_relay <target>)
+	UDPRelay             string              `json:"udp_relay,omitempty"`               // global UDP override (set udp_relay <target>)
+	QUICPolicy           string              `json:"quic_policy,omitempty"`             // global QUIC policy on split paths ("udp", "tcp", "block")
+	LocalRelay           string              `json:"local_relay,omitempty"`             // dedicated primary target for local host traffic (local -> <target>)
+	LocalTCPRelay        string              `json:"local_tcp_relay,omitempty"`         // dedicated TCP override for local host traffic (local -> ... tcp=<target>)
+	LocalUDPRelay        string              `json:"local_udp_relay,omitempty"`         // dedicated UDP override for local host traffic (local -> ... udp=<target>)
+	ZoneDefaultRelays    map[string]string   `json:"zone_default_relays,omitempty"`     // per-interface default primary target from zone rules
+	ZoneDefaultTCPRelays map[string]string   `json:"zone_default_tcp_relays,omitempty"` // per-interface TCP override from zone rules
+	ZoneDefaultUDPRelays map[string]string   `json:"zone_default_udp_relays,omitempty"` // per-interface UDP override from zone rules
+	LANInterface         string              `json:"lan_interface"`
+	LANInterfaces        []string            `json:"lan_interfaces,omitempty"`
+	WANInterface         string              `json:"wan_interface,omitempty"`
+	NATDisabled          bool                `json:"nat_disabled,omitempty"`
+	Rules                []GatewayRule       `json:"rules,omitempty"`
+	DomainRules          []GatewayDomainRule `json:"domain_rules,omitempty"`
+	TProxyPort           int                 `json:"tproxy_port,omitempty"`
+	BypassDNS            []string            `json:"bypass_dns,omitempty"`
+	State                string              `json:"state,omitempty"` // "disabled", "forward-only", "proxy"
+	BypassCountries      []string            `json:"bypass_countries,omitempty"`
+	DNSMode              string              `json:"dns_mode,omitempty"` // "intercept" (default), "local", or "off"
+	DNSListen            string              `json:"dns_listen,omitempty"`
+	DNSStrategy          string              `json:"dns_strategy,omitempty"`
+	DNSServers           []string            `json:"dns_servers,omitempty"`
+	BootstrapDNS         string              `json:"bootstrap_dns,omitempty"` // single direct/encrypted DNS server for resolving proxy hostnames
+	DNSRecords           map[string][]string `json:"dns_records,omitempty"`
+	PortForwards         []PortForwardRule   `json:"port_forwards,omitempty"`
+	IsolatedInterfaces   []string            `json:"isolated_interfaces,omitempty"`
 }
 
 type PortForwardRule struct {
@@ -946,45 +977,308 @@ func (g GatewayConfig) EffectiveTProxyPort() int {
 	return DefaultTProxyPort
 }
 
-func isRelayAliasTarget(target string) bool {
+// NormalizeGatewayTarget trims a gateway target and canonicalizes "direct" and "block" to lowercase.
+func NormalizeGatewayTarget(raw string) string {
+	t := strings.TrimSpace(raw)
+	if strings.EqualFold(t, "direct") {
+		return "direct"
+	}
+	if strings.EqualFold(t, "block") {
+		return "block"
+	}
+	return t
+}
+
+// IsRelayAliasTarget reports whether target names a proxy relay alias (non-empty and neither "direct" nor "block").
+func IsRelayAliasTarget(target string) bool {
 	t := strings.TrimSpace(target)
 	return t != "" && !strings.EqualFold(t, "direct") && !strings.EqualFold(t, "block")
 }
 
-// EffectiveRelayForInterface returns the effective proxy relay alias for traffic
-// arriving on iface: first checking ZoneDefaultRelays[iface], then interface-level
-// rules (Interface == iface, MAC == "", IP == ""), and finally falling back to
-// RelayAlias. Returns "" if no proxy relay is configured.
-func (g GatewayConfig) EffectiveRelayForInterface(iface string) string {
+func isRelayAliasTarget(target string) bool {
+	return IsRelayAliasTarget(target)
+}
+
+// NormalizeQUICPolicy validates and normalizes gateway QUIC policy ("udp", "tcp", or "block").
+func NormalizeQUICPolicy(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case QUICPolicyUDP:
+		return QUICPolicyUDP, nil
+	case QUICPolicyTCP:
+		return QUICPolicyTCP, nil
+	case QUICPolicyBlock:
+		return QUICPolicyBlock, nil
+	default:
+		return "", fmt.Errorf("invalid quic policy %q: must be udp, tcp, or block", raw)
+	}
+}
+
+// EffectiveQUICPolicy returns the effective gateway QUIC policy ("udp" when unset).
+func (g GatewayConfig) EffectiveQUICPolicy() string {
+	switch strings.ToLower(strings.TrimSpace(g.QUICPolicy)) {
+	case QUICPolicyTCP:
+		return QUICPolicyTCP
+	case QUICPolicyBlock:
+		return QUICPolicyBlock
+	default:
+		return QUICPolicyUDP
+	}
+}
+
+// ResolveGatewayRouteProfile computes a normalized GatewayRouteProfile from a primary target
+// and optional TCP/UDP overrides. Unset overrides fall back to primary.
+func ResolveGatewayRouteProfile(primary, tcpOverride, udpOverride string) GatewayRouteProfile {
+	p := NormalizeGatewayTarget(primary)
+	t := NormalizeGatewayTarget(tcpOverride)
+	u := NormalizeGatewayTarget(udpOverride)
+	if t == "" {
+		t = p
+	}
+	if u == "" {
+		u = p
+	}
+	return GatewayRouteProfile{
+		Primary: p,
+		TCP:     t,
+		UDP:     u,
+	}
+}
+
+// IsSplit reports whether effective TCP and UDP targets differ.
+func (p GatewayRouteProfile) IsSplit() bool {
+	return p.TCP != p.UDP
+}
+
+// UsesRelay reports whether at least one of effective TCP or UDP targets names a proxy relay alias.
+func (p GatewayRouteProfile) UsesRelay() bool {
+	return IsRelayAliasTarget(p.TCP) || IsRelayAliasTarget(p.UDP)
+}
+
+// IsPureDirect reports whether both effective TCP and UDP targets are "direct".
+func (p GatewayRouteProfile) IsPureDirect() bool {
+	return p.TCP == "direct" && p.UDP == "direct"
+}
+
+// IsPureBlock reports whether both effective TCP and UDP targets are "block".
+func (p GatewayRouteProfile) IsPureBlock() bool {
+	return p.TCP == "block" && p.UDP == "block"
+}
+
+// IsEmpty reports whether no target is configured at all.
+func (p GatewayRouteProfile) IsEmpty() bool {
+	return p.Primary == "" && p.TCP == "" && p.UDP == ""
+}
+
+// RelayAliases returns the distinct relay aliases referenced by Primary, TCP, and UDP in deterministic order.
+func (p GatewayRouteProfile) RelayAliases() []string {
+	var res []string
+	seen := make(map[string]bool, 3)
+	for _, t := range []string{p.Primary, p.TCP, p.UDP} {
+		if IsRelayAliasTarget(t) && !seen[t] {
+			seen[t] = true
+			res = append(res, t)
+		}
+	}
+	return res
+}
+
+// ProfileKey returns a canonical key uniquely identifying this routing profile.
+// For backward compatibility, a non-split single-relay profile whose Primary is either empty
+// or equal to the relay alias returns the relay alias itself.
+func (p GatewayRouteProfile) ProfileKey() string {
+	if IsRelayAliasTarget(p.TCP) && p.TCP == p.UDP && (p.Primary == "" || p.Primary == p.TCP) {
+		return p.TCP
+	}
+	return fmt.Sprintf("p:%s|t:%s|u:%s", p.Primary, p.TCP, p.UDP)
+}
+
+// EffectiveProfile returns the resolved routing profile for a GatewayRule.
+func (r GatewayRule) EffectiveProfile() GatewayRouteProfile {
+	return ResolveGatewayRouteProfile(r.Target, r.TCPTarget, r.UDPTarget)
+}
+
+// EffectiveDefaultProfile returns the resolved global default routing profile.
+func (g GatewayConfig) EffectiveDefaultProfile() GatewayRouteProfile {
+	return ResolveGatewayRouteProfile(g.RelayAlias, g.TCPRelay, g.UDPRelay)
+}
+
+// HasExplicitLocalProfile reports whether any explicit local routing target or protocol override is set.
+func (g GatewayConfig) HasExplicitLocalProfile() bool {
+	return strings.TrimSpace(g.LocalRelay) != "" ||
+		strings.TrimSpace(g.LocalTCPRelay) != "" ||
+		strings.TrimSpace(g.LocalUDPRelay) != ""
+}
+
+// EffectiveLocalProfile returns the resolved routing profile for local host traffic.
+// Explicit local fields never implicitly inherit global TCPRelay/UDPRelay.
+// When no explicit local fields are set, it falls back to EffectiveDefaultProfile if LocalEnabled is true,
+// or returns an empty profile if LocalEnabled is false.
+func (g GatewayConfig) EffectiveLocalProfile() GatewayRouteProfile {
+	if g.HasExplicitLocalProfile() {
+		return ResolveGatewayRouteProfile(g.LocalRelay, g.LocalTCPRelay, g.LocalUDPRelay)
+	}
+	if !g.LocalEnabled {
+		return GatewayRouteProfile{}
+	}
+	return g.EffectiveDefaultProfile()
+}
+
+// HasExplicitZoneDefault reports whether iface has an explicit zone default target or protocol override.
+func (g GatewayConfig) HasExplicitZoneDefault(iface string) bool {
+	iface = strings.TrimSpace(iface)
+	if iface == "" {
+		return false
+	}
+	if strings.TrimSpace(g.ZoneDefaultRelays[iface]) != "" {
+		return true
+	}
+	if strings.TrimSpace(g.ZoneDefaultTCPRelays[iface]) != "" {
+		return true
+	}
+	if strings.TrimSpace(g.ZoneDefaultUDPRelays[iface]) != "" {
+		return true
+	}
+	return false
+}
+
+// EffectiveZoneDefaultProfile returns the resolved routing profile for iface from explicit zone defaults
+// (without consulting Gateway.Rules and without implicitly inheriting global TCPRelay/UDPRelay).
+// Falls back to EffectiveDefaultProfile if iface has no explicit zone default.
+func (g GatewayConfig) EffectiveZoneDefaultProfile(iface string) GatewayRouteProfile {
+	iface = strings.TrimSpace(iface)
+	if iface != "" && g.HasExplicitZoneDefault(iface) {
+		return ResolveGatewayRouteProfile(
+			g.ZoneDefaultRelays[iface],
+			g.ZoneDefaultTCPRelays[iface],
+			g.ZoneDefaultUDPRelays[iface],
+		)
+	}
+	return g.EffectiveDefaultProfile()
+}
+
+// EffectiveProfileForInterface returns the resolved routing profile for traffic arriving on iface:
+// first checking explicit zone defaults, then interface-only rules (Interface == iface, MAC == "", IP == ""),
+// and finally falling back to EffectiveDefaultProfile.
+func (g GatewayConfig) EffectiveProfileForInterface(iface string) GatewayRouteProfile {
 	iface = strings.TrimSpace(iface)
 	if iface != "" {
-		if r, ok := g.ZoneDefaultRelays[iface]; ok && isRelayAliasTarget(r) {
-			return strings.TrimSpace(r)
+		if g.HasExplicitZoneDefault(iface) {
+			return ResolveGatewayRouteProfile(
+				g.ZoneDefaultRelays[iface],
+				g.ZoneDefaultTCPRelays[iface],
+				g.ZoneDefaultUDPRelays[iface],
+			)
 		}
 		for _, rule := range g.Rules {
 			if strings.TrimSpace(rule.Interface) == iface &&
 				strings.TrimSpace(rule.MAC) == "" &&
-				strings.TrimSpace(rule.IP) == "" &&
-				isRelayAliasTarget(rule.Target) {
-				return strings.TrimSpace(rule.Target)
+				strings.TrimSpace(rule.IP) == "" {
+				return rule.EffectiveProfile()
 			}
 		}
 	}
-	if isRelayAliasTarget(g.RelayAlias) {
-		return strings.TrimSpace(g.RelayAlias)
+	return g.EffectiveDefaultProfile()
+}
+
+func (g GatewayConfig) sortedZoneDefaultInterfaces() []string {
+	ifaceSet := make(map[string]bool)
+	for iface := range g.ZoneDefaultRelays {
+		ifaceSet[iface] = true
+	}
+	for iface := range g.ZoneDefaultTCPRelays {
+		ifaceSet[iface] = true
+	}
+	for iface := range g.ZoneDefaultUDPRelays {
+		ifaceSet[iface] = true
+	}
+	if len(ifaceSet) == 0 {
+		return nil
+	}
+	ifaces := make([]string, 0, len(ifaceSet))
+	for iface := range ifaceSet {
+		ifaces = append(ifaces, iface)
+	}
+	sort.Strings(ifaces)
+	return ifaces
+}
+
+// HasAnySplitProfile reports whether any active gateway path (global default, local, zone default, or rule)
+// has distinct effective TCP and UDP targets.
+func (g GatewayConfig) HasAnySplitProfile() bool {
+	if g.EffectiveDefaultProfile().IsSplit() {
+		return true
+	}
+	if (g.LocalEnabled || g.HasExplicitLocalProfile()) && g.EffectiveLocalProfile().IsSplit() {
+		return true
+	}
+	for _, iface := range g.sortedZoneDefaultInterfaces() {
+		if g.EffectiveZoneDefaultProfile(iface).IsSplit() {
+			return true
+		}
+	}
+	for _, rule := range g.Rules {
+		if rule.EffectiveProfile().IsSplit() {
+			return true
+		}
+	}
+	return false
+}
+
+// EffectiveRelayForInterface returns the effective proxy relay alias for traffic
+// arriving on iface: first checking ZoneDefault*, then interface-level
+// rules (Interface == iface, MAC == "", IP == ""), and finally falling back to
+// the global default profile. Returns "" if no proxy relay is configured.
+func (g GatewayConfig) EffectiveRelayForInterface(iface string) string {
+	iface = strings.TrimSpace(iface)
+	if iface != "" {
+		if g.HasExplicitZoneDefault(iface) {
+			zp := g.EffectiveZoneDefaultProfile(iface)
+			if IsRelayAliasTarget(zp.TCP) {
+				return zp.TCP
+			}
+			if IsRelayAliasTarget(zp.UDP) {
+				return zp.UDP
+			}
+		}
+		for _, rule := range g.Rules {
+			if strings.TrimSpace(rule.Interface) == iface &&
+				strings.TrimSpace(rule.MAC) == "" &&
+				strings.TrimSpace(rule.IP) == "" {
+				rp := rule.EffectiveProfile()
+				if IsRelayAliasTarget(rp.TCP) {
+					return rp.TCP
+				}
+				if IsRelayAliasTarget(rp.UDP) {
+					return rp.UDP
+				}
+			}
+		}
+	}
+	dp := g.EffectiveDefaultProfile()
+	if IsRelayAliasTarget(dp.TCP) {
+		return dp.TCP
+	}
+	if IsRelayAliasTarget(dp.UDP) {
+		return dp.UDP
 	}
 	return ""
 }
 
-// EffectiveLocalRelay returns the relay alias to use for local host outbound
-// traffic when LocalEnabled is true: LocalRelay if configured, otherwise RelayAlias.
+// EffectiveLocalRelay returns the primary proxy relay alias to use for local host outbound
+// traffic when LocalEnabled is true: checking explicit local profile first, otherwise global default.
 // Returns "" if neither names a proxy relay.
 func (g GatewayConfig) EffectiveLocalRelay() string {
-	if isRelayAliasTarget(g.LocalRelay) {
-		return strings.TrimSpace(g.LocalRelay)
+	var p GatewayRouteProfile
+	if g.HasExplicitLocalProfile() {
+		p = g.EffectiveLocalProfile()
+	} else {
+		p = g.EffectiveDefaultProfile()
 	}
-	if isRelayAliasTarget(g.RelayAlias) {
-		return strings.TrimSpace(g.RelayAlias)
+	if IsRelayAliasTarget(p.TCP) {
+		return p.TCP
+	}
+	if IsRelayAliasTarget(p.UDP) {
+		return p.UDP
 	}
 	return ""
 }
@@ -1114,17 +1408,13 @@ func ValidateGatewayRule(rule GatewayRule) (GatewayRule, error) {
 		}
 	}
 
-	target := strings.TrimSpace(rule.Target)
+	target := NormalizeGatewayTarget(rule.Target)
 	if target == "" {
 		return rule, errors.New("gateway rule target cannot be empty")
 	}
-	if strings.EqualFold(target, "direct") {
-		norm.Target = "direct"
-	} else if strings.EqualFold(target, "block") {
-		norm.Target = "block"
-	} else {
-		norm.Target = target
-	}
+	norm.Target = target
+	norm.TCPTarget = NormalizeGatewayTarget(rule.TCPTarget)
+	norm.UDPTarget = NormalizeGatewayTarget(rule.UDPTarget)
 	return norm, nil
 }
 
@@ -1482,49 +1772,87 @@ func ValidateGatewayPorts(userCfg *UserConfig) error {
 }
 
 // ValidateGatewayRuleTargets verifies that every relay target referenced by the
-// gateway configuration (default RelayAlias, LocalRelay, ZoneDefaultRelays, and Rules)
-// still names an existing, enabled custom outbound. It protects against rules becoming
-// dangling after a relay is deleted or disabled.
+// gateway configuration (default RelayAlias/TCPRelay/UDPRelay, Local*, ZoneDefault*,
+// Rules, and DomainRules) still names an existing, enabled custom outbound, and
+// validates global QUIC policy and TCP/UDP split completeness.
 func ValidateGatewayRuleTargets(userCfg *UserConfig) error {
 	if userCfg == nil {
 		return nil
 	}
-	if relay := strings.TrimSpace(userCfg.Gateway.RelayAlias); isRelayAliasTarget(relay) {
+	gw := &userCfg.Gateway
+	if strings.TrimSpace(gw.QUICPolicy) != "" {
+		if _, err := NormalizeQUICPolicy(gw.QUICPolicy); err != nil {
+			return fmt.Errorf("gateway %w", err)
+		}
+	}
+	if (strings.TrimSpace(gw.TCPRelay) != "") != (strings.TrimSpace(gw.UDPRelay) != "") &&
+		strings.TrimSpace(gw.RelayAlias) == "" {
+		return fmt.Errorf("gateway tcp_relay/udp_relay requires a primary relay_alias (or both tcp_relay and udp_relay)")
+	}
+	if relay := NormalizeGatewayTarget(gw.RelayAlias); IsRelayAliasTarget(relay) {
 		if !GatewayRelayActive(userCfg, relay) {
 			return fmt.Errorf("gateway default relay %q does not exist or is disabled; update relay or delete/enable the outbound first", relay)
 		}
 	}
-	if localRelay := strings.TrimSpace(userCfg.Gateway.LocalRelay); isRelayAliasTarget(localRelay) {
+	if tcpRelay := NormalizeGatewayTarget(gw.TCPRelay); IsRelayAliasTarget(tcpRelay) {
+		if !GatewayRelayActive(userCfg, tcpRelay) {
+			return fmt.Errorf("gateway default tcp_relay %q does not exist or is disabled; update tcp_relay or enable the outbound first", tcpRelay)
+		}
+	}
+	if udpRelay := NormalizeGatewayTarget(gw.UDPRelay); IsRelayAliasTarget(udpRelay) {
+		if !GatewayRelayActive(userCfg, udpRelay) {
+			return fmt.Errorf("gateway default udp_relay %q does not exist or is disabled; update udp_relay or enable the outbound first", udpRelay)
+		}
+	}
+	if localRelay := NormalizeGatewayTarget(gw.LocalRelay); IsRelayAliasTarget(localRelay) {
 		if !GatewayRelayActive(userCfg, localRelay) {
 			return fmt.Errorf("gateway local relay %q does not exist or is disabled; update local rule or enable the outbound first", localRelay)
 		}
 	}
-	if len(userCfg.Gateway.ZoneDefaultRelays) > 0 {
-		ifaces := make([]string, 0, len(userCfg.Gateway.ZoneDefaultRelays))
-		for iface := range userCfg.Gateway.ZoneDefaultRelays {
-			ifaces = append(ifaces, iface)
+	if localTCP := NormalizeGatewayTarget(gw.LocalTCPRelay); IsRelayAliasTarget(localTCP) {
+		if !GatewayRelayActive(userCfg, localTCP) {
+			return fmt.Errorf("gateway local tcp relay %q does not exist or is disabled; update local rule or enable the outbound first", localTCP)
 		}
-		sort.Strings(ifaces)
-		for _, iface := range ifaces {
-			if zr := strings.TrimSpace(userCfg.Gateway.ZoneDefaultRelays[iface]); isRelayAliasTarget(zr) {
-				if !GatewayRelayActive(userCfg, zr) {
-					return fmt.Errorf("gateway zone %q default relay %q does not exist or is disabled; update zone rule or enable the outbound first", iface, zr)
-				}
+	}
+	if localUDP := NormalizeGatewayTarget(gw.LocalUDPRelay); IsRelayAliasTarget(localUDP) {
+		if !GatewayRelayActive(userCfg, localUDP) {
+			return fmt.Errorf("gateway local udp relay %q does not exist or is disabled; update local rule or enable the outbound first", localUDP)
+		}
+	}
+	if gw.LocalEnabled && gw.EffectiveLocalProfile().TCP == "block" {
+		return fmt.Errorf("gateway local rule cannot resolve TCP target to 'block'")
+	}
+	for _, iface := range gw.sortedZoneDefaultInterfaces() {
+		if zr := NormalizeGatewayTarget(gw.ZoneDefaultRelays[iface]); IsRelayAliasTarget(zr) {
+			if !GatewayRelayActive(userCfg, zr) {
+				return fmt.Errorf("gateway zone %q default relay %q does not exist or is disabled; update zone rule or enable the outbound first", iface, zr)
+			}
+		}
+		if zt := NormalizeGatewayTarget(gw.ZoneDefaultTCPRelays[iface]); IsRelayAliasTarget(zt) {
+			if !GatewayRelayActive(userCfg, zt) {
+				return fmt.Errorf("gateway zone %q tcp relay %q does not exist or is disabled; update zone rule or enable the outbound first", iface, zt)
+			}
+		}
+		if zu := NormalizeGatewayTarget(gw.ZoneDefaultUDPRelays[iface]); IsRelayAliasTarget(zu) {
+			if !GatewayRelayActive(userCfg, zu) {
+				return fmt.Errorf("gateway zone %q udp relay %q does not exist or is disabled; update zone rule or enable the outbound first", iface, zu)
 			}
 		}
 	}
-	for _, rule := range userCfg.Gateway.Rules {
-		target := strings.TrimSpace(rule.Target)
-		if target == "" || strings.EqualFold(target, "direct") || strings.EqualFold(target, "block") {
-			continue
-		}
-		if !GatewayRelayActive(userCfg, target) {
-			return fmt.Errorf("gateway rule (MAC=%q, IP=%q, Interface=%q) targets relay %q which does not exist or is disabled; delete or update the rule first", rule.MAC, rule.IP, rule.Interface, target)
+	for _, rule := range gw.Rules {
+		for _, target := range []string{rule.Target, rule.TCPTarget, rule.UDPTarget} {
+			t := NormalizeGatewayTarget(target)
+			if !IsRelayAliasTarget(t) {
+				continue
+			}
+			if !GatewayRelayActive(userCfg, t) {
+				return fmt.Errorf("gateway rule (MAC=%q, IP=%q, Interface=%q) targets relay %q which does not exist or is disabled; delete or update the rule first", rule.MAC, rule.IP, rule.Interface, t)
+			}
 		}
 	}
-	for _, rule := range userCfg.Gateway.DomainRules {
-		target := strings.TrimSpace(rule.Target)
-		if target == "" || strings.EqualFold(target, "direct") || strings.EqualFold(target, "block") {
+	for _, rule := range gw.DomainRules {
+		target := NormalizeGatewayTarget(rule.Target)
+		if !IsRelayAliasTarget(target) {
 			continue
 		}
 		if !GatewayRelayActive(userCfg, target) {
@@ -1547,47 +1875,57 @@ func GatewayRelayActive(userCfg *UserConfig, alias string) bool {
 	return false
 }
 
-// GatewayTProxyPorts returns a map of relay aliases to their allocated TProxy ports.
-// The default relay alias (if set and not direct/block) uses basePort (default DefaultTProxyPort).
-// Additional relay targets specified in LocalRelay, ZoneDefaultRelays, or Gateway.Rules receive basePort + len(ports).
-func GatewayTProxyPorts(userCfg *UserConfig) map[string]int {
-	ports := make(map[string]int)
+// GatewayTProxyBindings returns the deduplicated, deterministically ordered list of
+// proxy-using GatewayRouteProfiles and their allocated TProxy listener ports.
+// The global default profile (if it uses a proxy relay) owns basePort (IsBase: true).
+// Otherwise, the first proxy-using profile from local, sorted zone defaults, or Gateway.Rules
+// owns basePort, and each subsequent distinct profile receives basePort + idx.
+func GatewayTProxyBindings(userCfg *UserConfig) []GatewayTProxyBinding {
 	if userCfg == nil {
-		return ports
+		return nil
 	}
 	basePort := userCfg.Gateway.EffectiveTProxyPort()
-	defaultRelay := strings.TrimSpace(userCfg.Gateway.RelayAlias)
-	addTarget := func(target string) {
-		t := strings.TrimSpace(target)
-		if !isRelayAliasTarget(t) {
+	var bindings []GatewayTProxyBinding
+	seen := make(map[string]bool)
+	addProfile := func(p GatewayRouteProfile) {
+		if !p.UsesRelay() {
 			return
 		}
-		if _, exists := ports[t]; !exists {
-			if len(ports) == 0 && !isRelayAliasTarget(defaultRelay) {
-				ports[t] = basePort
-			} else {
-				ports[t] = basePort + len(ports)
-			}
+		key := p.ProfileKey()
+		if seen[key] {
+			return
 		}
+		seen[key] = true
+		idx := len(bindings)
+		bindings = append(bindings, GatewayTProxyBinding{
+			Key:     key,
+			Port:    basePort + idx,
+			IsBase:  idx == 0,
+			Profile: p,
+		})
 	}
-	if isRelayAliasTarget(defaultRelay) {
-		ports[defaultRelay] = basePort
+
+	addProfile(userCfg.Gateway.EffectiveDefaultProfile())
+	if userCfg.Gateway.LocalEnabled || userCfg.Gateway.HasExplicitLocalProfile() {
+		addProfile(userCfg.Gateway.EffectiveLocalProfile())
 	}
-	if localRelay := strings.TrimSpace(userCfg.Gateway.LocalRelay); isRelayAliasTarget(localRelay) {
-		addTarget(localRelay)
-	}
-	if len(userCfg.Gateway.ZoneDefaultRelays) > 0 {
-		ifaces := make([]string, 0, len(userCfg.Gateway.ZoneDefaultRelays))
-		for iface := range userCfg.Gateway.ZoneDefaultRelays {
-			ifaces = append(ifaces, iface)
-		}
-		sort.Strings(ifaces)
-		for _, iface := range ifaces {
-			addTarget(userCfg.Gateway.ZoneDefaultRelays[iface])
-		}
+	for _, iface := range userCfg.Gateway.sortedZoneDefaultInterfaces() {
+		addProfile(userCfg.Gateway.EffectiveZoneDefaultProfile(iface))
 	}
 	for _, rule := range userCfg.Gateway.Rules {
-		addTarget(rule.Target)
+		addProfile(rule.EffectiveProfile())
+	}
+	return bindings
+}
+
+// GatewayTProxyPorts returns a map of profile keys to their allocated TProxy ports.
+// For non-split single-relay profiles, the profile key equals the relay alias, preserving
+// full backward compatibility.
+func GatewayTProxyPorts(userCfg *UserConfig) map[string]int {
+	bindings := GatewayTProxyBindings(userCfg)
+	ports := make(map[string]int, len(bindings))
+	for _, b := range bindings {
+		ports[b.Key] = b.Port
 	}
 	return ports
 }
@@ -2946,8 +3284,14 @@ func defaultGatewayConfLoader(staging bool, userCfg *UserConfig) (*GatewayConfig
 				if p, err := strconv.Atoi(v); err == nil {
 					gw.TProxyPort = p
 				}
-			case "relay":
-				gw.RelayAlias = v
+			case "relay", "relay_alias":
+				gw.RelayAlias = NormalizeGatewayTarget(v)
+			case "tcp_relay", "tcp_relay_alias":
+				gw.TCPRelay = NormalizeGatewayTarget(v)
+			case "udp_relay", "udp_relay_alias":
+				gw.UDPRelay = NormalizeGatewayTarget(v)
+			case "quic", "quic_policy":
+				gw.QUICPolicy = strings.ToLower(strings.TrimSpace(v))
 			case "local", "local_enabled":
 				vLow := strings.ToLower(v)
 				gw.LocalEnabled = (vLow == "true" || vLow == "1" || vLow == "yes" || vLow == "on")

@@ -230,11 +230,66 @@ func DiffUserConfig(active, staging *UserConfig) []string {
 		}
 		gwDiffs = append(gwDiffs, fmt.Sprintf("  ~ Relay: %s -> %s", actR, stgR))
 	}
+	if active.Gateway.TCPRelay != staging.Gateway.TCPRelay {
+		actT := active.Gateway.TCPRelay
+		if actT == "" {
+			actT = "(default)"
+		}
+		stgT := staging.Gateway.TCPRelay
+		if stgT == "" {
+			stgT = "(default)"
+		}
+		gwDiffs = append(gwDiffs, fmt.Sprintf("  ~ TCP Relay: %s -> %s", actT, stgT))
+	}
+	if active.Gateway.UDPRelay != staging.Gateway.UDPRelay {
+		actU := active.Gateway.UDPRelay
+		if actU == "" {
+			actU = "(default)"
+		}
+		stgU := staging.Gateway.UDPRelay
+		if stgU == "" {
+			stgU = "(default)"
+		}
+		gwDiffs = append(gwDiffs, fmt.Sprintf("  ~ UDP Relay: %s -> %s", actU, stgU))
+	}
+	if active.Gateway.EffectiveQUICPolicy() != staging.Gateway.EffectiveQUICPolicy() {
+		gwDiffs = append(gwDiffs, fmt.Sprintf("  ~ QUIC Policy: %s -> %s", active.Gateway.EffectiveQUICPolicy(), staging.Gateway.EffectiveQUICPolicy()))
+	}
 	if active.Gateway.LocalEnabled != staging.Gateway.LocalEnabled {
 		gwDiffs = append(gwDiffs, fmt.Sprintf("  ~ Local Proxy: %v -> %v", active.Gateway.LocalEnabled, staging.Gateway.LocalEnabled))
 	}
+	if active.Gateway.LocalRelay != staging.Gateway.LocalRelay ||
+		active.Gateway.LocalTCPRelay != staging.Gateway.LocalTCPRelay ||
+		active.Gateway.LocalUDPRelay != staging.Gateway.LocalUDPRelay {
+		actL := formatTargetSpec(active.Gateway.LocalRelay, active.Gateway.LocalTCPRelay, active.Gateway.LocalUDPRelay, "(default)")
+		stgL := formatTargetSpec(staging.Gateway.LocalRelay, staging.Gateway.LocalTCPRelay, staging.Gateway.LocalUDPRelay, "(default)")
+		gwDiffs = append(gwDiffs, fmt.Sprintf("  ~ Local Target: %s -> %s", actL, stgL))
+	}
 	if active.Gateway.LANEnabled != staging.Gateway.LANEnabled {
 		gwDiffs = append(gwDiffs, fmt.Sprintf("  ~ LAN Proxy: %v -> %v", active.Gateway.LANEnabled, staging.Gateway.LANEnabled))
+	}
+	if !reflect.DeepEqual(active.Gateway.ZoneDefaultRelays, staging.Gateway.ZoneDefaultRelays) ||
+		!reflect.DeepEqual(active.Gateway.ZoneDefaultTCPRelays, staging.Gateway.ZoneDefaultTCPRelays) ||
+		!reflect.DeepEqual(active.Gateway.ZoneDefaultUDPRelays, staging.Gateway.ZoneDefaultUDPRelays) {
+		ifaceSet := make(map[string]bool)
+		for _, iface := range active.Gateway.sortedZoneDefaultInterfaces() {
+			ifaceSet[iface] = true
+		}
+		for _, iface := range staging.Gateway.sortedZoneDefaultInterfaces() {
+			ifaceSet[iface] = true
+		}
+		ifaces := make([]string, 0, len(ifaceSet))
+		for iface := range ifaceSet {
+			ifaces = append(ifaces, iface)
+		}
+		sort.Strings(ifaces)
+		for _, iface := range ifaces {
+			actZ := formatTargetSpec(active.Gateway.ZoneDefaultRelays[iface], active.Gateway.ZoneDefaultTCPRelays[iface], active.Gateway.ZoneDefaultUDPRelays[iface], "(default)")
+			stgZ := formatTargetSpec(staging.Gateway.ZoneDefaultRelays[iface], staging.Gateway.ZoneDefaultTCPRelays[iface], staging.Gateway.ZoneDefaultUDPRelays[iface], "(default)")
+			if actZ != stgZ {
+				gwDiffs = append(gwDiffs, fmt.Sprintf("  ~ Zone %s Target: %s -> %s", iface, actZ, stgZ))
+			}
+		}
 	}
 	if !reflect.DeepEqual(active.Gateway.EffectiveLANInterfaces(), staging.Gateway.EffectiveLANInterfaces()) {
 		gwDiffs = append(gwDiffs, fmt.Sprintf("  ~ LAN Interfaces: %v -> %v", active.Gateway.EffectiveLANInterfaces(), staging.Gateway.EffectiveLANInterfaces()))
@@ -257,9 +312,10 @@ func DiffUserConfig(active, staging *UserConfig) []string {
 
 		for _, stg := range staging.Gateway.Rules {
 			stgKey := gatewayRuleSelectorKey(stg)
+			stgTargetSpec := formatGatewayRuleTarget(stg)
 			matchedIdx := -1
 			for i, act := range active.Gateway.Rules {
-				if !activeUsed[i] && gatewayRuleSelectorKey(act) == stgKey && act.Target == stg.Target {
+				if !activeUsed[i] && gatewayRuleSelectorKey(act) == stgKey && formatGatewayRuleTarget(act) == stgTargetSpec {
 					matchedIdx = i
 					break
 				}
@@ -276,16 +332,9 @@ func DiffUserConfig(active, staging *UserConfig) []string {
 			if matchedIdx != -1 {
 				activeUsed[matchedIdx] = true
 				act := active.Gateway.Rules[matchedIdx]
-				actTarget := act.Target
-				if actTarget == "" {
-					actTarget = "direct"
-				}
-				stgTarget := stg.Target
-				if stgTarget == "" {
-					stgTarget = "direct"
-				}
-				if actTarget != stgTarget {
-					ruleDiffs = append(ruleDiffs, fmt.Sprintf("    ~ Rule: %s (target: %s -> %s)", formatRuleSelector(stg), actTarget, stgTarget))
+				actTargetSpec := formatGatewayRuleTarget(act)
+				if actTargetSpec != stgTargetSpec {
+					ruleDiffs = append(ruleDiffs, fmt.Sprintf("    ~ Rule: %s (target: %s -> %s)", formatRuleSelector(stg), actTargetSpec, stgTargetSpec))
 				}
 			} else {
 				ruleDiffs = append(ruleDiffs, fmt.Sprintf("    + Rule: %s", formatGatewayRuleDesc(stg)))
@@ -526,12 +575,33 @@ func formatRuleSelector(r GatewayRule) string {
 	return strings.Join(parts, " ")
 }
 
-func formatGatewayRuleDesc(r GatewayRule) string {
-	target := r.Target
-	if target == "" {
-		target = "direct"
+func formatTargetSpec(primary, tcpTarget, udpTarget, emptyDefault string) string {
+	p := strings.TrimSpace(primary)
+	t := strings.TrimSpace(tcpTarget)
+	u := strings.TrimSpace(udpTarget)
+	if p == "" && t == "" && u == "" {
+		return emptyDefault
 	}
-	return fmt.Sprintf("%s -> %s", formatRuleSelector(r), target)
+	if p == "" {
+		p = emptyDefault
+	}
+	var parts []string
+	parts = append(parts, p)
+	if t != "" {
+		parts = append(parts, "tcp="+t)
+	}
+	if u != "" {
+		parts = append(parts, "udp="+u)
+	}
+	return strings.Join(parts, " ")
+}
+
+func formatGatewayRuleTarget(r GatewayRule) string {
+	return formatTargetSpec(r.Target, r.TCPTarget, r.UDPTarget, "direct")
+}
+
+func formatGatewayRuleDesc(r GatewayRule) string {
+	return fmt.Sprintf("%s -> %s", formatRuleSelector(r), formatGatewayRuleTarget(r))
 }
 
 func formatGatewayDomainRuleDesc(r GatewayDomainRule) string {

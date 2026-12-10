@@ -230,6 +230,9 @@ func Compile(ast *ConfigAST, opts ...CompileOption) (*config.GatewayConfig, erro
 	// 4. Process Global Settings (set ...)
 	var localExplicit *bool
 	var lanExplicit *bool
+	setRelayExplicit := false
+	setTCPRelayLine := 0
+	setUDPRelayLine := 0
 	for _, s := range ast.Sets {
 		k := strings.ToLower(strings.TrimSpace(s.Key))
 		v := strings.TrimSpace(s.Value)
@@ -357,13 +360,34 @@ func Compile(ast *ConfigAST, opts ...CompileOption) (*config.GatewayConfig, erro
 				gwConfig.BootstrapDNS = norm
 			}
 		case "relay", "relay_alias":
-			vTrim := strings.TrimSpace(v)
-			if vTrim != "" {
-				if err := validateTarget(vTrim, s.Line); err != nil {
+			vNorm := config.NormalizeGatewayTarget(v)
+			if vNorm != "" {
+				if err := validateTarget(vNorm, s.Line); err != nil {
 					return nil, err
 				}
+				setRelayExplicit = true
 			}
-			gwConfig.RelayAlias = vTrim
+			gwConfig.RelayAlias = vNorm
+		case "tcp_relay", "tcp_relay_alias":
+			vNorm := config.NormalizeGatewayTarget(v)
+			if err := validateTarget(vNorm, s.Line); err != nil {
+				return nil, err
+			}
+			gwConfig.TCPRelay = vNorm
+			setTCPRelayLine = s.Line
+		case "udp_relay", "udp_relay_alias":
+			vNorm := config.NormalizeGatewayTarget(v)
+			if err := validateTarget(vNorm, s.Line); err != nil {
+				return nil, err
+			}
+			gwConfig.UDPRelay = vNorm
+			setUDPRelayLine = s.Line
+		case "quic", "quic_policy":
+			norm, err := config.NormalizeQUICPolicy(v)
+			if err != nil {
+				return nil, &CompileError{Line: s.Line, Msg: err.Error()}
+			}
+			gwConfig.QUICPolicy = norm
 		case "local", "local_enabled":
 			b, err := parseBoolValue(v)
 			if err != nil {
@@ -406,6 +430,21 @@ func Compile(ast *ConfigAST, opts ...CompileOption) (*config.GatewayConfig, erro
 		}
 	}
 
+	if (gwConfig.TCPRelay != "") != (gwConfig.UDPRelay != "") && !setRelayExplicit {
+		errLine := setTCPRelayLine
+		which := "tcp_relay"
+		other := "udp_relay"
+		if gwConfig.UDPRelay != "" {
+			errLine = setUDPRelayLine
+			which = "udp_relay"
+			other = "tcp_relay"
+		}
+		return nil, &CompileError{
+			Line: errLine,
+			Msg:  fmt.Sprintf("set %s requires 'set relay <target>' (or an explicit 'set %s <target>')", which, other),
+		}
+	}
+
 	if gwConfig.WANInterface != "" {
 		for _, lan := range gwConfig.LANInterfaces {
 			if lan == gwConfig.WANInterface {
@@ -428,13 +467,62 @@ func Compile(ast *ConfigAST, opts ...CompileOption) (*config.GatewayConfig, erro
 		return nil
 	}
 
-	// Pass 1: Validate targets/isolate options, resolve local rule, zone defaults, and RelayAlias.
+	extractProtoOverrides := func(r RuleAST) (string, string, error) {
+		var tcpTarget, udpTarget string
+		seenTCP, seenUDP := false, false
+		for _, opt := range r.Options {
+			k := strings.ToLower(strings.TrimSpace(opt.Key))
+			switch k {
+			case "tcp":
+				if seenTCP {
+					return "", "", &CompileError{Line: r.Line, Msg: "duplicate tcp= option on rule"}
+				}
+				seenTCP = true
+				val := config.NormalizeGatewayTarget(opt.Value)
+				if val == "" {
+					return "", "", &CompileError{Line: r.Line, Msg: "tcp= option cannot be empty"}
+				}
+				if err := validateTarget(val, r.Line); err != nil {
+					return "", "", err
+				}
+				tcpTarget = val
+			case "udp":
+				if seenUDP {
+					return "", "", &CompileError{Line: r.Line, Msg: "duplicate udp= option on rule"}
+				}
+				seenUDP = true
+				val := config.NormalizeGatewayTarget(opt.Value)
+				if val == "" {
+					return "", "", &CompileError{Line: r.Line, Msg: "udp= option cannot be empty"}
+				}
+				if err := validateTarget(val, r.Line); err != nil {
+					return "", "", err
+				}
+				udpTarget = val
+			}
+		}
+		return tcpTarget, udpTarget, nil
+	}
+
+	type parsedRuleOverrides struct {
+		tcp string
+		udp string
+	}
+	ruleOverrides := make([]parsedRuleOverrides, len(ast.Rules))
+
+	// Pass 1: Validate targets/isolate/tcp/udp options, resolve local rule, zone defaults, and RelayAlias.
 	hasProxyZone := false
 	lanZoneDirect := false
-	for _, r := range ast.Rules {
-		if err := validateTarget(r.Target, r.Line); err != nil {
+	for idx, r := range ast.Rules {
+		rTarget := config.NormalizeGatewayTarget(r.Target)
+		if err := validateTarget(rTarget, r.Line); err != nil {
 			return nil, err
 		}
+		rTCP, rUDP, err := extractProtoOverrides(r)
+		if err != nil {
+			return nil, err
+		}
+		ruleOverrides[idx] = parsedRuleOverrides{tcp: rTCP, udp: rUDP}
 
 		isIsolate := false
 		if isoVal, ok := r.Option("isolate"); ok {
@@ -473,15 +561,20 @@ func Compile(ast *ConfigAST, opts ...CompileOption) (*config.GatewayConfig, erro
 
 		switch r.Kind {
 		case SubjectLocal:
-			if r.Target == "block" {
-				return nil, &CompileError{Line: r.Line, Msg: "local -> block is not supported (it would drop host/DNS traffic); use local -> direct to disable proxy for host traffic"}
+			lp := config.ResolveGatewayRouteProfile(rTarget, rTCP, rUDP)
+			if lp.TCP == "block" {
+				return nil, &CompileError{Line: r.Line, Msg: "local rule cannot resolve TCP target to 'block' (it would drop host/DNS traffic); use 'local -> direct' to disable proxy for host traffic or override tcp=<target>"}
 			}
-			if r.Target == "direct" {
+			if lp.IsPureDirect() {
 				gwConfig.LocalEnabled = false
 				gwConfig.LocalRelay = ""
+				gwConfig.LocalTCPRelay = ""
+				gwConfig.LocalUDPRelay = ""
 			} else {
 				gwConfig.LocalEnabled = true
-				gwConfig.LocalRelay = r.Target
+				gwConfig.LocalRelay = rTarget
+				gwConfig.LocalTCPRelay = rTCP
+				gwConfig.LocalUDPRelay = rUDP
 			}
 		case SubjectZone:
 			zoneName := strings.ToLower(r.SubjectValue)
@@ -492,25 +585,61 @@ func Compile(ast *ConfigAST, opts ...CompileOption) (*config.GatewayConfig, erro
 			if zoneName == "wan" {
 				return nil, &CompileError{Line: r.Line, Msg: "cannot apply gateway routing rule to WAN zone"}
 			}
-			if r.Target != "direct" && r.Target != "block" {
-				hasProxyZone = true
+			zp := config.ResolveGatewayRouteProfile(rTarget, rTCP, rUDP)
+			if zp.UsesRelay() || zp.IsSplit() {
+				if zp.UsesRelay() {
+					hasProxyZone = true
+				}
 				gwConfig.LANEnabled = true
 				if gwConfig.ZoneDefaultRelays == nil {
 					gwConfig.ZoneDefaultRelays = make(map[string]string)
 				}
 				for _, iface := range z.Interfaces {
-					gwConfig.ZoneDefaultRelays[iface] = r.Target
+					gwConfig.ZoneDefaultRelays[iface] = rTarget
+					if rTCP != "" {
+						if gwConfig.ZoneDefaultTCPRelays == nil {
+							gwConfig.ZoneDefaultTCPRelays = make(map[string]string)
+						}
+						gwConfig.ZoneDefaultTCPRelays[iface] = rTCP
+					} else {
+						delete(gwConfig.ZoneDefaultTCPRelays, iface)
+					}
+					if rUDP != "" {
+						if gwConfig.ZoneDefaultUDPRelays == nil {
+							gwConfig.ZoneDefaultUDPRelays = make(map[string]string)
+						}
+						gwConfig.ZoneDefaultUDPRelays[iface] = rUDP
+					} else {
+						delete(gwConfig.ZoneDefaultUDPRelays, iface)
+					}
 				}
-				if zoneName == "lan" && gwConfig.RelayAlias == "" {
-					gwConfig.RelayAlias = r.Target
+				if zoneName == "lan" && !setRelayExplicit && gwConfig.RelayAlias == "" && gwConfig.TCPRelay == "" && gwConfig.UDPRelay == "" && rTCP == "" && rUDP == "" && config.IsRelayAliasTarget(rTarget) {
+					gwConfig.RelayAlias = rTarget
 				}
-			} else if zoneName == "lan" && r.Target == "direct" {
+			} else if zoneName == "lan" && zp.IsPureDirect() {
 				lanZoneDirect = true
 				for _, iface := range z.Interfaces {
 					delete(gwConfig.ZoneDefaultRelays, iface)
+					delete(gwConfig.ZoneDefaultTCPRelays, iface)
+					delete(gwConfig.ZoneDefaultUDPRelays, iface)
+				}
+			} else {
+				for _, iface := range z.Interfaces {
+					delete(gwConfig.ZoneDefaultRelays, iface)
+					delete(gwConfig.ZoneDefaultTCPRelays, iface)
+					delete(gwConfig.ZoneDefaultUDPRelays, iface)
 				}
 			}
 		}
+	}
+	if len(gwConfig.ZoneDefaultRelays) == 0 {
+		gwConfig.ZoneDefaultRelays = nil
+	}
+	if len(gwConfig.ZoneDefaultTCPRelays) == 0 {
+		gwConfig.ZoneDefaultTCPRelays = nil
+	}
+	if len(gwConfig.ZoneDefaultUDPRelays) == 0 {
+		gwConfig.ZoneDefaultUDPRelays = nil
 	}
 	if lanZoneDirect && !hasProxyZone && lanExplicit == nil {
 		gwConfig.LANEnabled = false
@@ -529,14 +658,20 @@ func Compile(ast *ConfigAST, opts ...CompileOption) (*config.GatewayConfig, erro
 	sort.Strings(zoneNames)
 
 	// Pass 2: Expand zone overrides, device/group aliases, and client rules.
-	for _, r := range ast.Rules {
+	defaultProfile := gwConfig.EffectiveDefaultProfile()
+	for idx, r := range ast.Rules {
+		rTarget := config.NormalizeGatewayTarget(r.Target)
+		rTCP := ruleOverrides[idx].tcp
+		rUDP := ruleOverrides[idx].udp
 		switch r.Kind {
 		case SubjectRule:
 			if err := addRule(config.GatewayRule{
 				MAC:       r.MAC,
 				IP:        r.IP,
 				Interface: r.Interface,
-				Target:    r.Target,
+				Target:    rTarget,
+				TCPTarget: rTCP,
+				UDPTarget: rUDP,
 			}, r.Line, true); err != nil {
 				return nil, err
 			}
@@ -547,10 +682,16 @@ func Compile(ast *ConfigAST, opts ...CompileOption) (*config.GatewayConfig, erro
 		case SubjectZone:
 			zoneName := strings.ToLower(r.SubjectValue)
 			z := zoneMap[zoneName]
-			isLanDirect := zoneName == "lan" && r.Target == "direct"
-			if r.Target == "direct" || r.Target == "block" || gwConfig.RelayAlias == "" || r.Target != gwConfig.RelayAlias {
+			zp := config.ResolveGatewayRouteProfile(rTarget, rTCP, rUDP)
+			isLanPureDirect := zoneName == "lan" && zp.IsPureDirect()
+			if zp.IsPureDirect() || zp.IsPureBlock() || defaultProfile.IsEmpty() || zp != defaultProfile {
 				for _, iface := range z.Interfaces {
-					if err := addRule(config.GatewayRule{Interface: iface, Target: r.Target}, r.Line, !isLanDirect); err != nil {
+					if err := addRule(config.GatewayRule{
+						Interface: iface,
+						Target:    rTarget,
+						TCPTarget: rTCP,
+						UDPTarget: rUDP,
+					}, r.Line, !isLanPureDirect); err != nil {
 						return nil, err
 					}
 				}
@@ -566,17 +707,17 @@ func Compile(ast *ConfigAST, opts ...CompileOption) (*config.GatewayConfig, erro
 				ruleIface, _ = r.Option("iface")
 			}
 			if ruleIface != "" {
-				if err := addRule(config.GatewayRule{MAC: d.MAC, Interface: ruleIface, Target: r.Target}, r.Line, true); err != nil {
+				if err := addRule(config.GatewayRule{MAC: d.MAC, Interface: ruleIface, Target: rTarget, TCPTarget: rTCP, UDPTarget: rUDP}, r.Line, true); err != nil {
 					return nil, err
 				}
 			} else if d.Zone != "" && zoneMap[strings.ToLower(d.Zone)] != nil && len(zoneMap[strings.ToLower(d.Zone)].Interfaces) > 0 {
 				for _, iface := range zoneMap[strings.ToLower(d.Zone)].Interfaces {
-					if err := addRule(config.GatewayRule{MAC: d.MAC, Interface: iface, Target: r.Target}, r.Line, true); err != nil {
+					if err := addRule(config.GatewayRule{MAC: d.MAC, Interface: iface, Target: rTarget, TCPTarget: rTCP, UDPTarget: rUDP}, r.Line, true); err != nil {
 						return nil, err
 					}
 				}
 			} else {
-				if err := addRule(config.GatewayRule{MAC: d.MAC, Interface: "", Target: r.Target}, r.Line, true); err != nil {
+				if err := addRule(config.GatewayRule{MAC: d.MAC, Interface: "", Target: rTarget, TCPTarget: rTCP, UDPTarget: rUDP}, r.Line, true); err != nil {
 					return nil, err
 				}
 			}
@@ -597,17 +738,17 @@ func Compile(ast *ConfigAST, opts ...CompileOption) (*config.GatewayConfig, erro
 				}
 				seenMACs[d.MAC] = true
 				if ruleIface != "" {
-					if err := addRule(config.GatewayRule{MAC: d.MAC, Interface: ruleIface, Target: r.Target}, r.Line, true); err != nil {
+					if err := addRule(config.GatewayRule{MAC: d.MAC, Interface: ruleIface, Target: rTarget, TCPTarget: rTCP, UDPTarget: rUDP}, r.Line, true); err != nil {
 						return nil, err
 					}
 				} else if d.Zone != "" && zoneMap[strings.ToLower(d.Zone)] != nil && len(zoneMap[strings.ToLower(d.Zone)].Interfaces) > 0 {
 					for _, iface := range zoneMap[strings.ToLower(d.Zone)].Interfaces {
-						if err := addRule(config.GatewayRule{MAC: d.MAC, Interface: iface, Target: r.Target}, r.Line, true); err != nil {
+						if err := addRule(config.GatewayRule{MAC: d.MAC, Interface: iface, Target: rTarget, TCPTarget: rTCP, UDPTarget: rUDP}, r.Line, true); err != nil {
 							return nil, err
 						}
 					}
 				} else {
-					if err := addRule(config.GatewayRule{MAC: d.MAC, Interface: "", Target: r.Target}, r.Line, true); err != nil {
+					if err := addRule(config.GatewayRule{MAC: d.MAC, Interface: "", Target: rTarget, TCPTarget: rTCP, UDPTarget: rUDP}, r.Line, true); err != nil {
 						return nil, err
 					}
 				}
@@ -618,13 +759,13 @@ func Compile(ast *ConfigAST, opts ...CompileOption) (*config.GatewayConfig, erro
 			if ruleIface == "" {
 				ruleIface, _ = r.Option("iface")
 			}
-			if err := addRule(config.GatewayRule{MAC: r.SubjectValue, Interface: ruleIface, Target: r.Target}, r.Line, true); err != nil {
+			if err := addRule(config.GatewayRule{MAC: r.SubjectValue, Interface: ruleIface, Target: rTarget, TCPTarget: rTCP, UDPTarget: rUDP}, r.Line, true); err != nil {
 				return nil, err
 			}
 
 		case SubjectInterface:
 			macVal, _ := r.Option("mac")
-			if err := addRule(config.GatewayRule{Interface: r.SubjectValue, MAC: macVal, Target: r.Target}, r.Line, true); err != nil {
+			if err := addRule(config.GatewayRule{Interface: r.SubjectValue, MAC: macVal, Target: rTarget, TCPTarget: rTCP, UDPTarget: rUDP}, r.Line, true); err != nil {
 				return nil, err
 			}
 
@@ -645,17 +786,17 @@ func Compile(ast *ConfigAST, opts ...CompileOption) (*config.GatewayConfig, erro
 					ruleIface, _ = r.Option("iface")
 				}
 				if ruleIface != "" {
-					if err := addRule(config.GatewayRule{MAC: matchedDev.MAC, IP: ipStr, Interface: ruleIface, Target: r.Target}, r.Line, true); err != nil {
+					if err := addRule(config.GatewayRule{MAC: matchedDev.MAC, IP: ipStr, Interface: ruleIface, Target: rTarget, TCPTarget: rTCP, UDPTarget: rUDP}, r.Line, true); err != nil {
 						return nil, err
 					}
 				} else if matchedDev.Zone != "" && zoneMap[strings.ToLower(matchedDev.Zone)] != nil && len(zoneMap[strings.ToLower(matchedDev.Zone)].Interfaces) > 0 {
 					for _, iface := range zoneMap[strings.ToLower(matchedDev.Zone)].Interfaces {
-						if err := addRule(config.GatewayRule{MAC: matchedDev.MAC, IP: ipStr, Interface: iface, Target: r.Target}, r.Line, true); err != nil {
+						if err := addRule(config.GatewayRule{MAC: matchedDev.MAC, IP: ipStr, Interface: iface, Target: rTarget, TCPTarget: rTCP, UDPTarget: rUDP}, r.Line, true); err != nil {
 							return nil, err
 						}
 					}
 				} else {
-					if err := addRule(config.GatewayRule{MAC: matchedDev.MAC, IP: ipStr, Interface: "", Target: r.Target}, r.Line, true); err != nil {
+					if err := addRule(config.GatewayRule{MAC: matchedDev.MAC, IP: ipStr, Interface: "", Target: rTarget, TCPTarget: rTCP, UDPTarget: rUDP}, r.Line, true); err != nil {
 						return nil, err
 					}
 				}
@@ -683,7 +824,7 @@ func Compile(ast *ConfigAST, opts ...CompileOption) (*config.GatewayConfig, erro
 				}
 				if matchedZone != nil && len(matchedZone.Interfaces) > 0 {
 					for _, iface := range matchedZone.Interfaces {
-						if err := addRule(config.GatewayRule{IP: ipStr, Interface: iface, Target: r.Target}, r.Line, true); err != nil {
+						if err := addRule(config.GatewayRule{IP: ipStr, Interface: iface, Target: rTarget, TCPTarget: rTCP, UDPTarget: rUDP}, r.Line, true); err != nil {
 							return nil, err
 						}
 					}
@@ -692,7 +833,7 @@ func Compile(ast *ConfigAST, opts ...CompileOption) (*config.GatewayConfig, erro
 			}
 
 			// 3. Native L3 IP or CIDR rule (not bound to any device MAC)
-			if err := addRule(config.GatewayRule{IP: ipStr, Interface: ruleIface, Target: r.Target}, r.Line, true); err != nil {
+			if err := addRule(config.GatewayRule{IP: ipStr, Interface: ruleIface, Target: rTarget, TCPTarget: rTCP, UDPTarget: rUDP}, r.Line, true); err != nil {
 				return nil, err
 			}
 			continue
@@ -790,6 +931,9 @@ func Compile(ast *ConfigAST, opts ...CompileOption) (*config.GatewayConfig, erro
 		domainRules := make([]config.GatewayDomainRule, 0, len(ast.DomainRules))
 		seenDomains := make(map[string]int, len(ast.DomainRules))
 		for _, dr := range ast.DomainRules {
+			if len(dr.Options) > 0 {
+				return nil, &CompileError{Line: dr.Line, Msg: "tcp=/udp= protocol overrides are not supported on domain rules"}
+			}
 			norm, err := config.ValidateGatewayDomainRule(config.GatewayDomainRule{
 				Domain: dr.Domain,
 				Target: dr.Target,
@@ -817,6 +961,10 @@ func Compile(ast *ConfigAST, opts ...CompileOption) (*config.GatewayConfig, erro
 	}
 	if lanExplicit != nil {
 		gwConfig.LANEnabled = *lanExplicit
+	}
+
+	if gwConfig.LocalEnabled && gwConfig.EffectiveLocalProfile().TCP == "block" {
+		return nil, &CompileError{Msg: "local traffic cannot resolve TCP target to 'block' (it would drop host/DNS traffic); use 'local -> direct' or configure a valid TCP target"}
 	}
 
 	if err := config.ValidateGatewayConfigDNS(gwConfig); err != nil {

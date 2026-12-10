@@ -30,6 +30,12 @@ func matchSetKey(field, targetKey string) bool {
 			return "tproxy_port"
 		case "relay", "relay_alias":
 			return "relay"
+		case "tcp_relay", "tcp_relay_alias":
+			return "tcp_relay"
+		case "udp_relay", "udp_relay_alias":
+			return "udp_relay"
+		case "quic", "quic_policy":
+			return "quic"
 		case "local", "local_enabled":
 			return "local"
 		case "lan", "lan_enabled":
@@ -419,7 +425,9 @@ func ClearDomainRules(content string) string {
 
 // UpdateRule adds or updates a routing rule in place based on matching criteria (MAC, IP, Interface).
 func UpdateRule(content string, rule config.GatewayRule) string {
-	if strings.ContainsAny(rule.MAC, "\r\n") || strings.ContainsAny(rule.IP, "\r\n") || strings.ContainsAny(rule.Interface, "\r\n") || strings.ContainsAny(rule.Target, "\r\n") {
+	if strings.ContainsAny(rule.MAC, "\r\n") || strings.ContainsAny(rule.IP, "\r\n") ||
+		strings.ContainsAny(rule.Interface, "\r\n") || strings.ContainsAny(rule.Target, "\r\n") ||
+		strings.ContainsAny(rule.TCPTarget, "\r\n") || strings.ContainsAny(rule.UDPTarget, "\r\n") {
 		return content
 	}
 	normRule, _ := config.ValidateGatewayRule(rule)
@@ -558,6 +566,7 @@ func formatGatewayRule(r config.GatewayRule) string {
 	if target == "" {
 		target = "direct"
 	}
+	protoSuffix := formatProtoSuffix(r.TCPTarget, r.UDPTarget)
 
 	criteriaCount := 0
 	if r.MAC != "" {
@@ -581,19 +590,19 @@ func formatGatewayRule(r config.GatewayRule) string {
 		if r.Interface != "" {
 			parts = append(parts, "interface="+r.Interface)
 		}
-		return fmt.Sprintf("rule %s -> %s", strings.Join(parts, " "), target)
+		return fmt.Sprintf("rule %s -> %s%s", strings.Join(parts, " "), target, protoSuffix)
 	}
 
 	if r.MAC != "" {
-		return fmt.Sprintf("mac %s -> %s", r.MAC, target)
+		return fmt.Sprintf("mac %s -> %s%s", r.MAC, target, protoSuffix)
 	}
 	if r.IP != "" {
-		return fmt.Sprintf("ip %s -> %s", r.IP, target)
+		return fmt.Sprintf("ip %s -> %s%s", r.IP, target, protoSuffix)
 	}
 	if r.Interface != "" {
-		return fmt.Sprintf("interface %s -> %s", r.Interface, target)
+		return fmt.Sprintf("interface %s -> %s%s", r.Interface, target, protoSuffix)
 	}
-	return fmt.Sprintf("rule -> %s", target)
+	return fmt.Sprintf("rule -> %s%s", target, protoSuffix)
 }
 
 type ruleParseContext struct {

@@ -720,4 +720,64 @@ func TestBuildImpact_GatewayDomainRules(t *testing.T) {
 	}
 }
 
+func TestBuildImpact_GatewaySplitProxy(t *testing.T) {
+	makeBase := func() *config.UserConfig {
+		return &config.UserConfig{
+			Role: config.RoleGateway,
+			Gateway: config.GatewayConfig{
+				Mode:       "tproxy",
+				State:      "proxy",
+				RelayAlias: "r1",
+			},
+		}
+	}
+	base := makeBase()
+
+	stgTCP := makeBase()
+	stgTCP.Gateway.TCPRelay = "r2"
+	impTCP := BuildImpact(base, stgTCP)
+	if !impTCP.XrayConfigChanged || !impTCP.GatewayRuntimeChanged {
+		t.Fatalf("TCPRelay change must set XrayConfigChanged and GatewayRuntimeChanged: %+v", impTCP)
+	}
+
+	stgUDP := makeBase()
+	stgUDP.Gateway.UDPRelay = "r3"
+	impUDP := BuildImpact(base, stgUDP)
+	if !impUDP.XrayConfigChanged || !impUDP.GatewayRuntimeChanged {
+		t.Fatalf("UDPRelay change must set XrayConfigChanged and GatewayRuntimeChanged: %+v", impUDP)
+	}
+
+	// Unset QUICPolicy vs explicit "udp" has no impact
+	stgQUICDefault := makeBase()
+	stgQUICDefault.Gateway.QUICPolicy = config.QUICPolicyUDP
+	impQUICDef := BuildImpact(base, stgQUICDefault)
+	if impQUICDef.XrayConfigChanged || impQUICDef.GatewayRuntimeChanged {
+		t.Fatalf("unset vs udp QUICPolicy should have no impact: %+v", impQUICDef)
+	}
+
+	// QUICPolicy change to tcp triggers XrayConfigChanged
+	stgQUICTCP := makeBase()
+	stgQUICTCP.Gateway.QUICPolicy = config.QUICPolicyTCP
+	impQUICTCP := BuildImpact(base, stgQUICTCP)
+	if !impQUICTCP.XrayConfigChanged {
+		t.Fatalf("QUICPolicy change must set XrayConfigChanged: %+v", impQUICTCP)
+	}
+
+	// LocalTCPRelay / ZoneDefaultUDPRelays change triggers both
+	stgLocalSplit := makeBase()
+	stgLocalSplit.Gateway.LocalTCPRelay = "r2"
+	impLS := BuildImpact(base, stgLocalSplit)
+	if !impLS.XrayConfigChanged || !impLS.GatewayRuntimeChanged {
+		t.Fatalf("LocalTCPRelay change must set XrayConfigChanged and GatewayRuntimeChanged: %+v", impLS)
+	}
+
+	stgZoneSplit := makeBase()
+	stgZoneSplit.Gateway.ZoneDefaultUDPRelays = map[string]string{"eth1": "r3"}
+	impZS := BuildImpact(base, stgZoneSplit)
+	if !impZS.XrayConfigChanged || !impZS.GatewayRuntimeChanged {
+		t.Fatalf("ZoneDefaultUDPRelays change must set XrayConfigChanged and GatewayRuntimeChanged: %+v", impZS)
+	}
+}
+
+
 

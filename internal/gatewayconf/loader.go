@@ -55,6 +55,24 @@ func updateGatewayContent(content string, gw *config.GatewayConfig) string {
 	} else {
 		content = DeleteSet(content, "relay")
 	}
+	if gw.TCPRelay != "" {
+		content = UpdateSetIfExists(content, "tcp_relay", gw.TCPRelay)
+	} else {
+		content = DeleteSet(content, "tcp_relay")
+	}
+	if gw.UDPRelay != "" {
+		content = UpdateSetIfExists(content, "udp_relay", gw.UDPRelay)
+	} else {
+		content = DeleteSet(content, "udp_relay")
+	}
+	switch strings.ToLower(strings.TrimSpace(gw.QUICPolicy)) {
+	case "":
+		content = DeleteSet(content, "quic")
+	case config.QUICPolicyUDP:
+		content = UpdateSetIfExists(content, "quic", config.QUICPolicyUDP)
+	default:
+		content = UpdateSet(content, "quic", strings.ToLower(strings.TrimSpace(gw.QUICPolicy)))
+	}
 	if gw.WANInterface != "" {
 		content = UpdateSetIfExists(content, "wan", gw.WANInterface)
 	} else {

@@ -115,9 +115,10 @@ type ForwardAST struct {
 // DomainRuleAST represents a parsed destination-domain routing directive.
 // Syntax: domain <pattern> (->|=>) <target>
 type DomainRuleAST struct {
-	Domain string `json:"domain"`
-	Target string `json:"target"`
-	Line   int    `json:"line"`
+	Domain  string       `json:"domain"`
+	Target  string       `json:"target"`
+	Options []RuleOption `json:"options,omitempty"`
+	Line    int          `json:"line"`
 }
 
 // ConfigAST represents the root abstract syntax tree of a parsed gateway.conf.

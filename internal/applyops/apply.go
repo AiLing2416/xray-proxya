@@ -247,9 +247,16 @@ func BuildImpact(activeCfg, stagingCfg *config.UserConfig) Impact {
 			stagingCfg.Gateway.LANEnabled ||
 			stagingCfg.Gateway.DNSListen != "" ||
 			stagingCfg.Gateway.EffectiveDNSMode() != config.DNSModeIntercept ||
+			stagingCfg.Gateway.TCPRelay != "" ||
+			stagingCfg.Gateway.UDPRelay != "" ||
+			stagingCfg.Gateway.EffectiveQUICPolicy() != config.QUICPolicyUDP ||
 			stagingCfg.Gateway.LocalRelay != "" ||
+			stagingCfg.Gateway.LocalTCPRelay != "" ||
+			stagingCfg.Gateway.LocalUDPRelay != "" ||
 			stagingCfg.Gateway.FailOpen ||
 			len(stagingCfg.Gateway.ZoneDefaultRelays) > 0 ||
+			len(stagingCfg.Gateway.ZoneDefaultTCPRelays) > 0 ||
+			len(stagingCfg.Gateway.ZoneDefaultUDPRelays) > 0 ||
 			len(stagingCfg.Gateway.Rules) > 0 ||
 			len(stagingCfg.Gateway.EffectiveLANInterfaces()) > 0 ||
 			len(stagingCfg.Gateway.PortForwards) > 0 ||
@@ -333,6 +340,20 @@ func BuildImpact(activeCfg, stagingCfg *config.UserConfig) Impact {
 		impact.SubContentChanged = true
 		mark("gateway.relay_alias")
 	}
+	if activeCfg.Gateway.TCPRelay != stagingCfg.Gateway.TCPRelay {
+		impact.XrayConfigChanged = true
+		impact.GatewayRuntimeChanged = true
+		mark("gateway.tcp_relay")
+	}
+	if activeCfg.Gateway.UDPRelay != stagingCfg.Gateway.UDPRelay {
+		impact.XrayConfigChanged = true
+		impact.GatewayRuntimeChanged = true
+		mark("gateway.udp_relay")
+	}
+	if activeCfg.Gateway.EffectiveQUICPolicy() != stagingCfg.Gateway.EffectiveQUICPolicy() {
+		impact.XrayConfigChanged = true
+		mark("gateway.quic")
+	}
 	if !reflect.DeepEqual(activeCfg.Gateway.BypassCountries, stagingCfg.Gateway.BypassCountries) {
 		impact.XrayConfigChanged = true
 		impact.GatewayRuntimeChanged = true
@@ -389,7 +410,11 @@ func BuildImpact(activeCfg, stagingCfg *config.UserConfig) Impact {
 		activeCfg.Gateway.LANEnabled != stagingCfg.Gateway.LANEnabled ||
 		activeCfg.Gateway.FailOpen != stagingCfg.Gateway.FailOpen ||
 		activeCfg.Gateway.LocalRelay != stagingCfg.Gateway.LocalRelay ||
+		activeCfg.Gateway.LocalTCPRelay != stagingCfg.Gateway.LocalTCPRelay ||
+		activeCfg.Gateway.LocalUDPRelay != stagingCfg.Gateway.LocalUDPRelay ||
 		!reflect.DeepEqual(activeCfg.Gateway.ZoneDefaultRelays, stagingCfg.Gateway.ZoneDefaultRelays) ||
+		!reflect.DeepEqual(activeCfg.Gateway.ZoneDefaultTCPRelays, stagingCfg.Gateway.ZoneDefaultTCPRelays) ||
+		!reflect.DeepEqual(activeCfg.Gateway.ZoneDefaultUDPRelays, stagingCfg.Gateway.ZoneDefaultUDPRelays) ||
 		activeCfg.Gateway.Mode != stagingCfg.Gateway.Mode ||
 		activeCfg.Gateway.EffectiveTUNEnabled() != stagingCfg.Gateway.EffectiveTUNEnabled() ||
 		activeCfg.Gateway.LANInterface != stagingCfg.Gateway.LANInterface ||

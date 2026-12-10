@@ -28,15 +28,16 @@ func Generate(gw *config.GatewayConfig) string {
 	b.WriteString("#    def group  <name> <item1>, <item2>...        # Group multiple devices together\n")
 	b.WriteString("#\n")
 	b.WriteString("# 3. Outbound Routing Rules:\n")
-	b.WriteString("#    local              -> <target>               # Host machine outbound policy\n")
-	b.WriteString("#    zone <name>        -> <target>               # Zone default outbound policy (e.g. zone lan -> hk)\n")
-	b.WriteString("#    device <name>      -> <target>               # Specific device outbound (overrides zone default)\n")
-	b.WriteString("#    group <name>       -> <target>               # Group outbound policy\n")
-	b.WriteString("#    mac <mac>          -> <target>               # Single device rule by MAC\n")
-	b.WriteString("#    interface <iface>  -> <target>               # Interface default rule\n")
-	b.WriteString("#    ip <ip/cidr>       -> <target>               # Single IP or subnet rule\n")
-	b.WriteString("#    domain <pattern>   -> <target>               # Destination-domain rule (bare, full:, keyword:, regexp:)\n")
+	b.WriteString("#    local              -> <target> [tcp=<t>] [udp=<u>]   # Host machine outbound policy\n")
+	b.WriteString("#    zone <name>        -> <target> [tcp=<t>] [udp=<u>]   # Zone default outbound policy (e.g. zone lan -> hk)\n")
+	b.WriteString("#    device <name>      -> <target> [tcp=<t>] [udp=<u>]   # Specific device outbound (overrides zone default)\n")
+	b.WriteString("#    group <name>       -> <target> [tcp=<t>] [udp=<u>]   # Group outbound policy\n")
+	b.WriteString("#    mac <mac>          -> <target> [tcp=<t>] [udp=<u>]   # Single device rule by MAC\n")
+	b.WriteString("#    interface <iface>  -> <target> [tcp=<t>] [udp=<u>]   # Interface default rule\n")
+	b.WriteString("#    ip <ip/cidr>       -> <target> [tcp=<t>] [udp=<u>]   # Single IP or subnet rule\n")
+	b.WriteString("#    domain <pattern>   -> <target>                       # Destination-domain rule (bare, full:, keyword:, regexp:)\n")
 	b.WriteString("#    * <target> can be 'direct', 'block', or an active relay alias.\n")
+	b.WriteString("#    * Global split defaults: set tcp_relay <t>, set udp_relay <u>, set quic <udp|tcp|block>\n")
 	b.WriteString("#\n")
 	b.WriteString("# 4. Port Forwarding & Internal DNS / Hosts:\n")
 	b.WriteString("#    forward <wan_port> -> <target>:<port> [proto=tcp|udp]\n")
@@ -124,6 +125,18 @@ func Generate(gw *config.GatewayConfig) string {
 		b.WriteString(fmt.Sprintf("set relay %s\n", gw.RelayAlias))
 		hasGlobal = true
 	}
+	if gw.TCPRelay != "" {
+		b.WriteString(fmt.Sprintf("set tcp_relay %s\n", gw.TCPRelay))
+		hasGlobal = true
+	}
+	if gw.UDPRelay != "" {
+		b.WriteString(fmt.Sprintf("set udp_relay %s\n", gw.UDPRelay))
+		hasGlobal = true
+	}
+	if gw.QUICPolicy != "" {
+		b.WriteString(fmt.Sprintf("set quic %s\n", gw.QUICPolicy))
+		hasGlobal = true
+	}
 	if gw.TUNEnabled {
 		b.WriteString("set tun true\n")
 		hasGlobal = true
@@ -179,17 +192,47 @@ func Generate(gw *config.GatewayConfig) string {
 	b.WriteString("# ------------------------------------------------------------------------------\n")
 
 	// Local rule
-	localTarget := gw.EffectiveLocalRelay()
-	if gw.LocalEnabled && localTarget != "" {
-		b.WriteString(fmt.Sprintf("local -> %s\n", localTarget))
+	if gw.LocalEnabled {
+		if gw.HasExplicitLocalProfile() {
+			primary := config.NormalizeGatewayTarget(gw.LocalRelay)
+			tcpT := config.NormalizeGatewayTarget(gw.LocalTCPRelay)
+			udpT := config.NormalizeGatewayTarget(gw.LocalUDPRelay)
+			if primary == "" {
+				lp := gw.EffectiveLocalProfile()
+				if !lp.IsSplit() && lp.TCP != "" {
+					primary = lp.TCP
+					tcpT = ""
+					udpT = ""
+				} else {
+					primary = "block"
+					tcpT = lp.TCP
+					udpT = lp.UDP
+				}
+			}
+			b.WriteString(fmt.Sprintf("local -> %s%s\n", primary, formatProtoSuffix(tcpT, udpT)))
+		} else {
+			dp := gw.EffectiveDefaultProfile()
+			if !dp.IsSplit() && config.IsRelayAliasTarget(dp.TCP) {
+				b.WriteString(fmt.Sprintf("local -> %s\n", dp.TCP))
+			} else if dp.Primary != "" && dp.UsesRelay() {
+				b.WriteString(fmt.Sprintf("local -> %s%s\n", dp.Primary, formatProtoSuffix(gw.TCPRelay, gw.UDPRelay)))
+			} else if !dp.UsesRelay() {
+				b.WriteString("local -> direct\n")
+			}
+		}
 	} else {
 		b.WriteString("local -> direct\n")
 	}
 
 	// LAN rule
 	if len(lanIfaces) > 0 {
-		if gw.LANEnabled && gw.RelayAlias != "" {
-			b.WriteString(fmt.Sprintf("zone lan -> %s\n", gw.RelayAlias))
+		if gw.LANEnabled {
+			dp := gw.EffectiveDefaultProfile()
+			if gw.RelayAlias != "" && (dp.UsesRelay() || dp.IsSplit()) {
+				b.WriteString(fmt.Sprintf("zone lan -> %s%s\n", gw.RelayAlias, formatProtoSuffix(gw.TCPRelay, gw.UDPRelay)))
+			} else if !dp.UsesRelay() && !dp.IsSplit() {
+				b.WriteString("zone lan -> direct\n")
+			}
 		} else {
 			b.WriteString("zone lan -> direct\n")
 		}
@@ -224,21 +267,22 @@ func Generate(gw *config.GatewayConfig) string {
 			if target == "" {
 				target = "direct"
 			}
+			protoSuffix := formatProtoSuffix(rule.TCPTarget, rule.UDPTarget)
 
 			if rule.MAC != "" && rule.IP != "" && rule.Interface != "" {
-				b.WriteString(fmt.Sprintf("rule mac=%s ip=%s interface=%s -> %s\n", rule.MAC, rule.IP, rule.Interface, target))
+				b.WriteString(fmt.Sprintf("rule mac=%s ip=%s interface=%s -> %s%s\n", rule.MAC, rule.IP, rule.Interface, target, protoSuffix))
 			} else if rule.MAC != "" && rule.IP != "" {
-				b.WriteString(fmt.Sprintf("rule mac=%s ip=%s -> %s\n", rule.MAC, rule.IP, target))
+				b.WriteString(fmt.Sprintf("rule mac=%s ip=%s -> %s%s\n", rule.MAC, rule.IP, target, protoSuffix))
 			} else if rule.MAC != "" && rule.Interface != "" {
-				b.WriteString(fmt.Sprintf("mac %s -> %s interface=%s\n", rule.MAC, target, rule.Interface))
+				b.WriteString(fmt.Sprintf("mac %s -> %s interface=%s%s\n", rule.MAC, target, rule.Interface, protoSuffix))
 			} else if rule.MAC != "" {
-				b.WriteString(fmt.Sprintf("mac %s -> %s\n", rule.MAC, target))
+				b.WriteString(fmt.Sprintf("mac %s -> %s%s\n", rule.MAC, target, protoSuffix))
 			} else if rule.IP != "" && rule.Interface != "" {
-				b.WriteString(fmt.Sprintf("ip %s -> %s interface=%s\n", rule.IP, target, rule.Interface))
+				b.WriteString(fmt.Sprintf("ip %s -> %s interface=%s%s\n", rule.IP, target, rule.Interface, protoSuffix))
 			} else if rule.IP != "" {
-				b.WriteString(fmt.Sprintf("ip %s -> %s\n", rule.IP, target))
+				b.WriteString(fmt.Sprintf("ip %s -> %s%s\n", rule.IP, target, protoSuffix))
 			} else if rule.Interface != "" {
-				b.WriteString(fmt.Sprintf("interface %s -> %s\n", rule.Interface, target))
+				b.WriteString(fmt.Sprintf("interface %s -> %s%s\n", rule.Interface, target, protoSuffix))
 			}
 		}
 	}
@@ -276,6 +320,17 @@ func Generate(gw *config.GatewayConfig) string {
 	}
 
 	return b.String()
+}
+
+func formatProtoSuffix(tcpTarget, udpTarget string) string {
+	var s strings.Builder
+	if t := strings.TrimSpace(tcpTarget); t != "" {
+		s.WriteString(" tcp=" + t)
+	}
+	if u := strings.TrimSpace(udpTarget); u != "" {
+		s.WriteString(" udp=" + u)
+	}
+	return s.String()
 }
 
 // GenerateFromUserConfig exports a gateway.conf formatted string from a UserConfig,

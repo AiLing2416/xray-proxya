@@ -617,8 +617,12 @@ func parseRule(line string, lineNum int, ast *ConfigAST) error {
 			if k == "" {
 				return &ParseError{Line: lineNum, Msg: fmt.Sprintf("invalid option format %q", optToken)}
 			}
+			kLower := strings.ToLower(k)
+			if kLower == "tcp" || kLower == "udp" {
+				v = config.NormalizeGatewayTarget(v)
+			}
 			options = append(options, RuleOption{Key: k, Value: v})
-			switch strings.ToLower(k) {
+			switch kLower {
 			case "interface", "iface":
 				if ruleIface == "" {
 					ruleIface = v
@@ -637,6 +641,9 @@ func parseRule(line string, lineNum int, ast *ConfigAST) error {
 				}
 			}
 		} else {
+			if strings.EqualFold(optToken, "tcp") || strings.EqualFold(optToken, "udp") {
+				return &ParseError{Line: lineNum, Msg: fmt.Sprintf("option %q requires a target value, e.g. '%s=<target>'", optToken, strings.ToLower(optToken))}
+			}
 			options = append(options, RuleOption{Key: optToken, Value: "true"})
 		}
 	}
@@ -816,8 +823,21 @@ func parseDomainRule(line string, lineNum int, ast *ConfigAST) error {
 	if len(rightTokens) == 0 {
 		return &ParseError{Line: lineNum, Msg: "missing target after arrow in domain directive"}
 	}
+	var options []RuleOption
 	if len(rightTokens) > 1 {
-		return &ParseError{Line: lineNum, Msg: fmt.Sprintf("unexpected tokens in domain directive target: %q", strings.Join(rightTokens[1:], " "))}
+		normalizedOpts := normalizeKeyValueTokens(rightTokens[1:])
+		for _, optToken := range normalizedOpts {
+			if strings.Contains(optToken, "=") {
+				parts := strings.SplitN(optToken, "=", 2)
+				k := strings.ToLower(strings.TrimSpace(parts[0]))
+				v := strings.TrimSpace(parts[1])
+				if k == "tcp" || k == "udp" {
+					options = append(options, RuleOption{Key: k, Value: config.NormalizeGatewayTarget(v)})
+					continue
+				}
+			}
+			return &ParseError{Line: lineNum, Msg: fmt.Sprintf("unexpected tokens in domain directive target: %q", strings.Join(rightTokens[1:], " "))}
+		}
 	}
 
 	norm, err := config.ValidateGatewayDomainRule(config.GatewayDomainRule{
@@ -829,9 +849,10 @@ func parseDomainRule(line string, lineNum int, ast *ConfigAST) error {
 	}
 
 	ast.DomainRules = append(ast.DomainRules, DomainRuleAST{
-		Domain: norm.Domain,
-		Target: norm.Target,
-		Line:   lineNum,
+		Domain:  norm.Domain,
+		Target:  norm.Target,
+		Options: options,
+		Line:    lineNum,
 	})
 	return nil
 }
