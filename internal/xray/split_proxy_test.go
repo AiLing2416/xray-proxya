@@ -144,8 +144,11 @@ func TestGenerateXrayJSON_SplitDefault_BalancerNoObservatoryAndDefaultQUIC(t *te
 	if sel := toStringSlice(bal["selector"]); len(sel) != 1 || sel[0] != "outbound-p2" {
 		t.Errorf("balancer selector = %v, want [outbound-p2]", sel)
 	}
-	if bal["fallbackTag"] != "outbound-p1" {
-		t.Errorf("balancer fallbackTag = %v, want outbound-p1", bal["fallbackTag"])
+	if _, hasFallback := bal["fallbackTag"]; hasFallback {
+		t.Errorf("balancer must omit fallbackTag in Phase 1 (no observatory), got %v", bal["fallbackTag"])
+	}
+	if balTag != "balancer-p2-fallback-p1" {
+		t.Errorf("balancer tag = %q, want balancer-p2-fallback-p1", balTag)
 	}
 	if _, hasStrategy := bal["strategy"]; hasStrategy {
 		t.Errorf("balancer must use default strategy (no explicit strategy field), got %v", bal["strategy"])
@@ -385,8 +388,12 @@ func TestGenerateXrayJSON_AdvancedLocalSplitFallbacksAndDNSAnchoring(t *testing.
 				if sel := toStringSlice(bal["selector"]); len(sel) != 1 || sel[0] != "outbound-p2" {
 					t.Errorf("TCP balancer selector = %v, want [outbound-p2]", sel)
 				}
-				if bal["fallbackTag"] != tc.wantFallbackTag {
-					t.Errorf("TCP balancer fallbackTag = %v, want %q", bal["fallbackTag"], tc.wantFallbackTag)
+				if _, hasFallback := bal["fallbackTag"]; hasFallback {
+					t.Errorf("TCP balancer must omit fallbackTag in Phase 1 (no observatory), got %v", bal["fallbackTag"])
+				}
+				wantTCPBalTag := "balancer-p2-fallback-" + tc.wantFallbackTag
+				if balTag != wantTCPBalTag {
+					t.Errorf("TCP balancer tag = %q, want %q", balTag, wantTCPBalTag)
 				}
 			} else if tcpRule["outboundTag"] != tc.wantTCPOutbound {
 				t.Errorf("TCP rule outboundTag = %v, want %q", tcpRule["outboundTag"], tc.wantTCPOutbound)
@@ -401,8 +408,12 @@ func TestGenerateXrayJSON_AdvancedLocalSplitFallbacksAndDNSAnchoring(t *testing.
 				if sel := toStringSlice(bal["selector"]); len(sel) != 1 || sel[0] != "outbound-p1" {
 					t.Errorf("UDP balancer selector = %v, want [outbound-p1]", sel)
 				}
-				if bal["fallbackTag"] != tc.wantFallbackTag {
-					t.Errorf("UDP balancer fallbackTag = %v, want %q", bal["fallbackTag"], tc.wantFallbackTag)
+				if _, hasFallback := bal["fallbackTag"]; hasFallback {
+					t.Errorf("UDP balancer must omit fallbackTag in Phase 1 (no observatory), got %v", bal["fallbackTag"])
+				}
+				wantUDPBalTag := "balancer-p1-fallback-" + tc.wantFallbackTag
+				if balTag != wantUDPBalTag {
+					t.Errorf("UDP balancer tag = %q, want %q", balTag, wantUDPBalTag)
 				}
 			}
 		})
@@ -589,8 +600,10 @@ func TestGenerateXrayJSON_SplitWithDomainRulesAndBlockTCP(t *testing.T) {
 		if r["network"] == "udp" {
 			if balTag, _ := r["balancerTag"].(string); balTag != "" {
 				bal := findBalancerByTag(parsed, balTag)
-				if bal != nil && bal["fallbackTag"] == "blocked" {
-					foundUDPBalancer = true
+				if bal != nil && balTag == "balancer-p2-fallback-blocked" {
+					if _, hasFallback := bal["fallbackTag"]; !hasFallback {
+						foundUDPBalancer = true
+					}
 				}
 			}
 		}

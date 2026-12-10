@@ -1477,10 +1477,13 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 		}
 		usedBalancerTags[tag] = true
 		balancerByPair[pairKey] = tag
+		// Omit fallbackTag in Phase 1: Xray requires an observatory block whenever
+		// fallbackTag is set. Phase 1 keeps zero background probes while keeping
+		// distinct (override, fallback) balancer tags + RoutingService ready for
+		// Phase 2 gRPC OverrideBalancerTarget.
 		balancers = append(balancers, map[string]interface{}{
-			"tag":         tag,
-			"selector":    []string{"outbound-" + overrideAlias},
-			"fallbackTag": fallbackTag,
+			"tag":      tag,
+			"selector": []string{"outbound-" + overrideAlias},
 		})
 		return tag
 	}
