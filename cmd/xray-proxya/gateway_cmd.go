@@ -14,9 +14,11 @@ import (
 	"xray-proxya/internal/config"
 	"xray-proxya/internal/gateway"
 	"xray-proxya/internal/gatewayconf"
+	"xray-proxya/internal/gatewayfailover"
 	proxyaSELinux "xray-proxya/internal/selinux"
 	"xray-proxya/internal/tune"
 	"xray-proxya/internal/ui"
+	"xray-proxya/internal/xray"
 	"xray-proxya/pkg/utils"
 
 	"github.com/spf13/cobra"
@@ -94,13 +96,16 @@ type GatewayConfigJSON struct {
 	BypassCountries    []string                 `json:"bypass_countries,omitempty"`
 	BypassDNS          []string                 `json:"bypass_dns,omitempty"`
 	IsolatedInterfaces []string                 `json:"isolated_interfaces,omitempty"`
+	FailoverMode       string                   `json:"failover_mode,omitempty"`
+	FailoverProbeURL   string                   `json:"failover_probe_url,omitempty"`
 }
 
 type GatewayRuntimeJSON struct {
-	TunPresent bool     `json:"tun_present"`
-	TunUp      bool     `json:"tun_up"`
-	IPForward  bool     `json:"ip_forward"`
-	Problems   []string `json:"problems"`
+	TunPresent bool                      `json:"tun_present"`
+	TunUp      bool                      `json:"tun_up"`
+	IPForward  bool                      `json:"ip_forward"`
+	Problems   []string                  `json:"problems"`
+	Failover   *gatewayfailover.Snapshot `json:"failover,omitempty"`
 }
 
 type GatewayStatusJSON struct {
@@ -144,6 +149,8 @@ func toGatewayConfigJSON(cfg *config.UserConfig) *GatewayConfigJSON {
 		BypassCountries:    cfg.Gateway.BypassCountries,
 		BypassDNS:          cfg.Gateway.BypassDNS,
 		IsolatedInterfaces: cfg.Gateway.EffectiveIsolatedInterfaces(),
+		FailoverMode:       cfg.Gateway.EffectiveFailoverMode(),
+		FailoverProbeURL:   cfg.Gateway.FailoverProbeURL,
 	}
 }
 
@@ -203,6 +210,11 @@ func runGatewayStatus(cmd *cobra.Command, args []string) error {
 	tunPresent := tunPresentReal
 	tunUp := tunUpReal
 	ipForward := tune.IsIPv4ForwardingEnabled()
+	failoverCfg := activeCfg
+	if failoverCfg == nil {
+		failoverCfg = stagingCfg
+	}
+	failoverSnap := gatewayfailover.BuildStatusForConfig(failoverCfg, "")
 
 	if gatewayStatusJSON {
 		out := GatewayStatusJSON{
@@ -213,6 +225,7 @@ func runGatewayStatus(cmd *cobra.Command, args []string) error {
 				TunUp:      tunUp,
 				IPForward:  ipForward,
 				Problems:   problems,
+				Failover:   failoverSnap,
 			},
 		}
 		data, err := json.MarshalIndent(out, "", "  ")
@@ -269,6 +282,12 @@ func runGatewayStatus(cmd *cobra.Command, args []string) error {
 		if len(activeCfg.Gateway.BypassCountries) > 0 {
 			fmt.Printf("  Bypass Geo:  %s\n", strings.Join(activeCfg.Gateway.BypassCountries, ", "))
 		}
+		if activeCfg.Gateway.FailoverMode != "" || len(xray.GatewayBalancerSpecs(activeCfg)) > 0 {
+			fmt.Printf("  Failover:    %s\n", activeCfg.Gateway.EffectiveFailoverMode())
+		}
+		if activeCfg.Gateway.FailoverProbeURL != "" {
+			fmt.Printf("  Probe URL:   %s\n", activeCfg.Gateway.FailoverProbeURL)
+		}
 	} else {
 		fmt.Println("ACTIVE:      (not initialized)")
 	}
@@ -315,6 +334,12 @@ func runGatewayStatus(cmd *cobra.Command, args []string) error {
 		}
 		if len(stagingCfg.Gateway.BypassCountries) > 0 {
 			fmt.Printf("  Bypass Geo:  %s\n", strings.Join(stagingCfg.Gateway.BypassCountries, ", "))
+		}
+		if stagingCfg.Gateway.FailoverMode != "" || len(xray.GatewayBalancerSpecs(stagingCfg)) > 0 {
+			fmt.Printf("  Failover:    %s\n", stagingCfg.Gateway.EffectiveFailoverMode())
+		}
+		if stagingCfg.Gateway.FailoverProbeURL != "" {
+			fmt.Printf("  Probe URL:   %s\n", stagingCfg.Gateway.FailoverProbeURL)
 		}
 	}
 
@@ -378,8 +403,89 @@ func runGatewayStatus(cmd *cobra.Command, args []string) error {
 			fmt.Printf("  - %s\n", p)
 		}
 	}
+	if failoverSnap != nil {
+		renderGatewayFailoverStatus(failoverSnap)
+	}
 	fmt.Println()
 	return nil
+}
+
+func renderGatewayFailoverStatus(snap *gatewayfailover.Snapshot) {
+	if snap == nil {
+		return
+	}
+	color := ui.IsColorEnabled()
+	modeLabel := snap.Mode
+	if modeLabel == "" {
+		modeLabel = config.FailoverModePassive
+	}
+	if modeLabel == config.FailoverModeOff {
+		fmt.Printf("\n%s %s (%s)\n", ui.Cyan("▸", color), ui.Bold("Failover Balancers", color), ui.Gray("off", color))
+	} else {
+		fmt.Printf("\n%s %s (%s)\n", ui.Cyan("▸", color), ui.Bold("Failover Balancers", color), ui.Cyan(modeLabel, color))
+	}
+	if len(snap.Balancers) == 0 {
+		fmt.Printf("  %s\n", ui.Gray("-", color))
+		return
+	}
+
+	tbl := ui.NewTable("Balancer", "Proto", "State", "Target", "Detail")
+	for _, b := range snap.Balancers {
+		proto := b.Protocol
+		if proto == "" {
+			proto = ui.Gray("-", color)
+		}
+		var stateStr, targetStr, detailStr string
+		switch b.State {
+		case gatewayfailover.StateActive:
+			stateStr = ui.Green(ui.SymBullet+" active", color)
+			targetStr = b.CurrentTarget
+			if targetStr == "" {
+				targetStr = b.OverrideAlias
+			}
+			detailStr = ui.Gray("-", color)
+		case gatewayfailover.StateConfirming:
+			stateStr = ui.Yellow(ui.SymTriangle+" confirming", color)
+			targetStr = b.OverrideAlias
+			detailStr = "probing override"
+		case gatewayfailover.StateFallback:
+			stateStr = ui.Yellow(ui.SymTriangle+" fallback", color)
+			target := b.CurrentTarget
+			if target == "" {
+				target = b.FallbackTarget
+			}
+			if b.FallbackOutbound == "blocked" {
+				targetStr = fmt.Sprintf("→ %s", ui.Red(target, color))
+			} else {
+				targetStr = fmt.Sprintf("→ %s", ui.Yellow(target, color))
+			}
+			var parts []string
+			if !b.Since.IsZero() {
+				parts = append(parts, "since "+b.Since.UTC().Format("2006-01-02 15:04:05Z"))
+			}
+			if b.Reason != "" {
+				parts = append(parts, b.Reason)
+			}
+			if b.Probing {
+				parts = append(parts, "probing recovery")
+			}
+			if len(parts) == 0 {
+				detailStr = ui.Gray("-", color)
+			} else {
+				detailStr = strings.Join(parts, ", ")
+			}
+		default:
+			stateStr = ui.Gray(ui.SymHollow+" inactive", color)
+			targetStr = b.OverrideAlias
+			if modeLabel == config.FailoverModeOff {
+				detailStr = ui.Gray("disabled (set failover off)", color)
+			} else {
+				detailStr = ui.Gray("service not running", color)
+			}
+		}
+		tbl.AddRow(b.BalancerTag, proto, stateStr, targetStr, detailStr)
+	}
+	fmt.Println(tbl.Render())
 }
 
 var gatewayStateCmd = &cobra.Command{

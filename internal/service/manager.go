@@ -9,6 +9,7 @@ import (
 	"strings"
 	"xray-proxya/internal/config"
 	"xray-proxya/internal/gateway"
+	"xray-proxya/internal/gatewayfailover"
 	"xray-proxya/internal/xray"
 )
 
@@ -153,13 +154,18 @@ func (m *Manager) ExecuteAction(action, unitInput string, now bool) error {
 					} else {
 						actionErr = p.Disable(unit, now)
 					}
+					_ = gatewayfailover.ClearStateFile("")
 					return errors.Join(cleanupErr, actionErr)
 				})
 			}
+			var actionErr error
 			if action == "stop" {
-				return p.Stop(unit)
+				actionErr = p.Stop(unit)
+			} else {
+				actionErr = p.Disable(unit, now)
 			}
-			return p.Disable(unit, now)
+			_ = gatewayfailover.ClearStateFile("")
+			return actionErr
 		}
 
 		var actionErr error

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net"
@@ -16,6 +17,7 @@ import (
 	"xray-proxya/internal/config"
 	"xray-proxya/internal/endpoint"
 	"xray-proxya/internal/gateway"
+	"xray-proxya/internal/gatewayfailover"
 	"xray-proxya/internal/mirror"
 	"xray-proxya/internal/pathd"
 	"xray-proxya/internal/pathtun"
@@ -118,7 +120,18 @@ var runCmd = &cobra.Command{
 			quotaMonitor = quota.NewMonitor()
 		}
 
+		var failoverCtrl *gatewayfailover.Controller
+		stopFailover := func() {
+			if failoverCtrl != nil {
+				failoverCtrl.Stop()
+				failoverCtrl = nil
+			}
+			_ = gatewayfailover.ClearStateFile("")
+		}
+
 		startProcess := func(currentCfg *config.UserConfig) (*exec.Cmd, chan error, error) {
+			stopFailover()
+
 			// Reconcile dynamic-v6 endpoints asynchronously in the background so Xray starts immediately.
 			// Endpoints only provide addresses for subscription links and are not consumed directly by Xray core.
 			endpointsToReconcile := make(map[string]config.EndpointConfig)
@@ -156,18 +169,42 @@ var runCmd = &cobra.Command{
 			}
 
 			fmt.Println("→ Starting Xray core in foreground...")
-			process, err := xray.StartXray(confPath)
+			nextFailover := gatewayfailover.NewRuntimeController(currentCfg, currentCfg.APIInbound, func(msg string) {
+				fmt.Println(msg)
+			})
+			var process *exec.Cmd
+			var stdoutTap, stderrTap *gatewayfailover.LogTapWriter
+			if nextFailover != nil {
+				stdoutTap = gatewayfailover.NewLogTapWriter(os.Stdout, true, nextFailover.ObserveLogLine)
+				stderrTap = gatewayfailover.NewLogTapWriter(os.Stderr, true, nextFailover.ObserveLogLine)
+				process, err = startXrayWithWriters(confPath, stdoutTap, stderrTap)
+			} else {
+				process, err = xray.StartXray(confPath)
+			}
 			if err != nil {
 				return nil, nil, err
 			}
+			if nextFailover != nil {
+				failoverCtrl = nextFailover
+				failoverCtrl.Start(context.Background())
+				fmt.Printf("→ Passive failover monitoring active (%d balancer(s))\n", len(failoverCtrl.Snapshot().Balancers))
+			}
 			waitCh := make(chan error, 1)
 			go func() {
-				waitCh <- process.Wait()
+				waitErr := process.Wait()
+				if stdoutTap != nil {
+					stdoutTap.Flush()
+				}
+				if stderrTap != nil {
+					stderrTap.Flush()
+				}
+				waitCh <- waitErr
 			}()
 			return process, waitCh, nil
 		}
 
 		stopProcess := func(process *exec.Cmd, waitCh chan error) error {
+			stopFailover()
 			if process == nil || process.Process == nil {
 				return nil
 			}
@@ -186,6 +223,7 @@ var runCmd = &cobra.Command{
 		var pathClient *pathd.IdleClient
 		var pathRuntimeStop chan struct{}
 		cleanup := func() {
+			stopFailover()
 			for _, s := range skinServers {
 				_ = s.Close()
 			}
@@ -553,6 +591,18 @@ func auditConfigPorts(cfg *config.UserConfig, runAudit bool) (bool, error) {
 		}
 	}
 	return changed, nil
+}
+
+func startXrayWithWriters(configPath string, stdout, stderr io.Writer) (*exec.Cmd, error) {
+	bin := xray.GetXrayBinaryPath()
+	cmd := exec.Command(bin, "run", "-c", configPath)
+	cmd.Env = append(os.Environ(), "XRAY_LOCATION_ASSET="+xray.GetXrayAssetPath())
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	return cmd, nil
 }
 
 func init() {

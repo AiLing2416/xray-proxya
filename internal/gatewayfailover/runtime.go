@@ -1,0 +1,124 @@
+package gatewayfailover
+
+import (
+	"fmt"
+	"xray-proxya/internal/config"
+	"xray-proxya/internal/xray"
+)
+
+// FromXraySpecs converts xray.GatewayBalancerSpec values into gatewayfailover Specs.
+func FromXraySpecs(in []xray.GatewayBalancerSpec) []Spec {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]Spec, 0, len(in))
+	for _, s := range in {
+		out = append(out, Spec{
+			BalancerTag:      s.BalancerTag,
+			OverrideAlias:    s.OverrideAlias,
+			OverrideOutbound: s.OverrideOutbound,
+			FallbackTarget:   s.FallbackTarget,
+			FallbackOutbound: s.FallbackOutbound,
+			Protocol:         s.Protocol,
+		})
+	}
+	return out
+}
+
+// ShouldActivate reports whether the passive failover controller should run for userCfg,
+// returning the resolved balancer specs when active.
+func ShouldActivate(userCfg *config.UserConfig) ([]Spec, bool) {
+	if userCfg == nil || userCfg.Role != config.RoleGateway {
+		return nil, false
+	}
+	state := userCfg.Gateway.State
+	if state == "" {
+		state = "proxy"
+	}
+	if state != "proxy" {
+		return nil, false
+	}
+	if userCfg.Gateway.EffectiveFailoverMode() != config.FailoverModePassive {
+		return nil, false
+	}
+	specs := FromXraySpecs(xray.GatewayBalancerSpecs(userCfg))
+	if len(specs) == 0 {
+		return nil, false
+	}
+	return specs, true
+}
+
+// NewRuntimeController builds a production passive failover Controller wired to Xray's
+// local RoutingService/StatsService API and relaytest prober. Returns nil when failover
+// is disabled (`set failover off`), not a gateway, or no balancers are configured.
+func NewRuntimeController(userCfg *config.UserConfig, apiPort int, logger func(string)) *Controller {
+	specs, ok := ShouldActivate(userCfg)
+	if !ok {
+		return nil
+	}
+	return NewController(Options{
+		Mode:        userCfg.Gateway.EffectiveFailoverMode(),
+		ProbeURL:    userCfg.Gateway.EffectiveFailoverProbeURL(),
+		Specs:       specs,
+		Prober:      &RelayTestProber{UserConfig: userCfg},
+		BalancerAPI: &XrayCLIBalancerAPI{APIPort: apiPort},
+		Stats:       &XrayStatsQuerier{APIPort: apiPort},
+		StatePath:   DefaultStatePath(),
+		Logger:      logger,
+	})
+}
+
+// BuildStatusForConfig returns the live failover runtime snapshot if present, or an inactive
+// snapshot derived from userCfg when balancers are configured while the controller is not running.
+// Returns nil when no balancers are configured and no live snapshot exists.
+func BuildStatusForConfig(userCfg *config.UserConfig, statePath string) *Snapshot {
+	if live, ok := ReadLiveSnapshot(statePath); ok && live != nil {
+		if len(live.Balancers) > 0 {
+			return live
+		}
+	}
+	if userCfg == nil || userCfg.Role != config.RoleGateway {
+		return nil
+	}
+	specs := FromXraySpecs(xray.GatewayBalancerSpecs(userCfg))
+	if len(specs) == 0 {
+		return nil
+	}
+	statuses := make([]BalancerStatus, 0, len(specs))
+	for _, sp := range specs {
+		statuses = append(statuses, BalancerStatus{
+			BalancerTag:      sp.BalancerTag,
+			OverrideAlias:    sp.OverrideAlias,
+			OverrideOutbound: sp.OverrideOutbound,
+			FallbackTarget:   sp.FallbackTarget,
+			FallbackOutbound: sp.FallbackOutbound,
+			Protocol:         sp.Protocol,
+			State:            StateInactive,
+			CurrentTarget:    sp.OverrideAlias,
+			CurrentOutbound:  sp.OverrideOutbound,
+		})
+	}
+	return &Snapshot{
+		Running:   false,
+		Mode:      userCfg.Gateway.EffectiveFailoverMode(),
+		ProbeURL:  userCfg.Gateway.EffectiveFailoverProbeURL(),
+		Balancers: statuses,
+	}
+}
+
+// DescribeBalancerSummary formats a compact single-line summary for logs or diagnostics.
+func DescribeBalancerSummary(b BalancerStatus) string {
+	switch b.State {
+	case StateFallback:
+		if b.Reason != "" {
+			return fmt.Sprintf("fallback -> %s (%s)", b.CurrentTarget, b.Reason)
+		}
+		return fmt.Sprintf("fallback -> %s", b.CurrentTarget)
+	case StateConfirming:
+		return fmt.Sprintf("confirming (%s)", b.OverrideAlias)
+	case StateInactive:
+		return "inactive"
+	default:
+		return fmt.Sprintf("active (%s)", b.CurrentTarget)
+	}
+}
