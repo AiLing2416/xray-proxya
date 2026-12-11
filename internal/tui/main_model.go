@@ -223,6 +223,18 @@ type Model struct {
 	serviceChoiceIdx       int
 	serviceValidationError string
 
+	// Relay configuration management (three-tier in-bar menu: Menu -> Properties -> Edit)
+	relayMenuMode        bool
+	relayMenuItems       []RelayMenuItem
+	relayMenuIndex       int
+	relayConfigAlias     string
+	relayPropMode        bool
+	relayPropSection     string
+	relayProps           []ServiceProperty
+	relayPropIndex       int
+	relayPropEdit        bool
+	relayValidationError string
+
 	// Gateway runtime flags
 	gwNftables         bool
 	gwTProxy           bool
@@ -941,6 +953,167 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 		// -------------------------------------------------------------
+		// 2d. RELAY PROPERTY EDIT MODE (Level 3)
+		// -------------------------------------------------------------
+		if m.relayPropEdit {
+			if s == "ctrl+c" {
+				return m, tea.Quit
+			}
+			if m.relayPropIndex >= 0 && m.relayPropIndex < len(m.relayProps) {
+				prop := m.relayProps[m.relayPropIndex]
+				if prop.Key == "Token" && isAltG(msg) {
+					m.textInput.SetValue(utils.GenerateAlphanumericToken(16))
+					m.relayValidationError = ""
+					return m, nil
+				}
+				switch s {
+				case "esc":
+					m.relayPropEdit = false
+					m.relayValidationError = ""
+					m.textInput.Blur()
+					return m, nil
+				case "enter":
+					val := m.textInput.Value()
+					if err := validateAndApplyRelayProp(m.staging, m.relayConfigAlias, m.relayPropSection, prop, val); err != nil {
+						m.relayValidationError = err.Error()
+						return m, nil
+					}
+					if m.staging != nil {
+						_ = m.staging.SaveEx(true)
+					}
+					m.relayPropEdit = false
+					m.relayValidationError = ""
+					m.textInput.Blur()
+					m.relayProps = loadRelayProperties(m.staging, m.relayConfigAlias, m.relayPropSection)
+					m.relayMenuItems = loadRelayMenuItems(m.staging, m.relayConfigAlias)
+					return m, nil
+				default:
+					if m.relayValidationError != "" {
+						m.relayValidationError = ""
+					}
+					var cmd tea.Cmd
+					m.textInput, cmd = m.textInput.Update(msg)
+					return m, cmd
+				}
+			}
+			m.relayPropEdit = false
+			return m, nil
+		}
+
+		// -------------------------------------------------------------
+		// 2e. RELAY PROPERTY LIST MODE (Level 2)
+		// -------------------------------------------------------------
+		if m.relayPropMode {
+			if s == "ctrl+c" {
+				return m, tea.Quit
+			}
+			switch s {
+			case "esc":
+				m.relayPropMode = false
+				m.relayValidationError = ""
+				m.relayMenuItems = loadRelayMenuItems(m.staging, m.relayConfigAlias)
+				return m, nil
+			case "up", "k":
+				if m.relayPropIndex > 0 {
+					m.relayPropIndex--
+				}
+				return m, nil
+			case "down", "j":
+				if m.relayPropIndex < len(m.relayProps)-1 {
+					m.relayPropIndex++
+				}
+				return m, nil
+			case "pgup":
+				if len(m.relayProps) > 0 {
+					step := max(1, m.detailPaneHeightForFooter(m.footerLineCount())-1)
+					m.relayPropIndex = max(0, m.relayPropIndex-step)
+				}
+				return m, nil
+			case "pgdown":
+				if len(m.relayProps) > 0 {
+					step := max(1, m.detailPaneHeightForFooter(m.footerLineCount())-1)
+					m.relayPropIndex = min(len(m.relayProps)-1, m.relayPropIndex+step)
+				}
+				return m, nil
+			case "enter":
+				if m.relayPropIndex >= 0 && m.relayPropIndex < len(m.relayProps) {
+					prop := m.relayProps[m.relayPropIndex]
+					m.relayPropEdit = true
+					m.relayValidationError = ""
+					initialVal := prop.Value
+					if (prop.Key == "SocksPort" || prop.Key == "HttpPort") && initialVal == "OFF" {
+						initialVal = ""
+					}
+					m.textInput.SetValue(initialVal)
+					m.textInput.Focus()
+					return m, nil
+				}
+				return m, nil
+			case "+", "=":
+				m.largeInfo = true
+				return m, nil
+			case "-":
+				m.largeInfo = false
+				return m, nil
+			}
+			return m, nil
+		}
+
+		// -------------------------------------------------------------
+		// 2f. RELAY TOP-LEVEL MENU MODE (Level 1)
+		// -------------------------------------------------------------
+		if m.relayMenuMode {
+			if s == "ctrl+c" {
+				return m, tea.Quit
+			}
+			switch s {
+			case "esc":
+				m.relayMenuMode = false
+				m.relayValidationError = ""
+				return m, nil
+			case "up", "k":
+				m.relayValidationError = ""
+				if m.relayMenuIndex > 0 {
+					m.relayMenuIndex--
+				}
+				return m, nil
+			case "down", "j":
+				m.relayValidationError = ""
+				if m.relayMenuIndex < len(m.relayMenuItems)-1 {
+					m.relayMenuIndex++
+				}
+				return m, nil
+			case "enter":
+				if m.relayMenuIndex >= 0 && m.relayMenuIndex < len(m.relayMenuItems) {
+					item := m.relayMenuItems[m.relayMenuIndex]
+					if item.Disabled {
+						reason := item.DisabledReason
+						if reason == "" {
+							reason = "this option is not available"
+						}
+						m.relayValidationError = reason
+						return m, m.setNotice(reason)
+					}
+					m.relayPropSection = item.Key
+					m.relayProps = loadRelayProperties(m.staging, m.relayConfigAlias, item.Key)
+					m.relayPropIndex = 0
+					m.relayPropMode = true
+					m.relayPropEdit = false
+					m.relayValidationError = ""
+					return m, nil
+				}
+				return m, nil
+			case "+", "=":
+				m.largeInfo = true
+				return m, nil
+			case "-":
+				m.largeInfo = false
+				return m, nil
+			}
+			return m, nil
+		}
+
+		// -------------------------------------------------------------
 		// 3. GLOBAL SHORTCUTS
 		// -------------------------------------------------------------
 		switch s {
@@ -1133,6 +1306,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case " ", "s", "S":
 				if m.cursor >= 0 && m.cursor < len(m.managedServices) {
 					item := m.managedServices[m.cursor]
+					if isGatewayPathdItem(effectiveServiceRole(m.active, m.staging), item) {
+						return m, m.setNotice("pathd service is server-only; cannot start or enable on gateway")
+					}
 					if serviceHasStagedChanges(m.active, m.staging, item) {
 						return m, m.setNotice("pending changes: press [A] to apply first")
 					}
@@ -1147,6 +1323,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "e", "E":
 				if m.cursor >= 0 && m.cursor < len(m.managedServices) {
 					item := m.managedServices[m.cursor]
+					if isGatewayPathdItem(effectiveServiceRole(m.active, m.staging), item) {
+						return m, m.setNotice("pathd service is server-only; cannot start or enable on gateway")
+					}
 					noticeCmd := m.setNotice(fmt.Sprintf("enabling %s...", item.DisplayName))
 					return m, tea.Batch(runUnitServiceAction("enable", item.UnitName), noticeCmd)
 				}
@@ -1154,6 +1333,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "d", "D":
 				if m.cursor >= 0 && m.cursor < len(m.managedServices) {
 					item := m.managedServices[m.cursor]
+					if isGatewayPathdItem(effectiveServiceRole(m.active, m.staging), item) {
+						return m, m.setNotice("pathd service is server-only; cannot start or enable on gateway")
+					}
 					noticeCmd := m.setNotice(fmt.Sprintf("disabling %s...", item.DisplayName))
 					return m, tea.Batch(runUnitServiceAction("disable", item.UnitName), noticeCmd)
 				}
@@ -1161,6 +1343,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "r", "R":
 				if m.cursor >= 0 && m.cursor < len(m.managedServices) {
 					item := m.managedServices[m.cursor]
+					if isGatewayPathdItem(effectiveServiceRole(m.active, m.staging), item) {
+						return m, m.setNotice("pathd service is server-only; cannot start or enable on gateway")
+					}
 					if serviceHasStagedChanges(m.active, m.staging, item) {
 						return m, m.setNotice("pending changes: press [A] to apply first")
 					}
@@ -1330,6 +1515,25 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "end":
 				m.jumpListCursor(relayCount-1, relayCount)
 				m.overrideMsg = ""
+				return m, nil
+
+			case "enter":
+				if m.staging != nil && m.cursor >= 0 && m.cursor < len(m.staging.CustomOutbounds) {
+					alias := m.staging.CustomOutbounds[m.cursor].Alias
+					m.relayConfigAlias = alias
+					m.relayMenuItems = loadRelayMenuItems(m.staging, alias)
+					m.relayMenuIndex = 0
+					m.relayMenuMode = true
+					m.relayPropMode = false
+					m.relayPropEdit = false
+					m.relayValidationError = ""
+					m.infoShowLogs = false
+					m.serviceFollow = false
+					m.transientMsg = ""
+					m.transientUntil = time.Time{}
+					m.overrideMsg = ""
+					return m, nil
+				}
 				return m, nil
 
 			case "t", "T":
@@ -2412,7 +2616,7 @@ func (m Model) getSelectedCopyContent() string {
 		return BuildStatusReport(m.active, m.serviceState, m.lastStats)
 	case tabService:
 		if m.cursor >= 0 && m.cursor < len(m.managedServices) {
-			return BuildServiceReport(m.managedServices[m.cursor])
+			return BuildServiceReport(m.managedServices[m.cursor], effectiveServiceRole(m.active, m.staging))
 		}
 	case tabPresets:
 		return m.getSelectedLink()
@@ -2489,7 +2693,7 @@ func (m Model) getSelectedDetailContent() string {
 	}
 	if m.currentTab == tabService {
 		if m.cursor >= 0 && m.cursor < len(m.managedServices) {
-			return BuildServiceReport(m.managedServices[m.cursor])
+			return BuildServiceReport(m.managedServices[m.cursor], effectiveServiceRole(m.active, m.staging))
 		}
 		return ""
 	}
@@ -2530,6 +2734,10 @@ func (m Model) getSelectedDetailContent() string {
 		var b strings.Builder
 		b.WriteString(fmt.Sprintf("Relay:    %s\n", co.Alias))
 		b.WriteString(fmt.Sprintf("Private:  %s (RFC1918 / loopback access)\n", privStr))
+		b.WriteString(fmt.Sprintf("Proxy:    %s\n", formatRelayProxySummary(co)))
+		if m.staging.Role == config.RoleGateway {
+			b.WriteString(fmt.Sprintf("PathLink: %s\n", formatRelayPathSummary(co)))
+		}
 		if link != "" {
 			b.WriteString(fmt.Sprintf("Link:     %s", link))
 		}
@@ -2595,6 +2803,28 @@ func (m Model) renderDetailPane(detailContent string, height int) string {
 	} else if m.servicePropMode {
 		title = " Select " + m.serviceConfigItem.DisplayName + " "
 		isPromptTitle = true
+	} else if m.relayPropEdit {
+		if m.relayPropIndex >= 0 && m.relayPropIndex < len(m.relayProps) {
+			prop := m.relayProps[m.relayPropIndex]
+			if m.relayValidationError != "" {
+				title = " [" + m.relayValidationError + "] Setting " + prop.Label + " "
+				isErrorTitle = true
+			} else {
+				title = " Setting " + prop.Label + " "
+				isPromptTitle = true
+			}
+		}
+	} else if m.relayPropMode {
+		title = " Relay " + m.relayConfigAlias + " › " + relaySectionLabel(m.relayPropSection) + " "
+		isPromptTitle = true
+	} else if m.relayMenuMode {
+		if m.relayValidationError != "" {
+			title = " [" + m.relayValidationError + "] Relay " + m.relayConfigAlias + " "
+			isErrorTitle = true
+		} else {
+			title = " Relay " + m.relayConfigAlias + " "
+			isPromptTitle = true
+		}
 	} else if m.inputMode != inputNone {
 		if m.inputValidationError != "" {
 			title = " [" + m.inputValidationError + "] Setting " + m.inputTitle() + " "
@@ -2623,7 +2853,7 @@ func (m Model) renderDetailPane(detailContent string, height int) string {
 	}
 
 	var rightBadges []string
-	showShortcuts := !m.servicePropEdit && !m.servicePropMode && m.inputMode == inputNone && !m.infoSelectMode
+	showShortcuts := !m.servicePropEdit && !m.servicePropMode && !m.relayPropEdit && !m.relayPropMode && !m.relayMenuMode && m.inputMode == inputNone && !m.infoSelectMode
 	if showShortcuts {
 		hasStaged := config.StagingExists() ||
 			(m.currentTab == tabService && hasAnyServiceStagedChanges(m.active, m.staging, m.managedServices)) ||
@@ -2673,6 +2903,16 @@ func (m Model) renderDetailPane(detailContent string, height int) string {
 			rawLines = append(rawLines, wrapVisual("  Core service configuration is managed in PRESETS / GATEWAY / GUESTS.", lineWidth)...)
 		} else if maxBodyLines > 0 {
 			rawLines = append(rawLines, RenderServicePropertyListWindow(m.serviceProps, m.servicePropIndex, lineWidth, maxBodyLines)...)
+		}
+	} else if m.relayPropEdit {
+		rawLines = append(rawLines, "  "+m.textInput.View())
+	} else if m.relayPropMode {
+		if maxBodyLines > 0 {
+			rawLines = append(rawLines, RenderServicePropertyListWindow(m.relayProps, m.relayPropIndex, lineWidth, maxBodyLines)...)
+		}
+	} else if m.relayMenuMode {
+		if maxBodyLines > 0 {
+			rawLines = append(rawLines, RenderRelayMenuListWindow(m.relayMenuItems, m.relayMenuIndex, lineWidth, maxBodyLines)...)
 		}
 	} else if m.inputMode != inputNone {
 		rawLines = append(rawLines, "  "+m.textInput.View())
@@ -2835,6 +3075,16 @@ func (m Model) renderFooter() string {
 		} else {
 			badges = []string{"[↑/↓] Select", "[Enter] Edit", "[Space] Toggle", "[Esc] Back"}
 		}
+	} else if m.relayPropEdit {
+		if m.relayPropIndex >= 0 && m.relayPropIndex < len(m.relayProps) && m.relayProps[m.relayPropIndex].Key == "Token" {
+			badges = []string{"[Enter] Confirm", "[Alt + G] Generate", "[Esc] Cancel"}
+		} else {
+			badges = []string{"[Enter] Confirm", "[Esc] Cancel"}
+		}
+	} else if m.relayPropMode {
+		badges = []string{"[↑/↓] Select", "[Enter] Edit", "[Esc] Back"}
+	} else if m.relayMenuMode {
+		badges = []string{"[↑/↓] Select", "[Enter] Open", "[Esc] Back"}
 	} else if m.infoSelectMode {
 		if m.infoSelectMulti {
 			badges = []string{"[↑/↓] Move", "[PgUp/PgDn] Page", "[Space] Toggle", "[Enter] Confirm", "[Esc] Cancel"}
@@ -2852,7 +3102,7 @@ func (m Model) renderFooter() string {
 		case tabPresets:
 			badges = append(badges, "[Space] Toggle", "[0-9] Port", "[R] Regen", "[C] Copy")
 		case tabRelays:
-			badges = append(badges, "[T] Test", "[I] Info", "[S] Speed", "[V] Private", "[P] Pull Subs", "[N] New", "[X] Remove", "[C] Copy", "[PgUp/PgDn] Page")
+			badges = append(badges, "[Enter] Config", "[T] Test", "[I] Info", "[S] Speed", "[V] Private", "[P] Pull Subs", "[N] New", "[X] Remove", "[C] Copy", "[PgUp/PgDn] Page")
 		case tabGuests:
 			badges = append(badges, "[Space] Toggle", "[N] New", "[X] Remove", "[L] Limit", "[E] Endpoint", "[Z] Zero", "[R] Relay", "[C] Copy", "[PgUp/PgDn] Page")
 		case tabGateway:

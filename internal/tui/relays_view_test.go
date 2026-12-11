@@ -110,11 +110,17 @@ func TestRelayDetailAndLinkGatewayAndServer(t *testing.T) {
 		t.Fatalf("expected empty relay copy content for gateway role, got: %s", copyContent)
 	}
 	detailGW := gwModel.getSelectedDetailContent()
-	if strings.Contains(detailGW, "Link:") {
-		t.Fatalf("expected gateway relay detail not to contain 'Link:', got:\n%s", detailGW)
+	if strings.HasPrefix(detailGW, "Link:") || strings.Contains(detailGW, "\nLink:") {
+		t.Fatalf("expected gateway relay detail not to contain share 'Link:', got:\n%s", detailGW)
 	}
 	if !strings.Contains(detailGW, "Relay:    relay-gw") {
 		t.Fatalf("expected gateway relay detail to contain 'Relay:    relay-gw', got:\n%s", detailGW)
+	}
+	if !strings.Contains(detailGW, "Proxy:    OFF") {
+		t.Fatalf("expected gateway relay detail to contain 'Proxy:    OFF', got:\n%s", detailGW)
+	}
+	if !strings.Contains(detailGW, "PathLink: OFF") {
+		t.Fatalf("expected gateway relay detail to contain 'PathLink: OFF', got:\n%s", detailGW)
 	}
 
 	// 2. Server Role: Relay link uses cachedIP non-blockingly
