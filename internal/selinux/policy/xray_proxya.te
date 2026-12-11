@@ -1,4 +1,4 @@
-policy_module(xray_proxya, 2.1.5)
+policy_module(xray_proxya, 2.1.6)
 
 ########################################
 # Dedicated domain for the root-managed Xray-Proxya service.  This policy is
@@ -21,6 +21,9 @@ files_type(xray_proxya_config_t)
 
 type xray_proxya_data_t;
 files_type(xray_proxya_data_t)
+
+type xray_proxya_tmp_t;
+files_tmp_file(xray_proxya_tmp_t)
 
 # pathd is a separate, loopback-only service.  It must never inherit the
 # manager's TUN, routing, firewall, or service-management privileges.
@@ -70,6 +73,10 @@ manage_sock_files_pattern(xray_proxya_t, xray_proxya_config_t, xray_proxya_confi
 manage_dirs_pattern(xray_proxya_t, xray_proxya_data_t, xray_proxya_data_t)
 manage_files_pattern(xray_proxya_t, xray_proxya_data_t, xray_proxya_data_t)
 manage_lnk_files_pattern(xray_proxya_t, xray_proxya_data_t, xray_proxya_data_t)
+
+# Temporary probe configs created under PrivateTmp (/tmp) during passive failover checks.
+manage_files_pattern(xray_proxya_t, xray_proxya_tmp_t, xray_proxya_tmp_t)
+files_tmp_filetrans(xray_proxya_t, xray_proxya_tmp_t, file)
 
 # Gateway management needs the same private state paths, but no access to
 # Xray's network listener or proxy traffic.
@@ -188,3 +195,6 @@ sysnet_read_config(xray_proxya_t)
 kernel_search_network_sysctl(xray_proxya_t)
 allow xray_proxya_t sysctl_net_t:file { getattr open read };
 fs_read_cgroup_files(xray_proxya_t)
+# Graceful reload_drain inspects /proc/<pid>/fd within the service domain.
+allow xray_proxya_t self:dir list_dir_perms;
+allow xray_proxya_t self:lnk_file read_lnk_file_perms;

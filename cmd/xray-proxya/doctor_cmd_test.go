@@ -132,7 +132,7 @@ func TestSELinuxPolicyAllowsParentDirAttributes(t *testing.T) {
 
 func TestSELinuxPolicyAllowsPathdMultiCallSymlinkTransition(t *testing.T) {
 	for _, rule := range []string{
-		"policy_module(xray_proxya, 2.1.5)",
+		"policy_module(xray_proxya, 2.1.6)",
 		"init_daemon_domain(xray_proxya_pathd_t, xray_proxya_pathd_exec_t)",
 		"spec_domtrans_pattern(init_t, xray_proxya_exec_t, xray_proxya_pathd_t)",
 		"domain_entry_file(xray_proxya_pathd_t, xray_proxya_exec_t)",
@@ -187,5 +187,20 @@ func TestPathdUnitLacksSELinuxContextAndWarn(t *testing.T) {
 	warnIfLegacyPathdUnit(&buf, updatedPath)
 	if buf.Len() != 0 {
 		t.Fatalf("expected no warning for updated unit, got %q", buf.String())
+	}
+}
+
+func TestSELinuxPolicyAllowsPrivateTmpProbeAndProcFdInspection(t *testing.T) {
+	for _, rule := range []string{
+		"type xray_proxya_tmp_t;",
+		"files_tmp_file(xray_proxya_tmp_t)",
+		"manage_files_pattern(xray_proxya_t, xray_proxya_tmp_t, xray_proxya_tmp_t)",
+		"files_tmp_filetrans(xray_proxya_t, xray_proxya_tmp_t, file)",
+		"allow xray_proxya_t self:dir list_dir_perms;",
+		"allow xray_proxya_t self:lnk_file read_lnk_file_perms;",
+	} {
+		if !strings.Contains(proxyaSELinux.PolicySource, rule) {
+			t.Fatalf("policy missing %q for PrivateTmp probes or reload_drain /proc/<pid>/fd inspection", rule)
+		}
 	}
 }
