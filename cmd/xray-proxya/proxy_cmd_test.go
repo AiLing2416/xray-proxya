@@ -370,6 +370,61 @@ func TestProxySetActiveSelfOwnedPortExemption(t *testing.T) {
 	if err := runProxySet(proxySetCmd, []string{"relay-other"}); err == nil {
 		t.Fatalf("expected relay-other to fail with port in use, but it succeeded")
 	}
+
+	// 3. Changing only --listen from 127.0.0.1 to another specific IP (127.0.0.2) while
+	// active relay-self is bound to 127.0.0.1 must SUCCEED
+	resetFlags()
+	_ = proxySetCmd.Flags().Set("listen", "127.0.0.2")
+	if err := runProxySet(proxySetCmd, []string{"relay-self"}); err != nil {
+		t.Fatalf("expected changing listen from 127.0.0.1 to 127.0.0.2 to succeed, got %v", err)
+	}
+	cAfterListen, _ := config.LoadConfigEx(true)
+	if cAfterListen.CustomOutbounds[0].InternalListenAddr != "127.0.0.2" {
+		t.Fatalf("expected listen 127.0.0.2, got %q", cAfterListen.CustomOutbounds[0].InternalListenAddr)
+	}
+	if cAfterListen.CustomOutbounds[0].InternalProxyPort != testSocksPort || cAfterListen.CustomOutbounds[0].InternalHttpPort != testHttpPort {
+		t.Fatalf("expected ports (%d,%d) preserved, got (%d,%d)",
+			testSocksPort, testHttpPort,
+			cAfterListen.CustomOutbounds[0].InternalProxyPort, cAfterListen.CustomOutbounds[0].InternalHttpPort)
+	}
+
+	// 4. Changing only --listen to 0.0.0.0 while active relay-self is bound to 127.0.0.1 must SUCCEED
+	resetFlags()
+	_ = proxySetCmd.Flags().Set("listen", "0.0.0.0")
+	if err := runProxySet(proxySetCmd, []string{"relay-self"}); err != nil {
+		t.Fatalf("expected changing listen to 0.0.0.0 to succeed, got %v", err)
+	}
+
+	// 5. Swapping relay-self's own SOCKS and HTTP ports while active must SUCCEED
+	resetFlags()
+	_ = proxySetCmd.Flags().Set("socks-port", fmt.Sprintf("%d", testHttpPort))
+	_ = proxySetCmd.Flags().Set("http-port", fmt.Sprintf("%d", testSocksPort))
+	_ = proxySetCmd.Flags().Set("listen", "127.0.0.1")
+	if err := runProxySet(proxySetCmd, []string{"relay-self"}); err != nil {
+		t.Fatalf("expected swapping relay-self own active ports to succeed, got %v", err)
+	}
+
+	// 6. If 127.0.0.2:testSocksPort is genuinely occupied by another listener, switching to 127.0.0.2 must FAIL
+	lOther, err := net.Listen("tcp", fmt.Sprintf("127.0.0.2:%d", testSocksPort))
+	if err != nil {
+		t.Fatalf("Listen on 127.0.0.2:%d failed: %v", testSocksPort, err)
+	}
+	defer lOther.Close()
+
+	// Restore staging to original ports first
+	resetFlags()
+	_ = proxySetCmd.Flags().Set("socks-port", fmt.Sprintf("%d", testSocksPort))
+	_ = proxySetCmd.Flags().Set("http-port", fmt.Sprintf("%d", testHttpPort))
+	_ = proxySetCmd.Flags().Set("listen", "127.0.0.1")
+	if err := runProxySet(proxySetCmd, []string{"relay-self"}); err != nil {
+		t.Fatalf("restore relay-self failed: %v", err)
+	}
+
+	resetFlags()
+	_ = proxySetCmd.Flags().Set("listen", "127.0.0.2")
+	if err := runProxySet(proxySetCmd, []string{"relay-self"}); err == nil {
+		t.Fatalf("expected switching listen to occupied 127.0.0.2:%d to fail, but it succeeded", testSocksPort)
+	}
 }
 
 func TestProxyRunPortLinkageAndValidation(t *testing.T) {

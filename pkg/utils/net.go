@@ -3,14 +3,17 @@ package utils
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"xray-proxya/pkg/units"
 )
@@ -18,8 +21,20 @@ import (
 // --- Port & Basic Network ---
 
 func IsPortFree(port int) bool {
-	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
+	return IsPortFreeOn("", port)
+}
+
+// IsPortFreeOn checks if a TCP port is available for listening on the given listen IP.
+// If listenIP is empty or a wildcard IP, it checks the corresponding wildcard bind.
+// If listenIP is not currently assigned to any local interface (EADDRNOTAVAIL),
+// it returns true rather than reporting a false port conflict.
+func IsPortFreeOn(listenIP string, port int) bool {
+	network, addr := buildListenTarget("tcp", listenIP, port)
+	ln, err := net.Listen(network, addr)
 	if err != nil {
+		if errors.Is(err, syscall.EADDRNOTAVAIL) {
+			return true
+		}
 		return false
 	}
 	ln.Close()
@@ -28,12 +43,35 @@ func IsPortFree(port int) bool {
 
 // IsUDPPortFree checks if a UDP port is available for listening on all interfaces.
 func IsUDPPortFree(port int) bool {
-	conn, err := net.ListenPacket("udp", fmt.Sprintf(":%d", port))
+	return IsUDPPortFreeOn("", port)
+}
+
+// IsUDPPortFreeOn checks if a UDP port is available for listening on the given listen IP.
+// If listenIP is not currently assigned to any local interface (EADDRNOTAVAIL),
+// it returns true rather than reporting a false port conflict.
+func IsUDPPortFreeOn(listenIP string, port int) bool {
+	network, addr := buildListenTarget("udp", listenIP, port)
+	conn, err := net.ListenPacket(network, addr)
 	if err != nil {
+		if errors.Is(err, syscall.EADDRNOTAVAIL) {
+			return true
+		}
 		return false
 	}
 	conn.Close()
 	return true
+}
+
+func buildListenTarget(proto, listenIP string, port int) (string, string) {
+	trimmed := strings.TrimSpace(listenIP)
+	portStr := strconv.Itoa(port)
+	if trimmed == "" || trimmed == "*" || trimmed == "::" || trimmed == "[::]" {
+		return proto, ":" + portStr
+	}
+	if trimmed == "0.0.0.0" {
+		return proto + "4", net.JoinHostPort("0.0.0.0", portStr)
+	}
+	return proto, net.JoinHostPort(trimmed, portStr)
 }
 
 // IsWildcardIP reports whether the IP address string represents a wildcard / all-interfaces bind

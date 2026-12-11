@@ -1,6 +1,8 @@
 package utils
 
 import (
+	"fmt"
+	"net"
 	"testing"
 	"time"
 )
@@ -165,5 +167,46 @@ func TestGetFreeUDPPortsDistinct(t *testing.T) {
 		}
 		seen[p] = true
 	}
+}
+
+func TestIsPortFreeOnAddressScoped(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("tcp listen failed: %v", err)
+	}
+	defer ln.Close()
+	tcpPort := ln.Addr().(*net.TCPAddr).Port
+
+	if IsPortFreeOn("127.0.0.1", tcpPort) {
+		t.Fatalf("expected 127.0.0.1:%d to be busy", tcpPort)
+	}
+	if IsPortFreeOn("0.0.0.0", tcpPort) {
+		t.Fatalf("expected 0.0.0.0:%d to conflict with 127.0.0.1:%d", tcpPort, tcpPort)
+	}
+	if !IsPortFreeOn("127.0.0.2", tcpPort) {
+		t.Fatalf("expected 127.0.0.2:%d to be free when only 127.0.0.1:%d is bound", tcpPort, tcpPort)
+	}
+	// Non-local IP (EADDRNOTAVAIL) must not be misreported as port-in-use
+	if !IsPortFreeOn("198.51.100.1", tcpPort) {
+		t.Fatalf("expected non-local IP 198.51.100.1:%d not to report port-in-use", tcpPort)
+	}
+
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("udp listen failed: %v", err)
+	}
+	defer pc.Close()
+	udpPort := pc.LocalAddr().(*net.UDPAddr).Port
+
+	if IsUDPPortFreeOn("127.0.0.1", udpPort) {
+		t.Fatalf("expected udp 127.0.0.1:%d to be busy", udpPort)
+	}
+	if IsUDPPortFreeOn("0.0.0.0", udpPort) {
+		t.Fatalf("expected udp 0.0.0.0:%d to conflict with 127.0.0.1:%d", udpPort, udpPort)
+	}
+	if !IsUDPPortFreeOn("127.0.0.2", udpPort) {
+		t.Fatalf("expected udp 127.0.0.2:%d to be free when only 127.0.0.1:%d is bound", udpPort, udpPort)
+	}
+	_ = fmt.Sprintf("%d", tcpPort)
 }
 

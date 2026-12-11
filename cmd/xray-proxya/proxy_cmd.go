@@ -436,8 +436,8 @@ func runProxySet(cmd *cobra.Command, args []string) error {
 					for {
 						p, _ := xray.GetFreePort()
 						if p > 0 && p < 65535 &&
-							utils.IsPortFree(p) && utils.IsUDPPortFree(p) &&
-							utils.IsPortFree(p+1) &&
+							utils.IsPortFreeOn(listenIP, p) && utils.IsUDPPortFreeOn(listenIP, p) &&
+							utils.IsPortFreeOn(listenIP, p+1) &&
 							checkProxyPortConflict(cfg, alias, listenIP, p, p+1) == nil {
 							socksPort = p
 							socksUpdated = true
@@ -485,10 +485,10 @@ func runProxySet(cmd *cobra.Command, args []string) error {
 							activeListen = "127.0.0.1"
 						}
 						if utils.ListenAddressesOverlap(listenIP, activeListen) {
-							if socksPort == activeSocks {
+							if socksPort == activeSocks || socksPort == activeHttp {
 								socksOwnedBySelf = true
 							}
-							if httpPort == activeHttp {
+							if httpPort == activeSocks || httpPort == activeHttp {
 								httpOwnedBySelf = true
 							}
 						}
@@ -498,12 +498,12 @@ func runProxySet(cmd *cobra.Command, args []string) error {
 			}
 
 			if !socksOwnedBySelf {
-				if !utils.IsPortFree(socksPort) || !utils.IsUDPPortFree(socksPort) {
+				if !utils.IsPortFreeOn(listenIP, socksPort) || !utils.IsUDPPortFreeOn(listenIP, socksPort) {
 					return fmt.Errorf("SOCKS Port %d is in use on the host.", socksPort)
 				}
 			}
 			if !httpOwnedBySelf {
-				if !utils.IsPortFree(httpPort) {
+				if !utils.IsPortFreeOn(listenIP, httpPort) {
 					return fmt.Errorf("HTTP Port %d is in use on the host.", httpPort)
 				}
 			}
@@ -605,6 +605,18 @@ func runProxyRun(cmd *cobra.Command, args []string) error {
 	httpPort := proxyRunHttpPort
 	listenIP := proxyRunListenIP
 
+	// Listen IP
+	if !listenSpecified {
+		if targetCO.InternalListenAddr != "" {
+			listenIP = targetCO.InternalListenAddr
+		} else {
+			listenIP = "127.0.0.1"
+		}
+	}
+	if ip := net.ParseIP(listenIP); ip == nil {
+		return fmt.Errorf("Invalid listen IP address: %s", listenIP)
+	}
+
 	// SOCKS port
 	if !socksSpecified {
 		if targetCO.InternalProxyPort > 0 {
@@ -613,8 +625,8 @@ func runProxyRun(cmd *cobra.Command, args []string) error {
 			for {
 				p, _ := xray.GetFreePort()
 				if p > 0 && p < 65535 &&
-					utils.IsPortFree(p) && utils.IsUDPPortFree(p) &&
-					utils.IsPortFree(p+1) {
+					utils.IsPortFreeOn(listenIP, p) && utils.IsUDPPortFreeOn(listenIP, p) &&
+					utils.IsPortFreeOn(listenIP, p+1) {
 					socksPort = p
 					break
 				}
@@ -633,15 +645,6 @@ func runProxyRun(cmd *cobra.Command, args []string) error {
 		httpPort = socksPort + 1
 	}
 
-	// Listen IP
-	if !listenSpecified {
-		if targetCO.InternalListenAddr != "" {
-			listenIP = targetCO.InternalListenAddr
-		} else {
-			listenIP = "127.0.0.1"
-		}
-	}
-
 	if socksPort < 1 || socksPort > 65535 {
 		return fmt.Errorf("Invalid SOCKS port: %d (must be between 1 and 65535)", socksPort)
 	}
@@ -652,14 +655,11 @@ func runProxyRun(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("SOCKS port and HTTP port cannot be the same (%d).", socksPort)
 	}
 
-	if !utils.IsPortFree(socksPort) || !utils.IsUDPPortFree(socksPort) {
+	if !utils.IsPortFreeOn(listenIP, socksPort) || !utils.IsUDPPortFreeOn(listenIP, socksPort) {
 		return fmt.Errorf("SOCKS Port %d is in use on the host.", socksPort)
 	}
-	if !utils.IsPortFree(httpPort) {
+	if !utils.IsPortFreeOn(listenIP, httpPort) {
 		return fmt.Errorf("HTTP Port %d is in use on the host.", httpPort)
-	}
-	if ip := net.ParseIP(listenIP); ip == nil {
-		return fmt.Errorf("Invalid listen IP address: %s", listenIP)
 	}
 
 	// Setup a temporary configuration copy with only our target node and configured proxy ports
