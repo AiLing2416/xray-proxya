@@ -313,10 +313,14 @@ func TestLogTapWriterSuppressesNoisyInfoAndBuffersChunks(t *testing.T) {
 	})
 
 	chunks := []string{
+		"Xray 25.3.6 (Xray, Penetrates Everything.)\n",
 		"2026/12/10 13:42:00 [Warning] core: Xray started\n",
 		"2026/12/10 13:42:01 [Info] [12345] app/dispatcher: taking ",
 		"detour [outbound-hy2] for [tcp:1.1.1.1:443]\r\n",
+		"2026/12/10 13:42:01.604369 [Info] app/dns: returning 2 IP(s) for domain example.com -> [1.1.1.1 1.0.0.1]\n",
+		"[Info] transport/internet/tcp: listening TCP on 127.0.0.1:12345\n",
 		"2026/12/10 13:42:02 [Error] something critical\n",
+		"Failed to start: fatal error\n",
 	}
 	for _, ch := range chunks {
 		if _, err := tap.Write([]byte(ch)); err != nil {
@@ -325,18 +329,49 @@ func TestLogTapWriterSuppressesNoisyInfoAndBuffersChunks(t *testing.T) {
 	}
 	tap.Flush()
 
-	if len(seen) != 3 {
-		t.Fatalf("expected 3 tapped lines, got %d: %v", len(seen), seen)
+	if len(seen) != 7 {
+		t.Fatalf("expected 7 tapped lines, got %d: %v", len(seen), seen)
 	}
-	if !strings.Contains(seen[1], "taking detour [outbound-hy2]") {
-		t.Fatalf("expected reassembled line, got %q", seen[1])
+	if !strings.Contains(seen[2], "taking detour [outbound-hy2]") {
+		t.Fatalf("expected reassembled line, got %q", seen[2])
+	}
+	if !strings.Contains(seen[3], "app/dns: returning 2 IP(s)") {
+		t.Fatalf("expected non-session [Info] line to still reach onLine, got %q", seen[3])
 	}
 	out := passthrough.String()
 	if strings.Contains(out, "[Info] [12345]") {
-		t.Fatalf("expected noisy session info line to be suppressed from passthrough, got:\n%s", out)
+		t.Fatalf("expected session [Info] line to be suppressed from passthrough, got:\n%s", out)
 	}
-	if !strings.Contains(out, "Xray started") || !strings.Contains(out, "something critical") {
-		t.Fatalf("expected warning/error lines in passthrough, got:\n%s", out)
+	if strings.Contains(out, "app/dns: returning 2 IP(s)") {
+		t.Fatalf("expected non-session [Info] app/dns line to be suppressed from passthrough, got:\n%s", out)
+	}
+	if strings.Contains(out, "transport/internet/tcp: listening TCP") {
+		t.Fatalf("expected bare [Info] line to be suppressed from passthrough, got:\n%s", out)
+	}
+	if !strings.Contains(out, "Xray 25.3.6") ||
+		!strings.Contains(out, "Xray started") ||
+		!strings.Contains(out, "something critical") ||
+		!strings.Contains(out, "Failed to start: fatal error") {
+		t.Fatalf("expected startup/warning/error/fatal lines in passthrough, got:\n%s", out)
+	}
+}
+
+func TestLogTapWriterDoesNotSuppressWhenDisabled(t *testing.T) {
+	var passthrough bytes.Buffer
+	var seen []string
+	tap := NewLogTapWriter(&passthrough, false, func(line string) {
+		seen = append(seen, line)
+	})
+
+	line := "2026/12/10 13:42:01.604369 [Info] app/dns: returning 2 IP(s) for domain example.com\n"
+	if _, err := tap.Write([]byte(line)); err != nil {
+		t.Fatalf("Write failed: %v", err)
+	}
+	if len(seen) != 1 {
+		t.Fatalf("expected 1 tapped line, got %d", len(seen))
+	}
+	if passthrough.String() != line {
+		t.Fatalf("expected passthrough unchanged when suppressNoisyInfo=false, got %q", passthrough.String())
 	}
 }
 

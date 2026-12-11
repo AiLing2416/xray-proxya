@@ -33,6 +33,11 @@ var (
 	// Matches Xray dispatcher detour attribution:
 	// e.g. "app/dispatcher: taking detour [outbound-dead-vless] for [tcp:10.0.82.1:18080]"
 	detourPattern = regexp.MustCompile(`app/dispatcher:\s+taking detour \[([^\]]+)\]`)
+	// Matches any Xray [Info] log line (session-scoped or subsystem-wide such as app/dns):
+	// e.g. "2026/12/10 13:42:56.604369 [Info] [595309785] app/dispatcher: ..."
+	// or   "2026/12/10 13:42:56.604369 [Info] app/dns: returning 2 IP(s) for domain ..."
+	// or   "[Info] app/dns: ..."
+	xrayInfoLinePattern = regexp.MustCompile(`^(?:\d{4}[/-]\d{2}[/-]\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\s+)?\[Info\](?:\s|$)`)
 )
 
 // LogParser passively extracts outbound tunnel/dial/handshake failures from Xray log lines.
@@ -270,11 +275,16 @@ func classifyTunnelFailure(line string) (string, bool) {
 	}
 }
 
-// IsNoisySessionInfoLine reports whether a line is a per-connection Xray [Info] [<sid>] line
-// that should be kept out of systemd journal/stdout when loglevel=info is enabled solely for
-// passive failover observation.
+// IsNoisyInfoLine reports whether a line is an Xray [Info] log line (whether session-scoped
+// like "[Info] [<sid>]" or subsystem-wide like "[Info] app/dns: ...") that should be kept out
+// of stdout/stderr/syslog when loglevel=info is enabled solely for passive failover observation.
+func IsNoisyInfoLine(line string) bool {
+	return xrayInfoLinePattern.MatchString(strings.TrimSpace(line))
+}
+
+// IsNoisySessionInfoLine is retained as an alias for IsNoisyInfoLine.
 func IsNoisySessionInfoLine(line string) bool {
-	return strings.Contains(line, " [Info] [")
+	return IsNoisyInfoLine(line)
 }
 
 // LogTapWriter forwards Xray output to passthrough while streaming complete lines to onLine.
@@ -339,7 +349,7 @@ func (w *LogTapWriter) emitLine(raw string, hasNewline bool) {
 		w.onLine(trimmed)
 	}
 	if w.passthrough != nil {
-		if w.suppressNoisyInfo && IsNoisySessionInfoLine(trimmed) {
+		if w.suppressNoisyInfo && IsNoisyInfoLine(trimmed) {
 			return
 		}
 		if hasNewline {

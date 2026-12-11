@@ -494,3 +494,91 @@ rule --mac 52:54:00:83:00:12 --to relay-node2
 		t.Errorf("rule 1 mismatch: %+v", r1)
 	}
 }
+
+func TestParse_ReservedKeywordDefNames(t *testing.T) {
+	invalid := []struct {
+		name        string
+		input       string
+		errContains string
+	}{
+		{
+			name:        "def zone device typo with hint",
+			input:       "def zone device lithium mac=52:54:00:84:00:11",
+			errContains: `reserved keyword "device" cannot be used as a zone name (did you mean "def device ..."?)`,
+		},
+		{
+			name:        "def zone group typo with hint",
+			input:       "def zone group media tv, pad",
+			errContains: `reserved keyword "group" cannot be used as a zone name (did you mean "def group ..."?)`,
+		},
+		{
+			name:        "def device zone typo with hint",
+			input:       "def device zone lan eth1",
+			errContains: `reserved keyword "zone" cannot be used as a device name (did you mean "def zone ..."?)`,
+		},
+		{
+			name:        "def zone uppercase reserved keyword",
+			input:       "def zone DEVICE lithium mac=52:54:00:84:00:11",
+			errContains: `reserved keyword "DEVICE" cannot be used as a zone name (did you mean "def device ..."?)`,
+		},
+		{
+			name:        "def zone same keyword without cross-kind hint",
+			input:       "def zone zone eth1",
+			errContains: `reserved keyword "zone" cannot be used as a zone name`,
+		},
+		{
+			name:        "def device local",
+			input:       "def device local mac=52:54:00:84:00:11",
+			errContains: `reserved keyword "local" cannot be used as a device name`,
+		},
+		{
+			name:        "def group direct",
+			input:       "def group direct tv, pad",
+			errContains: `reserved keyword "direct" cannot be used as a group name`,
+		},
+		{
+			name:        "def group block",
+			input:       "def group BLOCK tv",
+			errContains: `reserved keyword "BLOCK" cannot be used as a group name`,
+		},
+		{
+			name:        "def device quic",
+			input:       "def device quic mac=52:54:00:84:00:11",
+			errContains: `reserved keyword "quic" cannot be used as a device name`,
+		},
+		{
+			name:        "def zone hosts",
+			input:       "def zone hosts eth1",
+			errContains: `reserved keyword "hosts" cannot be used as a zone name`,
+		},
+	}
+
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Parse(tc.input)
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.errContains)
+			}
+			pe, ok := err.(*ParseError)
+			if !ok {
+				t.Fatalf("expected *ParseError, got %T: %v", err, err)
+			}
+			if pe.Line != 1 {
+				t.Errorf("line = %d, want 1", pe.Line)
+			}
+			if !strings.Contains(pe.Error(), tc.errContains) {
+				t.Errorf("error %q does not contain %q", pe.Error(), tc.errContains)
+			}
+		})
+	}
+
+	// Verify wan and lan remain valid zone names.
+	validInput := "def zone wan eth0\ndef zone lan eth1\n"
+	ast, err := Parse(validInput)
+	if err != nil {
+		t.Fatalf("expected wan/lan zone definitions to remain valid, got: %v", err)
+	}
+	if ast.FindZone("wan") == nil || ast.FindZone("lan") == nil {
+		t.Fatalf("expected both wan and lan zones in AST, got %+v", ast.Zones)
+	}
+}

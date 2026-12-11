@@ -119,8 +119,8 @@ func parseDef(line string, lineNum int, ast *ConfigAST) error {
 }
 
 func parseZoneDef(args []string, name string, lineNum int, ast *ConfigAST) error {
-	if err := validateIdentifier(name); err != nil {
-		return &ParseError{Line: lineNum, Msg: fmt.Sprintf("invalid zone name %q: %v", name, err)}
+	if err := validateDefName("zone", name, lineNum); err != nil {
+		return err
 	}
 	if ast.FindZone(name) != nil {
 		return &ParseError{Line: lineNum, Msg: fmt.Sprintf("duplicate zone definition %q", name)}
@@ -198,8 +198,8 @@ func parseZoneDef(args []string, name string, lineNum int, ast *ConfigAST) error
 }
 
 func parseDeviceDef(args []string, name string, lineNum int, ast *ConfigAST) error {
-	if err := validateIdentifier(name); err != nil {
-		return &ParseError{Line: lineNum, Msg: fmt.Sprintf("invalid device name %q: %v", name, err)}
+	if err := validateDefName("device", name, lineNum); err != nil {
+		return err
 	}
 	if ast.FindDevice(name) != nil {
 		return &ParseError{Line: lineNum, Msg: fmt.Sprintf("duplicate device definition %q", name)}
@@ -254,8 +254,8 @@ func parseDeviceDef(args []string, name string, lineNum int, ast *ConfigAST) err
 }
 
 func parseGroupDef(args []string, name string, lineNum int, ast *ConfigAST) error {
-	if err := validateIdentifier(name); err != nil {
-		return &ParseError{Line: lineNum, Msg: fmt.Sprintf("invalid group name %q: %v", name, err)}
+	if err := validateDefName("group", name, lineNum); err != nil {
+		return err
 	}
 	if ast.FindGroup(name) != nil {
 		return &ParseError{Line: lineNum, Msg: fmt.Sprintf("duplicate group definition %q", name)}
@@ -663,6 +663,49 @@ func parseRule(line string, lineNum int, ast *ConfigAST) error {
 		Options:      options,
 		Line:         lineNum,
 	})
+	return nil
+}
+
+var reservedDSLKeywords = map[string]bool{
+	"def":       true,
+	"zone":      true,
+	"device":    true,
+	"group":     true,
+	"set":       true,
+	"dns":       true,
+	"hosts":     true,
+	"forward":   true,
+	"domain":    true,
+	"local":     true,
+	"rule":      true,
+	"mac":       true,
+	"ip":        true,
+	"interface": true,
+	"iface":     true,
+	"direct":    true,
+	"block":     true,
+	"tcp":       true,
+	"udp":       true,
+	"quic":      true,
+}
+
+func validateDefName(kind, name string, lineNum int) error {
+	if err := validateIdentifier(name); err != nil {
+		return &ParseError{Line: lineNum, Msg: fmt.Sprintf("invalid %s name %q: %v", kind, name, err)}
+	}
+	low := strings.ToLower(strings.TrimSpace(name))
+	if reservedDSLKeywords[low] {
+		if (low == "zone" || low == "device" || low == "group") && low != kind {
+			return &ParseError{
+				Line: lineNum,
+				Msg:  fmt.Sprintf("reserved keyword %q cannot be used as a %s name (did you mean \"def %s ...\"?)", name, kind, low),
+			}
+		}
+		return &ParseError{
+			Line: lineNum,
+			Msg:  fmt.Sprintf("reserved keyword %q cannot be used as a %s name", name, kind),
+		}
+	}
 	return nil
 }
 
