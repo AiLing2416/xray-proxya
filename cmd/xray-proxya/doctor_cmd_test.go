@@ -132,7 +132,7 @@ func TestSELinuxPolicyAllowsParentDirAttributes(t *testing.T) {
 
 func TestSELinuxPolicyAllowsPathdMultiCallSymlinkTransition(t *testing.T) {
 	for _, rule := range []string{
-		"policy_module(xray_proxya, 2.1.6)",
+		"policy_module(xray_proxya, 2.1.7)",
 		"init_daemon_domain(xray_proxya_pathd_t, xray_proxya_pathd_exec_t)",
 		"spec_domtrans_pattern(init_t, xray_proxya_exec_t, xray_proxya_pathd_t)",
 		"domain_entry_file(xray_proxya_pathd_t, xray_proxya_exec_t)",
@@ -201,6 +201,18 @@ func TestSELinuxPolicyAllowsPrivateTmpProbeAndProcFdInspection(t *testing.T) {
 	} {
 		if !strings.Contains(proxyaSELinux.PolicySource, rule) {
 			t.Fatalf("policy missing %q for PrivateTmp probes or reload_drain /proc/<pid>/fd inspection", rule)
+		}
+	}
+}
+
+func TestSELinuxPolicyAllowsGatewayNftExecution(t *testing.T) {
+	if !strings.Contains(proxyaSELinux.PolicySource, "iptables_exec(xray_proxya_gateway_t)") {
+		t.Fatal("policy missing iptables_exec(xray_proxya_gateway_t) for executing nft labeled iptables_exec_t")
+	}
+	for _, domain := range []string{"xray_proxya_t", "xray_proxya_pathd_t"} {
+		forbidden := "iptables_exec(" + domain + ")"
+		if strings.Contains(proxyaSELinux.PolicySource, forbidden) {
+			t.Fatalf("non-gateway domain must not receive %q", forbidden)
 		}
 	}
 }

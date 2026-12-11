@@ -1,4 +1,4 @@
-policy_module(xray_proxya, 2.1.6)
+policy_module(xray_proxya, 2.1.7)
 
 ########################################
 # Dedicated domain for the root-managed Xray-Proxya service.  This policy is
@@ -172,6 +172,9 @@ systemd_read_unit_files(xray_proxya_gateway_t)
 
 sysnet_exec_ifconfig(xray_proxya_gateway_t)
 systemd_exec_sysctl(xray_proxya_gateway_t)
+# On Fedora/RHEL distributions, /usr/bin/nft is labeled iptables_exec_t rather
+# than bin_t; execute it within xray_proxya_gateway_t without transitioning.
+iptables_exec(xray_proxya_gateway_t)
 allow xray_proxya_gateway_t self:capability { net_admin net_raw };
 allow xray_proxya_gateway_t self:netlink_route_socket { create bind read write getattr setopt nlmsg_read nlmsg_write };
 # nft uses getsockopt after opening its netfilter socket.  `ip` additionally
