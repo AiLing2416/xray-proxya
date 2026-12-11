@@ -94,10 +94,10 @@ func CheckPortConflicts(ctx context.Context, cfg *config.UserConfig) []CheckResu
 	}
 	for _, out := range cfg.CustomOutbounds {
 		if out.Enabled {
-			if out.InternalProxyPort > 0 {
+			if out.HasSocksProxy() {
 				addPort(out.InternalProxyPort, fmt.Sprintf("Relay Port (%s)", out.Alias))
 			}
-			if out.InternalHttpPort > 0 {
+			if out.HasHttpProxy() {
 				addPort(out.InternalHttpPort, fmt.Sprintf("Relay HTTP Port (%s)", out.Alias))
 			}
 		}

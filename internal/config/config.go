@@ -26,6 +26,7 @@ import (
 	"strings"
 	"time"
 	"xray-proxya/internal/pathd"
+	"xray-proxya/pkg/utils"
 )
 
 type AppRole string
@@ -2009,11 +2010,11 @@ func ValidateGatewayPorts(userCfg *UserConfig) error {
 	}
 	for i := range userCfg.CustomOutbounds {
 		co := &userCfg.CustomOutbounds[i]
-		claim(co.InternalProxyPort, "relay "+co.Alias+" proxy")
-		if co.InternalHttpPort > 0 {
+		if co.HasSocksProxy() {
+			claim(co.InternalProxyPort, "relay "+co.Alias+" proxy")
+		}
+		if co.HasHttpProxy() {
 			claim(co.InternalHttpPort, "relay "+co.Alias+" http")
-		} else if co.InternalProxyPort > 0 {
-			claim(co.InternalProxyPort+1, "relay "+co.Alias+" http")
 		}
 	}
 	if userCfg.Gateway.EffectiveMode() != "tun" {
@@ -2326,6 +2327,181 @@ type CustomOutbound struct {
 	// is selected as the Gateway relay. It is not rendered into share links.
 	Path   *PathConfig            `json:"path,omitempty"`
 	Config map[string]interface{} `json:"config"`
+}
+
+// HasSocksProxy reports whether the local SOCKS5 proxy inbound is enabled for this relay.
+func (co CustomOutbound) HasSocksProxy() bool {
+	return co.InternalProxyPort > 0
+}
+
+// HasHttpProxy reports whether the local HTTP proxy inbound is enabled for this relay.
+func (co CustomOutbound) HasHttpProxy() bool {
+	return co.InternalHttpPort > 0
+}
+
+// HasLocalProxy reports whether either local SOCKS5 or HTTP proxy inbound is enabled for this relay.
+func (co CustomOutbound) HasLocalProxy() bool {
+	return co.HasSocksProxy() || co.HasHttpProxy()
+}
+
+// ProxyProtocolStatus returns "BOTH", "SOCKS", "HTTP", or "OFF" describing which local proxy protocols are enabled.
+func (co CustomOutbound) ProxyProtocolStatus() string {
+	switch {
+	case co.HasSocksProxy() && co.HasHttpProxy():
+		return "BOTH"
+	case co.HasSocksProxy():
+		return "SOCKS"
+	case co.HasHttpProxy():
+		return "HTTP"
+	default:
+		return "OFF"
+	}
+}
+
+// EffectiveListenAddr returns the configured local proxy listen address, defaulting to "127.0.0.1" when empty.
+func (co CustomOutbound) EffectiveListenAddr() string {
+	if addr := strings.TrimSpace(co.InternalListenAddr); addr != "" {
+		return addr
+	}
+	return "127.0.0.1"
+}
+
+// CheckProxyPortConflict validates that the enabled local SOCKS and/or HTTP proxy ports
+// for the given relay alias and listenIP do not conflict with each other or with any other
+// configured listener in cfg. Only enabled (> 0) ports are checked, and socksPort != httpPort
+// is enforced only when both are enabled.
+func CheckProxyPortConflict(cfg *UserConfig, alias, listenIP string, socksPort, httpPort int) error {
+	if socksPort > 65535 {
+		return fmt.Errorf("SOCKS port %d is out of range (1-65535)", socksPort)
+	}
+	if httpPort > 65535 {
+		return fmt.Errorf("HTTP port %d is out of range (1-65535)", httpPort)
+	}
+	if socksPort > 0 && httpPort > 0 && socksPort == httpPort {
+		return fmt.Errorf("SOCKS port and HTTP port cannot be the same (%d)", socksPort)
+	}
+	if (socksPort <= 0 && httpPort <= 0) || cfg == nil {
+		return nil
+	}
+
+	if strings.TrimSpace(listenIP) == "" {
+		listenIP = "127.0.0.1"
+	} else {
+		listenIP = strings.TrimSpace(listenIP)
+	}
+
+	// 1. Check conflicts with other custom outbounds
+	for _, co := range cfg.CustomOutbounds {
+		if co.Alias == alias || !co.HasLocalProxy() {
+			continue
+		}
+		coListen := co.EffectiveListenAddr()
+		if !utils.ListenAddressesOverlap(listenIP, coListen) {
+			continue
+		}
+		if socksPort > 0 {
+			if co.HasSocksProxy() && socksPort == co.InternalProxyPort {
+				return fmt.Errorf("SOCKS port %d conflicts with relay %q SOCKS proxy (%s:%d)", socksPort, co.Alias, coListen, co.InternalProxyPort)
+			}
+			if co.HasHttpProxy() && socksPort == co.InternalHttpPort {
+				return fmt.Errorf("SOCKS port %d conflicts with relay %q HTTP proxy (%s:%d)", socksPort, co.Alias, coListen, co.InternalHttpPort)
+			}
+		}
+		if httpPort > 0 {
+			if co.HasSocksProxy() && httpPort == co.InternalProxyPort {
+				return fmt.Errorf("HTTP port %d conflicts with relay %q SOCKS proxy (%s:%d)", httpPort, co.Alias, coListen, co.InternalProxyPort)
+			}
+			if co.HasHttpProxy() && httpPort == co.InternalHttpPort {
+				return fmt.Errorf("HTTP port %d conflicts with relay %q HTTP proxy (%s:%d)", httpPort, co.Alias, coListen, co.InternalHttpPort)
+			}
+		}
+	}
+
+	// 2. Check conflicts with enabled presets
+	for _, m := range cfg.Presets {
+		if m.Enabled && m.Port > 0 {
+			if socksPort > 0 && socksPort == m.Port {
+				return fmt.Errorf("SOCKS port %d conflicts with enabled preset %s (port %d)", socksPort, m.Mode, m.Port)
+			}
+			if httpPort > 0 && httpPort == m.Port {
+				return fmt.Errorf("HTTP port %d conflicts with enabled preset %s (port %d)", httpPort, m.Mode, m.Port)
+			}
+		}
+	}
+
+	// 3. Check conflicts with subscriptions
+	if cfg.AdminSub.Port > 0 {
+		if socksPort > 0 && socksPort == cfg.AdminSub.Port {
+			return fmt.Errorf("SOCKS port %d conflicts with Admin Subscription service (port %d)", socksPort, cfg.AdminSub.Port)
+		}
+		if httpPort > 0 && httpPort == cfg.AdminSub.Port {
+			return fmt.Errorf("HTTP port %d conflicts with Admin Subscription service (port %d)", httpPort, cfg.AdminSub.Port)
+		}
+	}
+	if cfg.SubPort > 0 && cfg.SubPort != cfg.AdminSub.Port {
+		if socksPort > 0 && socksPort == cfg.SubPort {
+			return fmt.Errorf("SOCKS port %d conflicts with Subscription service (port %d)", socksPort, cfg.SubPort)
+		}
+		if httpPort > 0 && httpPort == cfg.SubPort {
+			return fmt.Errorf("HTTP port %d conflicts with Subscription service (port %d)", httpPort, cfg.SubPort)
+		}
+	}
+	if cfg.GuestSubPort > 0 {
+		if socksPort > 0 && socksPort == cfg.GuestSubPort {
+			return fmt.Errorf("SOCKS port %d conflicts with Guest Subscription service (port %d)", socksPort, cfg.GuestSubPort)
+		}
+		if httpPort > 0 && httpPort == cfg.GuestSubPort {
+			return fmt.Errorf("HTTP port %d conflicts with Guest Subscription service (port %d)", httpPort, cfg.GuestSubPort)
+		}
+	}
+	if len(cfg.SubscriptionInstances) > 0 {
+		names := make([]string, 0, len(cfg.SubscriptionInstances))
+		for name := range cfg.SubscriptionInstances {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			inst := cfg.SubscriptionInstances[name]
+			if inst.Port > 0 {
+				if socksPort > 0 && socksPort == inst.Port {
+					return fmt.Errorf("SOCKS port %d conflicts with subscription instance %q (port %d)", socksPort, name, inst.Port)
+				}
+				if httpPort > 0 && httpPort == inst.Port {
+					return fmt.Errorf("HTTP port %d conflicts with subscription instance %q (port %d)", httpPort, name, inst.Port)
+				}
+			}
+		}
+	}
+
+	// 4. Check Internal API & Test Inbounds
+	if cfg.APIInbound > 0 && utils.ListenAddressesOverlap(listenIP, "127.0.0.1") {
+		if socksPort > 0 && socksPort == cfg.APIInbound {
+			return fmt.Errorf("SOCKS port %d conflicts with API inbound (port %d)", socksPort, cfg.APIInbound)
+		}
+		if httpPort > 0 && httpPort == cfg.APIInbound {
+			return fmt.Errorf("HTTP port %d conflicts with API inbound (port %d)", httpPort, cfg.APIInbound)
+		}
+	}
+	if cfg.TestInbound > 0 && utils.ListenAddressesOverlap(listenIP, "127.0.0.1") {
+		if socksPort > 0 && socksPort == cfg.TestInbound {
+			return fmt.Errorf("SOCKS port %d conflicts with Test inbound (port %d)", socksPort, cfg.TestInbound)
+		}
+		if httpPort > 0 && httpPort == cfg.TestInbound {
+			return fmt.Errorf("HTTP port %d conflicts with Test inbound (port %d)", httpPort, cfg.TestInbound)
+		}
+	}
+
+	// 5. Check Web Camouflage Skin Port
+	if cfg.SkinPort > 0 && utils.ListenAddressesOverlap(listenIP, "127.0.0.1") {
+		if socksPort > 0 && socksPort == cfg.SkinPort {
+			return fmt.Errorf("SOCKS port %d conflicts with Web Camouflage Skin service (port %d)", socksPort, cfg.SkinPort)
+		}
+		if httpPort > 0 && httpPort == cfg.SkinPort {
+			return fmt.Errorf("HTTP port %d conflicts with Web Camouflage Skin service (port %d)", httpPort, cfg.SkinPort)
+		}
+	}
+
+	return nil
 }
 
 const (

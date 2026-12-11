@@ -742,11 +742,20 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 	gatewayTProxyEnabled := gatewayTunEnabled && userCfg.Gateway.EffectiveMode() == "tproxy"
 	relayInboundTags := map[string][]string{}
 	for _, co := range userCfg.CustomOutbounds {
-		if co.InternalProxyPort <= 0 {
+		if !co.HasLocalProxy() {
 			continue
 		}
 		tagBase := sanitizeTagComponent(co.Alias)
-		relayInboundTags[co.Alias] = []string{"relay-socks-" + tagBase, "relay-http-" + tagBase}
+		var tags []string
+		if co.HasSocksProxy() {
+			tags = append(tags, "relay-socks-"+tagBase)
+		}
+		if co.HasHttpProxy() {
+			tags = append(tags, "relay-http-"+tagBase)
+		}
+		if len(tags) > 0 {
+			relayInboundTags[co.Alias] = tags
+		}
 	}
 
 	// 3. Inbounds
@@ -771,25 +780,32 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 		inbounds = append(inbounds, map[string]interface{}{"tag": "pathd-socks", "port": pathdPort, "listen": "127.0.0.1", "protocol": "socks", "settings": map[string]interface{}{"auth": "noauth"}})
 	}
 	for _, co := range userCfg.CustomOutbounds {
-		if co.InternalProxyPort <= 0 {
+		if !co.HasLocalProxy() {
 			continue
 		}
-		port := getPort("outbound-"+co.Alias, co.InternalProxyPort)
-		httpPort := co.InternalHttpPort
-		if httpPort <= 0 {
-			httpPort = port + 1
-		} else {
-			httpPort = getPort("outbound-http-"+co.Alias, httpPort)
+		tagBase := sanitizeTagComponent(co.Alias)
+		listenAddr := co.EffectiveListenAddr()
+		if co.HasSocksProxy() {
+			port := getPort("outbound-"+co.Alias, co.InternalProxyPort)
+			inbounds = append(inbounds, map[string]interface{}{
+				"tag":      "relay-socks-" + tagBase,
+				"port":     port,
+				"listen":   listenAddr,
+				"protocol": "socks",
+				"settings": map[string]interface{}{"auth": "noauth", "udp": true},
+				"sniffing": buildSniffingConfig(userCfg),
+			})
 		}
-		listenAddr := co.InternalListenAddr
-		if listenAddr == "" {
-			listenAddr = "127.0.0.1"
+		if co.HasHttpProxy() {
+			httpPort := getPort("outbound-http-"+co.Alias, co.InternalHttpPort)
+			inbounds = append(inbounds, map[string]interface{}{
+				"tag":      "relay-http-" + tagBase,
+				"port":     httpPort,
+				"listen":   listenAddr,
+				"protocol": "http",
+				"sniffing": buildSniffingConfig(userCfg),
+			})
 		}
-		tags := relayInboundTags[co.Alias]
-		inbounds = append(inbounds,
-			map[string]interface{}{"tag": tags[0], "port": port, "listen": listenAddr, "protocol": "socks", "settings": map[string]interface{}{"auth": "noauth", "udp": true}, "sniffing": buildSniffingConfig(userCfg)},
-			map[string]interface{}{"tag": tags[1], "port": httpPort, "listen": listenAddr, "protocol": "http", "sniffing": buildSniffingConfig(userCfg)},
-		)
 	}
 
 	for _, m := range userCfg.Presets {

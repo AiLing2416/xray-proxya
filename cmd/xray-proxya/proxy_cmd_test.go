@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -9,8 +10,18 @@ import (
 	"strings"
 	"testing"
 	"xray-proxya/internal/config"
-	"xray-proxya/pkg/utils"
+
+	"github.com/spf13/cobra"
 )
+
+func captureCmdOutput(t *testing.T, cmd *cobra.Command, fn func()) string {
+	t.Helper()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+	defer cmd.SetOut(nil)
+	fn()
+	return buf.String()
+}
 
 func TestProxySetAndUnsetCmd(t *testing.T) {
 	tmpHome := t.TempDir()
@@ -140,7 +151,20 @@ func TestProxySetIncrementalUpdate(t *testing.T) {
 	}
 	defer resetFlags()
 
-	// 1. Initial set: -p 10808
+	// 0. Neither port flag on unconfigured relay must fail (no silent auto-allocation)
+	resetFlags()
+	if err := runProxySet(proxySetCmd, []string{"relay-inc"}); err == nil {
+		t.Fatalf("step 0: expected error when neither port flag is supplied on unconfigured relay")
+	}
+
+	// 0b. Only --listen on unconfigured relay must also fail
+	resetFlags()
+	_ = proxySetCmd.Flags().Set("listen", "0.0.0.0")
+	if err := runProxySet(proxySetCmd, []string{"relay-inc"}); err == nil {
+		t.Fatalf("step 0b: expected error when only --listen is supplied on unconfigured relay")
+	}
+
+	// 1. Initial set: -p 10808 -> SOCKS-only (HTTP must stay 0, never socks+1)
 	resetFlags()
 	_ = proxySetCmd.Flags().Set("port", "10808")
 	if err := runProxySet(proxySetCmd, []string{"relay-inc"}); err != nil {
@@ -150,14 +174,14 @@ func TestProxySetIncrementalUpdate(t *testing.T) {
 	if c1.CustomOutbounds[0].InternalProxyPort != 10808 {
 		t.Fatalf("step 1: SOCKS port = %d, want 10808", c1.CustomOutbounds[0].InternalProxyPort)
 	}
-	if c1.CustomOutbounds[0].InternalHttpPort != 10809 {
-		t.Fatalf("step 1: HTTP port = %d, want 10809", c1.CustomOutbounds[0].InternalHttpPort)
+	if c1.CustomOutbounds[0].InternalHttpPort != 0 {
+		t.Fatalf("step 1: HTTP port = %d, want 0 (SOCKS-only, no auto socks+1)", c1.CustomOutbounds[0].InternalHttpPort)
 	}
 	if c1.CustomOutbounds[0].InternalListenAddr != "127.0.0.1" {
 		t.Fatalf("step 1: Listen = %q, want 127.0.0.1", c1.CustomOutbounds[0].InternalListenAddr)
 	}
 
-	// 2. Incremental set: -l 0.0.0.0 (ports must be preserved)
+	// 2. Incremental set: -l 0.0.0.0 (existing SOCKS-only port preserved, HTTP remains 0)
 	resetFlags()
 	_ = proxySetCmd.Flags().Set("listen", "0.0.0.0")
 	if err := runProxySet(proxySetCmd, []string{"relay-inc"}); err != nil {
@@ -167,14 +191,14 @@ func TestProxySetIncrementalUpdate(t *testing.T) {
 	if c2.CustomOutbounds[0].InternalProxyPort != 10808 {
 		t.Fatalf("step 2: SOCKS port = %d, want 10808 (preserved)", c2.CustomOutbounds[0].InternalProxyPort)
 	}
-	if c2.CustomOutbounds[0].InternalHttpPort != 10809 {
-		t.Fatalf("step 2: HTTP port = %d, want 10809 (preserved)", c2.CustomOutbounds[0].InternalHttpPort)
+	if c2.CustomOutbounds[0].InternalHttpPort != 0 {
+		t.Fatalf("step 2: HTTP port = %d, want 0 (preserved)", c2.CustomOutbounds[0].InternalHttpPort)
 	}
 	if c2.CustomOutbounds[0].InternalListenAddr != "0.0.0.0" {
 		t.Fatalf("step 2: Listen = %q, want 0.0.0.0", c2.CustomOutbounds[0].InternalListenAddr)
 	}
 
-	// 3. Incremental set: --http-port 10815 (socks and listen preserved)
+	// 3. Incremental set: --http-port 10815 (adds HTTP alongside existing SOCKS; listen preserved)
 	resetFlags()
 	_ = proxySetCmd.Flags().Set("http-port", "10815")
 	if err := runProxySet(proxySetCmd, []string{"relay-inc"}); err != nil {
@@ -191,7 +215,7 @@ func TestProxySetIncrementalUpdate(t *testing.T) {
 		t.Fatalf("step 3: Listen = %q, want 0.0.0.0 (preserved)", c3.CustomOutbounds[0].InternalListenAddr)
 	}
 
-	// 4. Incremental set: -p 20808 (http links to socks+1 = 20809, listen preserved)
+	// 4. Incremental set: -p 20808 (updates SOCKS only; existing HTTP 10815 must be preserved, NOT overwritten with 20809)
 	resetFlags()
 	_ = proxySetCmd.Flags().Set("port", "20808")
 	if err := runProxySet(proxySetCmd, []string{"relay-inc"}); err != nil {
@@ -201,11 +225,70 @@ func TestProxySetIncrementalUpdate(t *testing.T) {
 	if c4.CustomOutbounds[0].InternalProxyPort != 20808 {
 		t.Fatalf("step 4: SOCKS port = %d, want 20808", c4.CustomOutbounds[0].InternalProxyPort)
 	}
-	if c4.CustomOutbounds[0].InternalHttpPort != 20809 {
-		t.Fatalf("step 4: HTTP port = %d, want 20809 (linked)", c4.CustomOutbounds[0].InternalHttpPort)
+	if c4.CustomOutbounds[0].InternalHttpPort != 10815 {
+		t.Fatalf("step 4: HTTP port = %d, want 10815 (preserved, not socks+1)", c4.CustomOutbounds[0].InternalHttpPort)
 	}
 	if c4.CustomOutbounds[0].InternalListenAddr != "0.0.0.0" {
 		t.Fatalf("step 4: Listen = %q, want 0.0.0.0 (preserved)", c4.CustomOutbounds[0].InternalListenAddr)
+	}
+
+	// 5. Single-protocol unset: --socks clears SOCKS while keeping HTTP and ListenAddr
+	proxyUnsetSocks = true
+	proxyUnsetHttp = false
+	defer func() {
+		proxyUnsetSocks = false
+		proxyUnsetHttp = false
+	}()
+	if err := runProxyUnset(proxyUnsetCmd, []string{"relay-inc"}); err != nil {
+		t.Fatalf("step 5: runProxyUnset --socks error: %v", err)
+	}
+	c5, _ := config.LoadConfigEx(true)
+	if c5.CustomOutbounds[0].InternalProxyPort != 0 {
+		t.Fatalf("step 5: SOCKS port = %d, want 0", c5.CustomOutbounds[0].InternalProxyPort)
+	}
+	if c5.CustomOutbounds[0].InternalHttpPort != 10815 {
+		t.Fatalf("step 5: HTTP port = %d, want 10815 (preserved)", c5.CustomOutbounds[0].InternalHttpPort)
+	}
+	if c5.CustomOutbounds[0].InternalListenAddr != "0.0.0.0" {
+		t.Fatalf("step 5: Listen = %q, want 0.0.0.0 (preserved)", c5.CustomOutbounds[0].InternalListenAddr)
+	}
+
+	// 6. Single-protocol unset: --http clears remaining HTTP and clears ListenAddr
+	proxyUnsetSocks = false
+	proxyUnsetHttp = true
+	if err := runProxyUnset(proxyUnsetCmd, []string{"relay-inc"}); err != nil {
+		t.Fatalf("step 6: runProxyUnset --http error: %v", err)
+	}
+	c6, _ := config.LoadConfigEx(true)
+	if c6.CustomOutbounds[0].InternalProxyPort != 0 || c6.CustomOutbounds[0].InternalHttpPort != 0 {
+		t.Fatalf("step 6: expected both ports 0, got (%d, %d)", c6.CustomOutbounds[0].InternalProxyPort, c6.CustomOutbounds[0].InternalHttpPort)
+	}
+	if c6.CustomOutbounds[0].InternalListenAddr != "" {
+		t.Fatalf("step 6: Listen = %q, want empty when all protocols unset", c6.CustomOutbounds[0].InternalListenAddr)
+	}
+
+	// 7. Initial set: --http-port <freePort> only -> HTTP-only (SOCKS must stay 0)
+	freeLis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("step 7: net.Listen failed: %v", err)
+	}
+	freeHttpPort := freeLis.Addr().(*net.TCPAddr).Port
+	freeLis.Close()
+
+	resetFlags()
+	_ = proxySetCmd.Flags().Set("http-port", fmt.Sprintf("%d", freeHttpPort))
+	if err := runProxySet(proxySetCmd, []string{"relay-inc"}); err != nil {
+		t.Fatalf("step 7: runProxySet --http-port error: %v", err)
+	}
+	c7, _ := config.LoadConfigEx(true)
+	if c7.CustomOutbounds[0].InternalProxyPort != 0 {
+		t.Fatalf("step 7: SOCKS port = %d, want 0 (HTTP-only)", c7.CustomOutbounds[0].InternalProxyPort)
+	}
+	if c7.CustomOutbounds[0].InternalHttpPort != freeHttpPort {
+		t.Fatalf("step 7: HTTP port = %d, want %d", c7.CustomOutbounds[0].InternalHttpPort, freeHttpPort)
+	}
+	if c7.CustomOutbounds[0].InternalListenAddr != "127.0.0.1" {
+		t.Fatalf("step 7: Listen = %q, want 127.0.0.1", c7.CustomOutbounds[0].InternalListenAddr)
 	}
 }
 
@@ -233,56 +316,71 @@ func TestCheckProxyPortConflict(t *testing.T) {
 				InternalHttpPort:   10811,
 				InternalListenAddr: "192.168.1.50",
 			},
+			{
+				Alias:              "node-http-only",
+				Enabled:            true,
+				InternalProxyPort:  0,
+				InternalHttpPort:   10812,
+				InternalListenAddr: "127.0.0.1",
+			},
 		},
 	}
 
-	// 1. SOCKS and HTTP port identical
-	if err := checkProxyPortConflict(cfg, "node-new", "127.0.0.1", 10820, 10820); err == nil {
+	// 1. SOCKS and HTTP port identical (when both > 0)
+	if err := config.CheckProxyPortConflict(cfg, "node-new", "127.0.0.1", 10820, 10820); err == nil {
 		t.Errorf("expected error when SOCKS port == HTTP port")
+	}
+	// 1b. Both 0 should not fail identical check
+	if err := config.CheckProxyPortConflict(cfg, "node-new", "127.0.0.1", 0, 0); err != nil {
+		t.Errorf("expected no error when both ports are 0, got %v", err)
 	}
 
 	// 2. Conflict with other outbound on overlapping IP (127.0.0.1 vs 127.0.0.1)
-	if err := checkProxyPortConflict(cfg, "node-new", "127.0.0.1", 10808, 10820); err == nil {
+	if err := config.CheckProxyPortConflict(cfg, "node-new", "127.0.0.1", 10808, 0); err == nil {
 		t.Errorf("expected conflict with node-a SOCKS port")
 	}
-	if err := checkProxyPortConflict(cfg, "node-new", "127.0.0.1", 10820, 10809); err == nil {
+	if err := config.CheckProxyPortConflict(cfg, "node-new", "127.0.0.1", 0, 10809); err == nil {
 		t.Errorf("expected conflict with node-a HTTP port")
+	}
+	// 2b. Conflict with HTTP-only relay
+	if err := config.CheckProxyPortConflict(cfg, "node-new", "127.0.0.1", 10812, 0); err == nil {
+		t.Errorf("expected conflict with node-http-only HTTP port")
 	}
 
 	// 3. Conflict with wildcard IP vs specific IP
-	if err := checkProxyPortConflict(cfg, "node-new", "0.0.0.0", 10808, 10820); err == nil {
+	if err := config.CheckProxyPortConflict(cfg, "node-new", "0.0.0.0", 10808, 10820); err == nil {
 		t.Errorf("expected conflict between 0.0.0.0 and node-a on 127.0.0.1")
 	}
 
 	// 4. No conflict on distinct non-overlapping IPs
-	if err := checkProxyPortConflict(cfg, "node-new", "192.168.1.60", 10810, 10811); err != nil {
+	if err := config.CheckProxyPortConflict(cfg, "node-new", "192.168.1.60", 10810, 10811); err != nil {
 		t.Errorf("expected no conflict on distinct IPs, got %v", err)
 	}
 
 	// 5. Conflict with presets (port 443)
-	if err := checkProxyPortConflict(cfg, "node-new", "127.0.0.1", 443, 10820); err == nil {
+	if err := config.CheckProxyPortConflict(cfg, "node-new", "127.0.0.1", 443, 0); err == nil {
 		t.Errorf("expected conflict with preset port 443")
 	}
 
 	// 6. Conflict with AdminSub (port 8443)
-	if err := checkProxyPortConflict(cfg, "node-new", "127.0.0.1", 10820, 8443); err == nil {
+	if err := config.CheckProxyPortConflict(cfg, "node-new", "127.0.0.1", 0, 8443); err == nil {
 		t.Errorf("expected conflict with admin sub port 8443")
 	}
 
 	// 7. Same node updating itself should not conflict with its own old ports
-	if err := checkProxyPortConflict(cfg, "node-a", "127.0.0.1", 10808, 10809); err != nil {
+	if err := config.CheckProxyPortConflict(cfg, "node-a", "127.0.0.1", 10808, 10809); err != nil {
 		t.Errorf("expected self update to not trigger conflict with itself, got %v", err)
 	}
 
 	// 8. Conflict with SkinPort (18443)
 	cfg.SkinPort = 18443
-	if err := checkProxyPortConflict(cfg, "node-new", "127.0.0.1", 18443, 10820); err == nil || !strings.Contains(err.Error(), "Web Camouflage Skin service") {
+	if err := config.CheckProxyPortConflict(cfg, "node-new", "127.0.0.1", 18443, 0); err == nil || !strings.Contains(err.Error(), "Web Camouflage Skin service") {
 		t.Errorf("expected conflict with SkinPort on SOCKS port, got %v", err)
 	}
-	if err := checkProxyPortConflict(cfg, "node-new", "127.0.0.1", 10820, 18443); err == nil || !strings.Contains(err.Error(), "Web Camouflage Skin service") {
+	if err := config.CheckProxyPortConflict(cfg, "node-new", "127.0.0.1", 0, 18443); err == nil || !strings.Contains(err.Error(), "Web Camouflage Skin service") {
 		t.Errorf("expected conflict with SkinPort on HTTP port, got %v", err)
 	}
-	if err := checkProxyPortConflict(cfg, "node-new", "192.168.1.60", 18443, 10820); err != nil {
+	if err := config.CheckProxyPortConflict(cfg, "node-new", "192.168.1.60", 18443, 0); err != nil {
 		t.Errorf("expected no conflict on distinct non-overlapping IP with SkinPort, got %v", err)
 	}
 }
@@ -427,7 +525,7 @@ func TestProxySetActiveSelfOwnedPortExemption(t *testing.T) {
 	}
 }
 
-func TestProxyRunPortLinkageAndValidation(t *testing.T) {
+func TestProxyRunSingleProtocolValidation(t *testing.T) {
 	tmpHome := t.TempDir()
 	t.Setenv("HOME", tmpHome)
 
@@ -447,6 +545,11 @@ func TestProxyRunPortLinkageAndValidation(t *testing.T) {
 				InternalListenAddr: "127.0.0.1",
 				Config:             map[string]interface{}{"protocol": "freedom"},
 			},
+			{
+				Alias:   "relay-unconfigured",
+				Enabled: true,
+				Config:  map[string]interface{}{"protocol": "freedom"},
+			},
 		},
 	}
 	cfgBytes, err := json.Marshal(cfg)
@@ -457,33 +560,7 @@ func TestProxyRunPortLinkageAndValidation(t *testing.T) {
 		t.Fatalf("WriteFile config.json error = %v", err)
 	}
 
-	// 1. Non-existent relay
-	err = runProxyRun(proxyRunCmd, []string{"non-existent"})
-	if err == nil || !strings.Contains(err.Error(), "not found") {
-		t.Fatalf("expected not found error, got %v", err)
-	}
-
-	// 2. Occupy a port to test linkage: find a free basePort where basePort+1 is occupied
-	var basePort int
-	var l net.Listener
-	for p := 30000; p < 60000; p++ {
-		if utils.IsPortFree(p) && utils.IsUDPPortFree(p) {
-			if lis, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", p+1)); err == nil {
-				l = lis
-				basePort = p
-				break
-			}
-		}
-	}
-	if l == nil {
-		t.Fatal("failed to find test port pair")
-	}
-	defer l.Close()
-	occupiedPort := basePort + 1
-
-	// Test: running with -p basePort should link httpPort to basePort + 1 (occupiedPort)
-	_ = proxyRunCmd.Flags().Set("port", fmt.Sprintf("%d", basePort))
-	defer func() {
+	resetRunFlags := func() {
 		_ = proxyRunCmd.Flags().Set("port", "0")
 		_ = proxyRunCmd.Flags().Set("socks-port", "0")
 		_ = proxyRunCmd.Flags().Set("http-port", "0")
@@ -495,8 +572,33 @@ func TestProxyRunPortLinkageAndValidation(t *testing.T) {
 		proxyRunSocksPort = 0
 		proxyRunHttpPort = 0
 		proxyRunListenIP = ""
-	}()
+	}
+	defer resetRunFlags()
 
+	// 1. Non-existent relay
+	resetRunFlags()
+	err = runProxyRun(proxyRunCmd, []string{"non-existent"})
+	if err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("expected not found error, got %v", err)
+	}
+
+	// 2. Unconfigured relay with no port flags must fail (no silent auto-allocation)
+	resetRunFlags()
+	err = runProxyRun(proxyRunCmd, []string{"relay-unconfigured"})
+	if err == nil || !strings.Contains(err.Error(), "Specify at least one protocol port") {
+		t.Fatalf("expected missing port error for unconfigured relay, got %v", err)
+	}
+
+	// 3. Occupy a port to verify HTTP-only check catches occupied HTTP port without touching SOCKS
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen failed: %v", err)
+	}
+	defer l.Close()
+	occupiedPort := l.Addr().(*net.TCPAddr).Port
+
+	resetRunFlags()
+	_ = proxyRunCmd.Flags().Set("http-port", fmt.Sprintf("%d", occupiedPort))
 	err = runProxyRun(proxyRunCmd, []string{"relay-run"})
 	if err == nil {
 		t.Fatalf("expected error due to occupied HTTP port %d, got nil", occupiedPort)
@@ -504,6 +606,15 @@ func TestProxyRunPortLinkageAndValidation(t *testing.T) {
 	expectedMsg := fmt.Sprintf("HTTP Port %d is in use on the host.", occupiedPort)
 	if !strings.Contains(err.Error(), expectedMsg) {
 		t.Fatalf("expected error containing %q, got %q", expectedMsg, err.Error())
+	}
+
+	// 4. Same port for SOCKS and HTTP must fail
+	resetRunFlags()
+	_ = proxyRunCmd.Flags().Set("port", "20808")
+	_ = proxyRunCmd.Flags().Set("http-port", "20808")
+	err = runProxyRun(proxyRunCmd, []string{"relay-run"})
+	if err == nil || !strings.Contains(err.Error(), "cannot be the same") {
+		t.Fatalf("expected same-port error, got %v", err)
 	}
 }
 
@@ -666,7 +777,7 @@ func TestProxyTestUnappliedStagingHint(t *testing.T) {
 	}
 
 	// Run proxy test - it should fail to connect and print the hint
-	out := captureStdout(t, func() {
+	out := captureCmdOutput(t, proxyTestCmd, func() {
 		err := runProxyTest(proxyTestCmd, []string{"test-node"})
 		if err == nil {
 			t.Fatal("expected runProxyTest to fail, but it succeeded")
@@ -700,6 +811,22 @@ func TestProxyEnvCmd_ExportAndUnset(t *testing.T) {
 				Config:             map[string]interface{}{"protocol": "freedom"},
 			},
 			{
+				Alias:              "socks-only-node",
+				Enabled:            true,
+				InternalProxyPort:  10810,
+				InternalHttpPort:   0,
+				InternalListenAddr: "127.0.0.1",
+				Config:             map[string]interface{}{"protocol": "freedom"},
+			},
+			{
+				Alias:              "http-only-node",
+				Enabled:            true,
+				InternalProxyPort:  0,
+				InternalHttpPort:   10811,
+				InternalListenAddr: "127.0.0.1",
+				Config:             map[string]interface{}{"protocol": "freedom"},
+			},
+			{
 				Alias:   "no-proxy-node",
 				Enabled: true,
 				Config:  map[string]interface{}{"protocol": "freedom"},
@@ -715,9 +842,9 @@ func TestProxyEnvCmd_ExportAndUnset(t *testing.T) {
 		proxyEnvUnset = false
 	}()
 
-	// 1. Export valid proxy
+	// 1. Export valid dual-protocol proxy
 	proxyEnvUnset = false
-	outExport := captureStdout(t, func() {
+	outExport := captureCmdOutput(t, proxyEnvCmd, func() {
 		if err := runProxyEnv(proxyEnvCmd, []string{"env-node"}); err != nil {
 			t.Fatalf("runProxyEnv error = %v", err)
 		}
@@ -737,9 +864,37 @@ func TestProxyEnvCmd_ExportAndUnset(t *testing.T) {
 		}
 	}
 
+	// 1b. Export SOCKS-only proxy -> ONLY all_proxy / ALL_PROXY
+	outSocksOnly := captureCmdOutput(t, proxyEnvCmd, func() {
+		if err := runProxyEnv(proxyEnvCmd, []string{"socks-only-node"}); err != nil {
+			t.Fatalf("runProxyEnv socks-only error = %v", err)
+		}
+	})
+	if !strings.Contains(outSocksOnly, `export all_proxy="socks5h://127.0.0.1:10810"`) ||
+		!strings.Contains(outSocksOnly, `export ALL_PROXY="socks5h://127.0.0.1:10810"`) {
+		t.Errorf("expected SOCKS-only exports, got:\n%s", outSocksOnly)
+	}
+	if strings.Contains(outSocksOnly, "http_proxy") || strings.Contains(outSocksOnly, "HTTP_PROXY") {
+		t.Errorf("SOCKS-only should not export HTTP vars, got:\n%s", outSocksOnly)
+	}
+
+	// 1c. Export HTTP-only proxy -> ONLY http_proxy / https_proxy / HTTP_PROXY / HTTPS_PROXY
+	outHttpOnly := captureCmdOutput(t, proxyEnvCmd, func() {
+		if err := runProxyEnv(proxyEnvCmd, []string{"http-only-node"}); err != nil {
+			t.Fatalf("runProxyEnv http-only error = %v", err)
+		}
+	})
+	if !strings.Contains(outHttpOnly, `export http_proxy="http://127.0.0.1:10811"`) ||
+		!strings.Contains(outHttpOnly, `export HTTPS_PROXY="http://127.0.0.1:10811"`) {
+		t.Errorf("expected HTTP-only exports, got:\n%s", outHttpOnly)
+	}
+	if strings.Contains(outHttpOnly, "all_proxy") || strings.Contains(outHttpOnly, "ALL_PROXY") {
+		t.Errorf("HTTP-only should not export SOCKS vars, got:\n%s", outHttpOnly)
+	}
+
 	// 2. Unset
 	proxyEnvUnset = true
-	outUnset := captureStdout(t, func() {
+	outUnset := captureCmdOutput(t, proxyEnvCmd, func() {
 		if err := runProxyEnv(proxyEnvCmd, []string{}); err != nil {
 			t.Fatalf("runProxyEnv unset error = %v", err)
 		}
@@ -768,73 +923,71 @@ func TestProxyEnvCmd_ExportAndUnset(t *testing.T) {
 
 func TestResolveProxyTargets(t *testing.T) {
 	tests := []struct {
-		name         string
-		co           config.CustomOutbound
-		wantSocksHost string
-		wantHttpHost  string
-		wantSocksPort int
-		wantHttpPort  int
+		name      string
+		co        config.CustomOutbound
+		wantSocks string
+		wantHttp  string
 	}{
 		{
-			name: "wildcard 0.0.0.0",
+			name: "wildcard 0.0.0.0 both",
 			co: config.CustomOutbound{
 				InternalProxyPort:  10808,
 				InternalHttpPort:   10815,
 				InternalListenAddr: "0.0.0.0",
 			},
-			wantSocksHost: "127.0.0.1",
-			wantHttpHost:  "127.0.0.1",
-			wantSocksPort: 10808,
-			wantHttpPort:  10815,
+			wantSocks: "127.0.0.1:10808",
+			wantHttp:  "127.0.0.1:10815",
 		},
 		{
-			name: "empty listen with default http",
+			name: "socks-only does not derive http",
 			co: config.CustomOutbound{
 				InternalProxyPort:  10808,
 				InternalHttpPort:   0,
 				InternalListenAddr: "",
 			},
-			wantSocksHost: "127.0.0.1",
-			wantHttpHost:  "127.0.0.1",
-			wantSocksPort: 10808,
-			wantHttpPort:  10809,
+			wantSocks: "127.0.0.1:10808",
+			wantHttp:  "",
 		},
 		{
-			name: "ipv6 wildcard",
+			name: "http-only does not derive socks",
+			co: config.CustomOutbound{
+				InternalProxyPort:  0,
+				InternalHttpPort:   10809,
+				InternalListenAddr: "",
+			},
+			wantSocks: "",
+			wantHttp:  "127.0.0.1:10809",
+		},
+		{
+			name: "ipv6 wildcard both",
 			co: config.CustomOutbound{
 				InternalProxyPort:  10808,
 				InternalHttpPort:   10809,
 				InternalListenAddr: "::",
 			},
-			wantSocksHost: "::1",
-			wantHttpHost:  "::1",
-			wantSocksPort: 10808,
-			wantHttpPort:  10809,
+			wantSocks: "[::1]:10808",
+			wantHttp:  "[::1]:10809",
 		},
 		{
-			name: "lan IP",
+			name: "lan IP both",
 			co: config.CustomOutbound{
 				InternalProxyPort:  10810,
 				InternalHttpPort:   10820,
 				InternalListenAddr: "192.168.1.50",
 			},
-			wantSocksHost: "192.168.1.50",
-			wantHttpHost:  "192.168.1.50",
-			wantSocksPort: 10810,
-			wantHttpPort:  10820,
+			wantSocks: "192.168.1.50:10810",
+			wantHttp:  "192.168.1.50:10820",
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			sTarget, hTarget := resolveProxyTargets(tc.co)
-			expectedSocks := net.JoinHostPort(tc.wantSocksHost, fmt.Sprintf("%d", tc.wantSocksPort))
-			expectedHttp := net.JoinHostPort(tc.wantHttpHost, fmt.Sprintf("%d", tc.wantHttpPort))
-			if sTarget != expectedSocks {
-				t.Errorf("resolveProxyTargets socksTarget = %q, want %q", sTarget, expectedSocks)
+			if sTarget != tc.wantSocks {
+				t.Errorf("resolveProxyTargets socksTarget = %q, want %q", sTarget, tc.wantSocks)
 			}
-			if hTarget != expectedHttp {
-				t.Errorf("resolveProxyTargets httpTarget = %q, want %q", hTarget, expectedHttp)
+			if hTarget != tc.wantHttp {
+				t.Errorf("resolveProxyTargets httpTarget = %q, want %q", hTarget, tc.wantHttp)
 			}
 		})
 	}
@@ -908,8 +1061,16 @@ func TestCompleteConfiguredProxyAliasesArg(t *testing.T) {
 				Alias:              "configured-2",
 				Enabled:            true,
 				InternalProxyPort:  20808,
-				InternalHttpPort:   20809,
+				InternalHttpPort:   0,
 				InternalListenAddr: "0.0.0.0",
+				Config:             map[string]interface{}{"protocol": "freedom"},
+			},
+			{
+				Alias:              "configured-http",
+				Enabled:            true,
+				InternalProxyPort:  0,
+				InternalHttpPort:   20809,
+				InternalListenAddr: "127.0.0.1",
 				Config:             map[string]interface{}{"protocol": "freedom"},
 			},
 			{
@@ -930,12 +1091,13 @@ func TestCompleteConfiguredProxyAliasesArg(t *testing.T) {
 		// Just ensure directive doesn't allow file comp
 	}
 
-	if len(comps) != 2 {
-		t.Fatalf("expected 2 completions, got %d: %v", len(comps), comps)
+	if len(comps) != 3 {
+		t.Fatalf("expected 3 completions, got %d: %v", len(comps), comps)
 	}
 
 	found1 := false
 	found2 := false
+	foundHttp := false
 	for _, c := range comps {
 		if strings.HasPrefix(c, "configured-1\t") {
 			found1 = true
@@ -945,8 +1107,14 @@ func TestCompleteConfiguredProxyAliasesArg(t *testing.T) {
 		}
 		if strings.HasPrefix(c, "configured-2\t") {
 			found2 = true
-			if !strings.Contains(c, "socks:20808 http:20809") {
+			if c != "configured-2\tsocks:20808" {
 				t.Errorf("unexpected description for configured-2: %s", c)
+			}
+		}
+		if strings.HasPrefix(c, "configured-http\t") {
+			foundHttp = true
+			if c != "configured-http\thttp:20809" {
+				t.Errorf("unexpected description for configured-http: %s", c)
 			}
 		}
 		if strings.Contains(c, "unconfigured") {
@@ -954,7 +1122,7 @@ func TestCompleteConfiguredProxyAliasesArg(t *testing.T) {
 		}
 	}
 
-	if !found1 || !found2 {
+	if !found1 || !found2 || !foundHttp {
 		t.Errorf("missing configured candidates: %v", comps)
 	}
 
@@ -962,6 +1130,131 @@ func TestCompleteConfiguredProxyAliasesArg(t *testing.T) {
 	compsWithArgs, _ := completeConfiguredProxyAliasesArg(nil, []string{"already-chosen"}, "")
 	if len(compsWithArgs) != 0 {
 		t.Errorf("expected 0 completions when args provided, got %d", len(compsWithArgs))
+	}
+}
+
+func TestProxyListSingleProtocolTableAndJSON(t *testing.T) {
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+
+	activeCfg := &config.UserConfig{
+		Role: config.RoleServer,
+		CustomOutbounds: []config.CustomOutbound{
+			{Alias: "both", Enabled: true, InternalProxyPort: 10808, InternalHttpPort: 10809, InternalListenAddr: "127.0.0.1", Config: map[string]interface{}{"protocol": "freedom"}},
+			{Alias: "socks-only", Enabled: true, InternalProxyPort: 10810, InternalHttpPort: 0, InternalListenAddr: "127.0.0.1", Config: map[string]interface{}{"protocol": "freedom"}},
+			{Alias: "http-only", Enabled: true, InternalProxyPort: 0, InternalHttpPort: 10811, InternalListenAddr: "127.0.0.1", Config: map[string]interface{}{"protocol": "freedom"}},
+			{Alias: "off", Enabled: true, Config: map[string]interface{}{"protocol": "freedom"}},
+		},
+	}
+	if err := activeCfg.SaveEx(false); err != nil {
+		t.Fatalf("SaveEx active error = %v", err)
+	}
+	// Modify http-only in staging to test isProxyApplied independently
+	stagingCfg := *activeCfg
+	stagingCfg.CustomOutbounds = append([]config.CustomOutbound(nil), activeCfg.CustomOutbounds...)
+	stagingCfg.CustomOutbounds[2].InternalHttpPort = 10812
+	if err := stagingCfg.SaveEx(true); err != nil {
+		t.Fatalf("SaveEx staging error = %v", err)
+	}
+
+	proxyListAll = false
+	proxyListJSON = true
+	t.Cleanup(func() {
+		proxyListAll = false
+		proxyListJSON = false
+	})
+
+	outJSON := captureStdout(t, func() {
+		if err := proxyListCmd.RunE(proxyListCmd, nil); err != nil {
+			t.Fatalf("proxyListCmd --json error = %v", err)
+		}
+	})
+	var items []ProxyListItemJSON
+	if err := json.Unmarshal([]byte(outJSON), &items); err != nil {
+		t.Fatalf("json.Unmarshal error = %v\nraw:\n%s", err, outJSON)
+	}
+	if len(items) != 3 {
+		t.Fatalf("expected 3 configured items (both, socks-only, http-only), got %d: %+v", len(items), items)
+	}
+	// both
+	if items[0].Alias != "both" || items[0].Protocols != "BOTH" || items[0].SocksPort != 10808 || items[0].HttpPort != 10809 || !items[0].Applied || items[0].State != "ON" {
+		t.Errorf("unexpected both item: %+v", items[0])
+	}
+	// socks-only: http_port must be 0, NOT 10811
+	if items[1].Alias != "socks-only" || items[1].Protocols != "SOCKS" || items[1].SocksPort != 10810 || items[1].HttpPort != 0 || !items[1].Applied || items[1].State != "ON" {
+		t.Errorf("unexpected socks-only item: %+v", items[1])
+	}
+	// http-only: socks_port must be 0, applied must be false (port changed 10811->10812)
+	if items[2].Alias != "http-only" || items[2].Protocols != "HTTP" || items[2].SocksPort != 0 || items[2].HttpPort != 10812 || items[2].Applied || items[2].State != "PENDING" {
+		t.Errorf("unexpected http-only item: %+v", items[2])
+	}
+
+	// Table output should contain PROTOCOLS, SOCKS, HTTP, BOTH, and "-"
+	proxyListJSON = false
+	outTable := captureStdout(t, func() {
+		if err := proxyListCmd.RunE(proxyListCmd, nil); err != nil {
+			t.Fatalf("proxyListCmd table error = %v", err)
+		}
+	})
+	for _, want := range []string{"PROTOCOLS", "BOTH", "SOCKS", "HTTP", "10810", "10812", "-"} {
+		if !strings.Contains(outTable, want) {
+			t.Errorf("table output missing %q:\n%s", want, outTable)
+		}
+	}
+	if strings.Contains(outTable, "10811") {
+		t.Errorf("table output should not derive socks+1 (10811):\n%s", outTable)
+	}
+}
+
+func TestProxyTestHttpOnlyUnappliedHint(t *testing.T) {
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+
+	activeCfg := &config.UserConfig{
+		Role: config.RoleServer,
+		CustomOutbounds: []config.CustomOutbound{
+			{Alias: "http-node", Enabled: true, Config: map[string]interface{}{"protocol": "freedom"}},
+		},
+	}
+	if err := activeCfg.SaveEx(false); err != nil {
+		t.Fatalf("SaveEx active error: %v", err)
+	}
+
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen failed: %v", err)
+	}
+	freePort := l.Addr().(*net.TCPAddr).Port
+	l.Close()
+
+	stagingCfg := &config.UserConfig{
+		Role: config.RoleServer,
+		CustomOutbounds: []config.CustomOutbound{
+			{
+				Alias:              "http-node",
+				Enabled:            true,
+				InternalProxyPort:  0,
+				InternalHttpPort:   freePort,
+				InternalListenAddr: "127.0.0.1",
+				Config:             map[string]interface{}{"protocol": "freedom"},
+			},
+		},
+	}
+	if err := stagingCfg.SaveEx(true); err != nil {
+		t.Fatalf("SaveEx staging error: %v", err)
+	}
+
+	out := captureCmdOutput(t, proxyTestCmd, func() {
+		err := runProxyTest(proxyTestCmd, []string{"http-node"})
+		if err == nil || !strings.Contains(err.Error(), "HTTP proxy test failed") {
+			t.Fatalf("expected HTTP proxy test failure, got %v", err)
+		}
+	})
+	if strings.Contains(out, "SOCKS5") {
+		t.Errorf("HTTP-only proxy test should not test SOCKS5, got:\n%s", out)
+	}
+	if !strings.Contains(out, "Testing local HTTP proxy") {
+		t.Errorf("expected HTTP proxy test message, got:\n%s", out)
 	}
 }
 

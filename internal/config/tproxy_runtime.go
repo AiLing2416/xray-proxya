@@ -144,13 +144,11 @@ func CollectNonTProxyConfiguredPorts(cfg *UserConfig) map[int]bool {
 	add(cfg.GuestSubPort)
 	add(cfg.AdminSub.Port)
 	for _, co := range cfg.CustomOutbounds {
-		if co.InternalProxyPort > 0 {
+		if co.HasSocksProxy() {
 			add(co.InternalProxyPort)
-			if co.InternalHttpPort > 0 {
-				add(co.InternalHttpPort)
-			} else {
-				add(co.InternalProxyPort + 1)
-			}
+		}
+		if co.HasHttpProxy() {
+			add(co.InternalHttpPort)
 		}
 	}
 	for _, m := range cfg.Presets {

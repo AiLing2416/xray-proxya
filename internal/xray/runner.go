@@ -174,11 +174,11 @@ func ValidateRuntime(cfg *config.UserConfig) error {
 		}
 	}
 	for _, co := range cfg.CustomOutbounds {
-		if co.InternalProxyPort > 0 {
+		if co.HasSocksProxy() {
 			needed++
-			if co.InternalHttpPort > 0 {
-				needed++
-			}
+		}
+		if co.HasHttpProxy() {
+			needed++
 		}
 	}
 
@@ -207,13 +207,13 @@ func ValidateRuntime(cfg *config.UserConfig) error {
 	}
 
 	for _, co := range cfg.CustomOutbounds {
-		if co.InternalProxyPort > 0 {
+		if co.HasSocksProxy() {
 			overrides["outbound-"+co.Alias] = freePorts[pIdx]
 			pIdx++
-			if co.InternalHttpPort > 0 {
-				overrides["outbound-http-"+co.Alias] = freePorts[pIdx]
-				pIdx++
-			}
+		}
+		if co.HasHttpProxy() {
+			overrides["outbound-http-"+co.Alias] = freePorts[pIdx]
+			pIdx++
 		}
 	}
 

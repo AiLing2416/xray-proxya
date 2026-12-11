@@ -3,16 +3,12 @@ package main
 import (
 	"bytes"
 	"encoding/json"
-	"fmt"
 	"io"
-	"net"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 	"xray-proxya/internal/config"
-	"xray-proxya/pkg/utils"
 )
 
 func TestRelayListInternalHttpPortDisplay(t *testing.T) {
@@ -28,18 +24,30 @@ func TestRelayListInternalHttpPortDisplay(t *testing.T) {
 		Role: config.RoleServer,
 		CustomOutbounds: []config.CustomOutbound{
 			{
-				Alias:             "node-custom",
+				Alias:             "node-both",
 				Enabled:           true,
 				InternalProxyPort: 10808,
 				InternalHttpPort:  10815,
 				Config:            map[string]interface{}{"protocol": "freedom"},
 			},
 			{
-				Alias:             "node-default",
+				Alias:             "node-socks-only",
 				Enabled:           true,
 				InternalProxyPort: 20808,
 				InternalHttpPort:  0,
 				Config:            map[string]interface{}{"protocol": "freedom"},
+			},
+			{
+				Alias:             "node-http-only",
+				Enabled:           true,
+				InternalProxyPort: 0,
+				InternalHttpPort:  20809,
+				Config:            map[string]interface{}{"protocol": "freedom"},
+			},
+			{
+				Alias:   "node-off",
+				Enabled: true,
+				Config:  map[string]interface{}{"protocol": "freedom"},
 			},
 		},
 	}
@@ -74,14 +82,20 @@ func TestRelayListInternalHttpPortDisplay(t *testing.T) {
 	if err := json.Unmarshal(buf.Bytes(), &items); err != nil {
 		t.Fatalf("unmarshal JSON error: %v", err)
 	}
-	if len(items) != 2 {
-		t.Fatalf("expected 2 items, got %d", len(items))
+	if len(items) != 4 {
+		t.Fatalf("expected 4 items, got %d", len(items))
 	}
 	if items[0].InternalProxy != "socks:10808 http:10815" {
-		t.Errorf("node-custom InternalProxy = %q, want %q", items[0].InternalProxy, "socks:10808 http:10815")
+		t.Errorf("node-both InternalProxy = %q, want %q", items[0].InternalProxy, "socks:10808 http:10815")
 	}
-	if items[1].InternalProxy != "socks:20808 http:20809" {
-		t.Errorf("node-default InternalProxy = %q, want %q", items[1].InternalProxy, "socks:20808 http:20809")
+	if items[1].InternalProxy != "socks:20808" {
+		t.Errorf("node-socks-only InternalProxy = %q, want %q", items[1].InternalProxy, "socks:20808")
+	}
+	if items[2].InternalProxy != "http:20809" {
+		t.Errorf("node-http-only InternalProxy = %q, want %q", items[2].InternalProxy, "http:20809")
+	}
+	if items[3].InternalProxy != "-" {
+		t.Errorf("node-off InternalProxy = %q, want %q", items[3].InternalProxy, "-")
 	}
 
 	// 2. Test Table output
@@ -99,78 +113,73 @@ func TestRelayListInternalHttpPortDisplay(t *testing.T) {
 	var buf2 bytes.Buffer
 	_, _ = io.Copy(&buf2, r2)
 	tableOut := buf2.String()
-	if !strings.Contains(tableOut, "socks:10808 http:10815") {
-		t.Errorf("table output missing custom port socks:10808 http:10815\noutput:\n%s", tableOut)
+	for _, want := range []string{"socks:10808 http:10815", "socks:20808", "http:20809"} {
+		if !strings.Contains(tableOut, want) {
+			t.Errorf("table output missing %q\noutput:\n%s", want, tableOut)
+		}
 	}
-	if !strings.Contains(tableOut, "socks:20808 http:20809") {
-		t.Errorf("table output missing default fallback socks:20808 http:20809\noutput:\n%s", tableOut)
+	if strings.Contains(tableOut, "socks:20808 http:20809") {
+		t.Errorf("table output should not combine socks:20808 with derived http:20809\noutput:\n%s", tableOut)
 	}
 }
 
 func TestRelayProbeLocalTargetAddress(t *testing.T) {
 	testCases := []struct {
-		name         string
-		co           config.CustomOutbound
-		expectedHost string
-		expectedS    int
-		expectedH    int
+		name          string
+		co            config.CustomOutbound
+		expectedSocks string
+		expectedHttp  string
 	}{
 		{
-			name: "wildcard listen with custom http",
+			name: "wildcard listen with both",
 			co: config.CustomOutbound{
 				InternalProxyPort:  10808,
 				InternalHttpPort:   10815,
 				InternalListenAddr: "0.0.0.0",
 			},
-			expectedHost: "127.0.0.1",
-			expectedS:    10808,
-			expectedH:    10815,
+			expectedSocks: "127.0.0.1:10808",
+			expectedHttp:  "127.0.0.1:10815",
 		},
 		{
-			name: "empty listen with default http",
+			name: "empty listen socks-only",
 			co: config.CustomOutbound{
 				InternalProxyPort:  10808,
 				InternalHttpPort:   0,
 				InternalListenAddr: "",
 			},
-			expectedHost: "127.0.0.1",
-			expectedS:    10808,
-			expectedH:    10809,
+			expectedSocks: "127.0.0.1:10808",
+			expectedHttp:  "",
 		},
 		{
-			name: "lan IP listen with custom http",
+			name: "empty listen http-only",
+			co: config.CustomOutbound{
+				InternalProxyPort:  0,
+				InternalHttpPort:   10809,
+				InternalListenAddr: "",
+			},
+			expectedSocks: "",
+			expectedHttp:  "127.0.0.1:10809",
+		},
+		{
+			name: "lan IP listen with both",
 			co: config.CustomOutbound{
 				InternalProxyPort:  10810,
 				InternalHttpPort:   10820,
 				InternalListenAddr: "192.168.1.50",
 			},
-			expectedHost: "192.168.1.50",
-			expectedS:    10810,
-			expectedH:    10820,
+			expectedSocks: "192.168.1.50:10810",
+			expectedHttp:  "192.168.1.50:10820",
 		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			listenHost := tc.co.InternalListenAddr
-			if listenHost == "" || utils.IsWildcardIP(listenHost) {
-				listenHost = "127.0.0.1"
+			socksTarget, httpTarget := resolveProxyTargets(tc.co)
+			if socksTarget != tc.expectedSocks {
+				t.Errorf("socksTarget = %q, want %q", socksTarget, tc.expectedSocks)
 			}
-			httpPort := tc.co.InternalHttpPort
-			if httpPort <= 0 {
-				httpPort = tc.co.InternalProxyPort + 1
-			}
-			socksTarget := net.JoinHostPort(listenHost, strconv.Itoa(tc.co.InternalProxyPort))
-			httpTarget := net.JoinHostPort(listenHost, strconv.Itoa(httpPort))
-
-			expectedSocks := fmt.Sprintf("%s:%d", tc.expectedHost, tc.expectedS)
-			expectedHttp := fmt.Sprintf("%s:%d", tc.expectedHost, tc.expectedH)
-
-			if socksTarget != expectedSocks {
-				t.Errorf("socksTarget = %q, want %q", socksTarget, expectedSocks)
-			}
-			if httpTarget != expectedHttp {
-				t.Errorf("httpTarget = %q, want %q", httpTarget, expectedHttp)
+			if httpTarget != tc.expectedHttp {
+				t.Errorf("httpTarget = %q, want %q", httpTarget, tc.expectedHttp)
 			}
 		})
 	}

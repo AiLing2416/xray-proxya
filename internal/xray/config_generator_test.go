@@ -1148,6 +1148,136 @@ func TestGenerateXrayJSONInternalProxy(t *testing.T) {
 	}
 }
 
+func TestGenerateXrayJSONInternalProxySingleProtocol(t *testing.T) {
+	t.Run("socks-only generates only socks inbound and routing tag without socks+1 fallback", func(t *testing.T) {
+		cfg := &config.UserConfig{
+			Role: config.RoleServer,
+			CustomOutbounds: []config.CustomOutbound{
+				{
+					Alias:              "relay-s",
+					Enabled:            true,
+					InternalProxyPort:  10808,
+					InternalHttpPort:   0,
+					InternalListenAddr: "127.0.0.1",
+					Config:             map[string]interface{}{"protocol": "freedom"},
+				},
+				{
+					// Port 10809 must NOT conflict with relay-s (no socks+1 fallback)
+					Alias:              "relay-h",
+					Enabled:            true,
+					InternalProxyPort:  0,
+					InternalHttpPort:   10809,
+					InternalListenAddr: "127.0.0.1",
+					Config:             map[string]interface{}{"protocol": "freedom"},
+				},
+			},
+		}
+
+		parsed := generateAndDecodeXrayConfig(t, cfg, "")
+		inbounds := parsed["inbounds"].([]interface{})
+		inbByTag := map[string]map[string]interface{}{}
+		for _, raw := range inbounds {
+			inb := raw.(map[string]interface{})
+			if tag, ok := inb["tag"].(string); ok {
+				inbByTag[tag] = inb
+			}
+		}
+
+		if _, ok := inbByTag["relay-socks-relay-s"]; !ok {
+			t.Errorf("expected relay-socks-relay-s inbound")
+		}
+		if _, ok := inbByTag["relay-http-relay-s"]; ok {
+			t.Errorf("did not expect relay-http-relay-s inbound for SOCKS-only relay")
+		}
+		if _, ok := inbByTag["relay-http-relay-h"]; !ok {
+			t.Errorf("expected relay-http-relay-h inbound")
+		}
+		if _, ok := inbByTag["relay-socks-relay-h"]; ok {
+			t.Errorf("did not expect relay-socks-relay-h inbound for HTTP-only relay")
+		}
+
+		rules := parsed["routing"].(map[string]interface{})["rules"].([]interface{})
+		foundSocksRule := false
+		foundHttpRule := false
+		for _, raw := range rules {
+			rule := raw.(map[string]interface{})
+			if rule["outboundTag"] == "outbound-relay-s" && rule["inboundTag"] != nil {
+				tags := rule["inboundTag"].([]interface{})
+				if len(tags) != 1 || tags[0] != "relay-socks-relay-s" {
+					t.Errorf("relay-s routing inboundTag = %v, want [relay-socks-relay-s]", tags)
+				}
+				foundSocksRule = true
+			}
+			if rule["outboundTag"] == "outbound-relay-h" && rule["inboundTag"] != nil {
+				tags := rule["inboundTag"].([]interface{})
+				if len(tags) != 1 || tags[0] != "relay-http-relay-h" {
+					t.Errorf("relay-h routing inboundTag = %v, want [relay-http-relay-h]", tags)
+				}
+				foundHttpRule = true
+			}
+		}
+		if !foundSocksRule {
+			t.Errorf("missing routing rule for relay-s")
+		}
+		if !foundHttpRule {
+			t.Errorf("missing routing rule for relay-h")
+		}
+	})
+
+	t.Run("http-only with allow_private_targets places routing rule before private-IP guard", func(t *testing.T) {
+		cfg := &config.UserConfig{
+			Role: config.RoleServer,
+			CustomOutbounds: []config.CustomOutbound{
+				{
+					Alias:               "relay-h",
+					Enabled:             true,
+					InternalProxyPort:   0,
+					InternalHttpPort:    18080,
+					AllowPrivateTargets: true,
+					Config:              map[string]interface{}{"protocol": "freedom"},
+				},
+			},
+		}
+
+		parsed := generateAndDecodeXrayConfig(t, cfg, "")
+		rules := parsed["routing"].(map[string]interface{})["rules"].([]interface{})
+		inboundIdx, privateIdx := -1, -1
+		for idx, raw := range rules {
+			rule := raw.(map[string]interface{})
+			if inboundIdx < 0 && rule["outboundTag"] == "outbound-relay-h" && containsString(rule["inboundTag"], "relay-http-relay-h") {
+				inboundIdx = idx
+			}
+			if rule["outboundTag"] == "direct" && containsString(rule["ip"], "10.0.0.0/8") {
+				privateIdx = idx
+			}
+		}
+		if inboundIdx < 0 || privateIdx < 0 || inboundIdx >= privateIdx {
+			t.Fatalf("expected HTTP-only allow_private_targets rule before private-IP guard (inbound=%d private=%d)", inboundIdx, privateIdx)
+		}
+	})
+
+	t.Run("overridePorts works for http-only relay", func(t *testing.T) {
+		cfg := &config.UserConfig{
+			Role: config.RoleServer,
+			CustomOutbounds: []config.CustomOutbound{
+				{
+					Alias:            "relay-h",
+					Enabled:          true,
+					InternalHttpPort: 18080,
+					Config:           map[string]interface{}{"protocol": "freedom"},
+				},
+			},
+		}
+		raw, err := GenerateXrayJSON(cfg, map[string]int{"outbound-http-relay-h": 28080}, "")
+		if err != nil {
+			t.Fatalf("GenerateXrayJSON failed: %v", err)
+		}
+		if !strings.Contains(string(raw), `"port": 28080`) {
+			t.Errorf("expected overridden HTTP port 28080 in generated JSON")
+		}
+	})
+}
+
 func TestGenerateXrayJSONInternalProxyAllowPrivateTargets(t *testing.T) {
 	for _, test := range []struct {
 		name         string

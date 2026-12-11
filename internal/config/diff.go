@@ -126,24 +126,16 @@ func DiffUserConfig(active, staging *UserConfig) []string {
 			if act.InternalProxyPort != co.InternalProxyPort {
 				mods = append(mods, fmt.Sprintf("Local SOCKS Port %d -> %d", act.InternalProxyPort, co.InternalProxyPort))
 			}
-			actHttp := act.InternalHttpPort
-			if actHttp <= 0 && act.InternalProxyPort > 0 {
-				actHttp = act.InternalProxyPort + 1
+			if act.InternalHttpPort != co.InternalHttpPort {
+				mods = append(mods, fmt.Sprintf("Local HTTP Port %d -> %d", act.InternalHttpPort, co.InternalHttpPort))
 			}
-			coHttp := co.InternalHttpPort
-			if coHttp <= 0 && co.InternalProxyPort > 0 {
-				coHttp = co.InternalProxyPort + 1
+			actListen := ""
+			if act.HasLocalProxy() {
+				actListen = act.EffectiveListenAddr()
 			}
-			if actHttp != coHttp {
-				mods = append(mods, fmt.Sprintf("Local HTTP Port %d -> %d", actHttp, coHttp))
-			}
-			actListen := act.InternalListenAddr
-			if actListen == "" && act.InternalProxyPort > 0 {
-				actListen = "127.0.0.1"
-			}
-			coListen := co.InternalListenAddr
-			if coListen == "" && co.InternalProxyPort > 0 {
-				coListen = "127.0.0.1"
+			coListen := ""
+			if co.HasLocalProxy() {
+				coListen = co.EffectiveListenAddr()
 			}
 			if actListen != coListen {
 				mods = append(mods, fmt.Sprintf("Local Listen %q -> %q", actListen, coListen))

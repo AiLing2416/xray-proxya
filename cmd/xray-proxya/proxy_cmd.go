@@ -34,6 +34,9 @@ var (
 	proxySetHttpPort  int
 	proxySetListenIP  string
 
+	proxyUnsetSocks bool
+	proxyUnsetHttp  bool
+
 	proxyRunSocksPort int
 	proxyRunHttpPort  int
 	proxyRunListenIP  string
@@ -43,12 +46,16 @@ var proxyCmd = &cobra.Command{
 	Use:     "proxy",
 	Aliases: []string{"proxies", "localproxy"},
 	Short:   "Manage and run local SOCKS/HTTP proxy listeners",
-	Long:    "Manage and run local SOCKS5 and HTTP proxy listeners for relays. Supports both persistent configuration via STAGING and temporary standalone foreground execution.",
+	Long:    "Manage and run local SOCKS5 and HTTP proxy listeners for relays. Each protocol can be enabled independently for persistent STAGING configuration or temporary foreground execution.",
 	Example: `  # List all local proxy listeners
   xray-proxya proxy list
 
-  # Configure local proxy for a relay in STAGING
+  # Configure SOCKS-only local proxy in STAGING
   xray-proxya proxy set node-us -p 10808 -l 127.0.0.1
+  xray-proxya apply
+
+  # Configure HTTP-only local proxy in STAGING
+  xray-proxya proxy set node-us --http-port 10809
   xray-proxya apply
 
   # Test connectivity of configured local proxy
@@ -60,7 +67,8 @@ var proxyCmd = &cobra.Command{
 
 type ProxyListItemJSON struct {
 	Alias          string `json:"alias"`
-	State          string `json:"state"` // ON, DISABLED, OFF, PENDING
+	State          string `json:"state"`     // ON, DISABLED, OFF, PENDING
+	Protocols      string `json:"protocols"` // BOTH, SOCKS, HTTP, OFF
 	SocksPort      int    `json:"socks_port"`
 	HttpPort       int    `json:"http_port"`
 	ListenIP       string `json:"listen_ip"`
@@ -76,47 +84,62 @@ func isProxyApplied(stagingCO config.CustomOutbound, activeCfg *config.UserConfi
 		return false
 	}
 	var activeCO *config.CustomOutbound
-	for _, aco := range activeCfg.CustomOutbounds {
-		if aco.Alias == stagingCO.Alias {
-			activeCO = &aco
+	for i := range activeCfg.CustomOutbounds {
+		if activeCfg.CustomOutbounds[i].Alias == stagingCO.Alias {
+			activeCO = &activeCfg.CustomOutbounds[i]
 			break
 		}
 	}
-	if stagingCO.InternalProxyPort <= 0 {
-		if activeCO != nil && activeCO.InternalProxyPort > 0 {
+	if !stagingCO.HasLocalProxy() {
+		if activeCO != nil && activeCO.HasLocalProxy() {
 			return false
 		}
 		return true
 	}
-	if activeCO == nil || activeCO.InternalProxyPort != stagingCO.InternalProxyPort {
+	if activeCO == nil || !activeCO.HasLocalProxy() {
 		return false
 	}
-	stagingHttp := stagingCO.InternalHttpPort
-	if stagingHttp <= 0 {
-		stagingHttp = stagingCO.InternalProxyPort + 1
-	}
-	activeHttp := activeCO.InternalHttpPort
-	if activeHttp <= 0 {
-		activeHttp = activeCO.InternalProxyPort + 1
-	}
-	if stagingHttp != activeHttp {
+	if activeCO.InternalProxyPort != stagingCO.InternalProxyPort {
 		return false
 	}
-	stagingListen := stagingCO.InternalListenAddr
-	if stagingListen == "" {
-		stagingListen = "127.0.0.1"
+	if activeCO.InternalHttpPort != stagingCO.InternalHttpPort {
+		return false
 	}
-	activeListen := activeCO.InternalListenAddr
-	if activeListen == "" {
-		activeListen = "127.0.0.1"
-	}
-	if stagingListen != activeListen {
+	if activeCO.EffectiveListenAddr() != stagingCO.EffectiveListenAddr() {
 		return false
 	}
 	if activeCO.Enabled != stagingCO.Enabled {
 		return false
 	}
 	return true
+}
+
+func formatProxyPort(port int, colorEnabled bool) string {
+	if port > 0 {
+		return strconv.Itoa(port)
+	}
+	return ui.Gray("-", colorEnabled)
+}
+
+func formatProxyProtocolStatus(status string, colorEnabled bool) string {
+	if status == "OFF" {
+		return ui.Gray(status, colorEnabled)
+	}
+	return ui.Cyan(status, colorEnabled)
+}
+
+func formatInternalProxySummary(co config.CustomOutbound) string {
+	var parts []string
+	if co.HasSocksProxy() {
+		parts = append(parts, fmt.Sprintf("socks:%d", co.InternalProxyPort))
+	}
+	if co.HasHttpProxy() {
+		parts = append(parts, fmt.Sprintf("http:%d", co.InternalHttpPort))
+	}
+	if len(parts) == 0 {
+		return "-"
+	}
+	return strings.Join(parts, " ")
 }
 
 func runProxyList(cmd *cobra.Command, args []string) error {
@@ -135,16 +158,17 @@ func runProxyList(cmd *cobra.Command, args []string) error {
 	if proxyListJSON {
 		items := make([]ProxyListItemJSON, 0)
 		for _, co := range cfg.CustomOutbounds {
-			if !proxyListAll && co.InternalProxyPort <= 0 {
+			if !proxyListAll && !co.HasLocalProxy() {
 				continue
 			}
 			applied := isProxyApplied(co, activeCfg)
 			state := "OFF"
+			protocols := co.ProxyProtocolStatus()
 			socksPort := 0
 			httpPort := 0
 			listenIP := "-"
 
-			if co.InternalProxyPort > 0 {
+			if co.HasLocalProxy() {
 				if !applied {
 					state = "PENDING"
 				} else if co.Enabled {
@@ -154,18 +178,15 @@ func runProxyList(cmd *cobra.Command, args []string) error {
 				}
 				socksPort = co.InternalProxyPort
 				httpPort = co.InternalHttpPort
-				if httpPort <= 0 {
-					httpPort = co.InternalProxyPort + 1
-				}
-				listenIP = co.InternalListenAddr
-				if listenIP == "" {
-					listenIP = "127.0.0.1"
-				}
+				listenIP = co.EffectiveListenAddr()
+			} else if !applied {
+				state = "PENDING"
 			}
 
 			items = append(items, ProxyListItemJSON{
 				Alias:          co.Alias,
 				State:          state,
+				Protocols:      protocols,
 				SocksPort:      socksPort,
 				HttpPort:       httpPort,
 				ListenIP:       listenIP,
@@ -183,29 +204,31 @@ func runProxyList(cmd *cobra.Command, args []string) error {
 
 	configuredCount := 0
 	for _, co := range cfg.CustomOutbounds {
-		if co.InternalProxyPort > 0 {
+		if co.HasLocalProxy() {
 			configuredCount++
 		}
 	}
 
 	if len(cfg.CustomOutbounds) == 0 || (!proxyListAll && configuredCount == 0) {
-		fmt.Println("ℹ No local proxy listeners configured. Use 'xray-proxya proxy set <alias>' to configure one.")
+		fmt.Println(ui.Notice("No local proxy listeners configured. Use 'xray-proxya proxy set <alias> -p <port>' or '--http-port <port>' to configure one."))
 		return nil
 	}
 
 	colorEnabled := ui.IsColorEnabled()
 	hasPending := false
-	t := ui.NewTable("ALIAS", "STATE", "SOCKS PORT", "HTTP PORT", "LISTEN IP", "REMOTE ENDPOINT")
+	t := ui.NewTable("ALIAS", "STATE", "PROTOCOLS", "SOCKS PORT", "HTTP PORT", "LISTEN IP", "REMOTE ENDPOINT")
 	t.SetAlignment(1, ui.AlignCenter)
-	t.SetAlignment(2, ui.AlignRight)
+	t.SetAlignment(2, ui.AlignCenter)
 	t.SetAlignment(3, ui.AlignRight)
+	t.SetAlignment(4, ui.AlignRight)
 
 	for _, co := range cfg.CustomOutbounds {
-		if !proxyListAll && co.InternalProxyPort <= 0 {
+		if !proxyListAll && !co.HasLocalProxy() {
 			continue
 		}
 
 		state := ui.Gray("OFF", colorEnabled)
+		protocolsStr := formatProxyProtocolStatus(co.ProxyProtocolStatus(), colorEnabled)
 		socksPortStr := ui.Gray("-", colorEnabled)
 		httpPortStr := ui.Gray("-", colorEnabled)
 		listenIP := ui.Gray("-", colorEnabled)
@@ -215,7 +238,7 @@ func runProxyList(cmd *cobra.Command, args []string) error {
 			hasPending = true
 		}
 
-		if co.InternalProxyPort > 0 {
+		if co.HasLocalProxy() {
 			if !applied {
 				state = ui.Yellow("PENDING", colorEnabled)
 			} else if co.Enabled {
@@ -223,22 +246,17 @@ func runProxyList(cmd *cobra.Command, args []string) error {
 			} else {
 				state = ui.Gray("DISABLED", colorEnabled)
 			}
-			socksPortStr = fmt.Sprintf("%d", co.InternalProxyPort)
-			httpPort := co.InternalHttpPort
-			if httpPort <= 0 {
-				httpPort = co.InternalProxyPort + 1
-			}
-			httpPortStr = fmt.Sprintf("%d", httpPort)
-
-			listenIP = co.InternalListenAddr
-			if listenIP == "" {
-				listenIP = "127.0.0.1"
-			}
+			socksPortStr = formatProxyPort(co.InternalProxyPort, colorEnabled)
+			httpPortStr = formatProxyPort(co.InternalHttpPort, colorEnabled)
+			listenIP = co.EffectiveListenAddr()
+		} else if !applied {
+			state = ui.Yellow("PENDING", colorEnabled)
 		}
 
 		t.AddRow(
 			co.Alias,
 			state,
+			protocolsStr,
 			socksPortStr,
 			httpPortStr,
 			listenIP,
@@ -249,7 +267,7 @@ func runProxyList(cmd *cobra.Command, args []string) error {
 	fmt.Println()
 	fmt.Print(t.Render())
 	if hasPending {
-		fmt.Println("\n▲ Pending changes in STAGING. Run 'xray-proxya apply' to commit.")
+		fmt.Printf("\n%s\n", ui.Warning("Pending changes in STAGING. Run 'xray-proxya apply' to commit."))
 	} else {
 		fmt.Println()
 	}
@@ -264,122 +282,6 @@ var proxyListCmd = &cobra.Command{
 	RunE:    runProxyList,
 }
 
-func checkProxyPortConflict(cfg *config.UserConfig, alias string, listenIP string, socksPort, httpPort int) error {
-	if socksPort == httpPort {
-		return fmt.Errorf("SOCKS port and HTTP port cannot be the same (%d)", socksPort)
-	}
-
-	// 1. Check conflicts with other custom outbounds
-	for _, co := range cfg.CustomOutbounds {
-		if co.Alias == alias || co.InternalProxyPort <= 0 {
-			continue
-		}
-		coSocks := co.InternalProxyPort
-		coHttp := co.InternalHttpPort
-		if coHttp <= 0 {
-			coHttp = coSocks + 1
-		}
-		coListen := co.InternalListenAddr
-		if coListen == "" {
-			coListen = "127.0.0.1"
-		}
-		if utils.ListenAddressesOverlap(listenIP, coListen) {
-			if socksPort == coSocks {
-				return fmt.Errorf("SOCKS port %d conflicts with relay %q SOCKS proxy (%s:%d)", socksPort, co.Alias, coListen, coSocks)
-			}
-			if socksPort == coHttp {
-				return fmt.Errorf("SOCKS port %d conflicts with relay %q HTTP proxy (%s:%d)", socksPort, co.Alias, coListen, coHttp)
-			}
-			if httpPort == coSocks {
-				return fmt.Errorf("HTTP port %d conflicts with relay %q SOCKS proxy (%s:%d)", httpPort, co.Alias, coListen, coSocks)
-			}
-			if httpPort == coHttp {
-				return fmt.Errorf("HTTP port %d conflicts with relay %q HTTP proxy (%s:%d)", httpPort, co.Alias, coListen, coHttp)
-			}
-		}
-	}
-
-	// 2. Check conflicts with presets
-	for _, m := range cfg.Presets {
-		if m.Enabled && m.Port > 0 {
-			if socksPort == m.Port {
-				return fmt.Errorf("SOCKS port %d conflicts with enabled preset %s (port %d)", socksPort, m.Mode, m.Port)
-			}
-			if httpPort == m.Port {
-				return fmt.Errorf("HTTP port %d conflicts with enabled preset %s (port %d)", httpPort, m.Mode, m.Port)
-			}
-		}
-	}
-
-	// 3. Check conflicts with subscriptions
-	if cfg.AdminSub.Port > 0 {
-		if socksPort == cfg.AdminSub.Port {
-			return fmt.Errorf("SOCKS port %d conflicts with Admin Subscription service (port %d)", socksPort, cfg.AdminSub.Port)
-		}
-		if httpPort == cfg.AdminSub.Port {
-			return fmt.Errorf("HTTP port %d conflicts with Admin Subscription service (port %d)", httpPort, cfg.AdminSub.Port)
-		}
-	}
-	if cfg.SubPort > 0 && cfg.SubPort != cfg.AdminSub.Port {
-		if socksPort == cfg.SubPort {
-			return fmt.Errorf("SOCKS port %d conflicts with Subscription service (port %d)", socksPort, cfg.SubPort)
-		}
-		if httpPort == cfg.SubPort {
-			return fmt.Errorf("HTTP port %d conflicts with Subscription service (port %d)", httpPort, cfg.SubPort)
-		}
-	}
-	if cfg.GuestSubPort > 0 {
-		if socksPort == cfg.GuestSubPort {
-			return fmt.Errorf("SOCKS port %d conflicts with Guest Subscription service (port %d)", socksPort, cfg.GuestSubPort)
-		}
-		if httpPort == cfg.GuestSubPort {
-			return fmt.Errorf("HTTP port %d conflicts with Guest Subscription service (port %d)", httpPort, cfg.GuestSubPort)
-		}
-	}
-	if cfg.SubscriptionInstances != nil {
-		for name, inst := range cfg.SubscriptionInstances {
-			if inst.Port > 0 {
-				if socksPort == inst.Port {
-					return fmt.Errorf("SOCKS port %d conflicts with subscription instance %q (port %d)", socksPort, name, inst.Port)
-				}
-				if httpPort == inst.Port {
-					return fmt.Errorf("HTTP port %d conflicts with subscription instance %q (port %d)", httpPort, name, inst.Port)
-				}
-			}
-		}
-	}
-
-	// 4. Check Internal API & Test Inbounds
-	if cfg.APIInbound > 0 && utils.ListenAddressesOverlap(listenIP, "127.0.0.1") {
-		if socksPort == cfg.APIInbound {
-			return fmt.Errorf("SOCKS port %d conflicts with API inbound (port %d)", socksPort, cfg.APIInbound)
-		}
-		if httpPort == cfg.APIInbound {
-			return fmt.Errorf("HTTP port %d conflicts with API inbound (port %d)", httpPort, cfg.APIInbound)
-		}
-	}
-	if cfg.TestInbound > 0 && utils.ListenAddressesOverlap(listenIP, "127.0.0.1") {
-		if socksPort == cfg.TestInbound {
-			return fmt.Errorf("SOCKS port %d conflicts with Test inbound (port %d)", socksPort, cfg.TestInbound)
-		}
-		if httpPort == cfg.TestInbound {
-			return fmt.Errorf("HTTP port %d conflicts with Test inbound (port %d)", httpPort, cfg.TestInbound)
-		}
-	}
-
-	// 5. Check Web Camouflage Skin Port
-	if cfg.SkinPort > 0 && utils.ListenAddressesOverlap(listenIP, "127.0.0.1") {
-		if socksPort == cfg.SkinPort {
-			return fmt.Errorf("SOCKS port %d conflicts with Web Camouflage Skin service (port %d)", socksPort, cfg.SkinPort)
-		}
-		if httpPort == cfg.SkinPort {
-			return fmt.Errorf("HTTP port %d conflicts with Web Camouflage Skin service (port %d)", httpPort, cfg.SkinPort)
-		}
-	}
-
-	return nil
-}
-
 func runProxySet(cmd *cobra.Command, args []string) error {
 	alias := args[0]
 
@@ -388,140 +290,120 @@ func runProxySet(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("Failed to load staging config.")
 	}
 
+	out := cmd.OutOrStdout()
+	colorEnabled := ui.IsColorEnabled()
+
 	for i, co := range cfg.CustomOutbounds {
-		if co.Alias == alias {
-			socksSpecified := cmd.Flags().Changed("port") || cmd.Flags().Changed("socks-port")
-			socksPort := proxySetSocksPort
-			if !socksSpecified && proxySocksPort != 0 {
-				socksPort = proxySocksPort
-				socksSpecified = true
-			}
+		if co.Alias != alias {
+			continue
+		}
 
-			httpSpecified := cmd.Flags().Changed("http-port")
-			httpPort := proxySetHttpPort
-			if !httpSpecified && proxyHttpPort != 0 {
-				httpPort = proxyHttpPort
-				httpSpecified = true
-			}
+		socksSpecified := cmd.Flags().Changed("port") || cmd.Flags().Changed("socks-port")
+		socksPort := proxySetSocksPort
+		if !socksSpecified && proxySocksPort != 0 {
+			socksPort = proxySocksPort
+			socksSpecified = true
+		}
 
-			listenSpecified := cmd.Flags().Changed("listen")
-			listenIP := proxySetListenIP
-			if !listenSpecified && proxyListenIP != "" && proxyListenIP != "127.0.0.1" {
-				listenIP = proxyListenIP
-				listenSpecified = true
-			}
+		httpSpecified := cmd.Flags().Changed("http-port")
+		httpPort := proxySetHttpPort
+		if !httpSpecified && proxyHttpPort != 0 {
+			httpPort = proxyHttpPort
+			httpSpecified = true
+		}
 
-			// 1. Determine listen address
-			if listenSpecified {
-				if ip := net.ParseIP(listenIP); ip == nil {
-					return fmt.Errorf("Invalid listen IP address: %s", listenIP)
-				}
-			} else {
-				if co.InternalListenAddr != "" {
-					listenIP = co.InternalListenAddr
-				} else {
-					listenIP = "127.0.0.1"
-				}
-			}
+		listenSpecified := cmd.Flags().Changed("listen")
+		listenIP := proxySetListenIP
+		if !listenSpecified && proxyListenIP != "" && proxyListenIP != "127.0.0.1" {
+			listenIP = proxyListenIP
+			listenSpecified = true
+		}
 
-			// 2. Determine SOCKS port
-			socksUpdated := false
-			if socksSpecified {
-				socksUpdated = true
-			} else {
-				if co.InternalProxyPort > 0 {
-					socksPort = co.InternalProxyPort
-				} else {
-					// Allocate free port
-					for {
-						p, _ := xray.GetFreePort()
-						if p > 0 && p < 65535 &&
-							utils.IsPortFreeOn(listenIP, p) && utils.IsUDPPortFreeOn(listenIP, p) &&
-							utils.IsPortFreeOn(listenIP, p+1) &&
-							checkProxyPortConflict(cfg, alias, listenIP, p, p+1) == nil {
-							socksPort = p
-							socksUpdated = true
-							break
-						}
-					}
-				}
+		// Require at least one protocol port unless updating --listen on an already-configured proxy.
+		if !socksSpecified && !httpSpecified {
+			if !listenSpecified || !co.HasLocalProxy() {
+				return fmt.Errorf("Specify at least one protocol port: -p/--socks-port and/or --http-port (e.g. 'xray-proxya proxy set %s -p 10808' or '--http-port 10809').", alias)
 			}
+		}
 
-			// 3. Determine HTTP port
-			if !httpSpecified {
-				if socksUpdated {
-					httpPort = socksPort + 1
-				} else if co.InternalHttpPort > 0 {
-					httpPort = co.InternalHttpPort
-				} else {
-					httpPort = socksPort + 1
-				}
+		// 1. Determine listen address
+		if listenSpecified {
+			if ip := net.ParseIP(listenIP); ip == nil {
+				return fmt.Errorf("Invalid listen IP address: %s", listenIP)
 			}
+		} else {
+			listenIP = co.EffectiveListenAddr()
+		}
 
+		// 2. Determine SOCKS port (never auto-allocate if not requested)
+		if socksSpecified {
 			if socksPort < 1 || socksPort > 65535 {
 				return fmt.Errorf("Invalid SOCKS port: %d (must be between 1 and 65535)", socksPort)
 			}
+		} else {
+			socksPort = co.InternalProxyPort
+		}
+
+		// 3. Determine HTTP port (never derive socks+1 or auto-allocate if not requested)
+		if httpSpecified {
 			if httpPort < 1 || httpPort > 65535 {
 				return fmt.Errorf("Invalid HTTP port: %d (must be between 1 and 65535)", httpPort)
 			}
-
-			if err := checkProxyPortConflict(cfg, alias, listenIP, socksPort, httpPort); err != nil {
-				return fmt.Errorf("Port conflict: %w", err)
-			}
-
-			// Check if ports are already legitimately owned by this relay in active configuration
-			socksOwnedBySelf := false
-			httpOwnedBySelf := false
-			if activeCfg, _ := config.LoadConfig(); activeCfg != nil {
-				for _, aco := range activeCfg.CustomOutbounds {
-					if aco.Alias == alias && aco.InternalProxyPort > 0 {
-						activeSocks := aco.InternalProxyPort
-						activeHttp := aco.InternalHttpPort
-						if activeHttp <= 0 {
-							activeHttp = activeSocks + 1
-						}
-						activeListen := aco.InternalListenAddr
-						if activeListen == "" {
-							activeListen = "127.0.0.1"
-						}
-						if utils.ListenAddressesOverlap(listenIP, activeListen) {
-							if socksPort == activeSocks || socksPort == activeHttp {
-								socksOwnedBySelf = true
-							}
-							if httpPort == activeSocks || httpPort == activeHttp {
-								httpOwnedBySelf = true
-							}
-						}
-						break
-					}
-				}
-			}
-
-			if !socksOwnedBySelf {
-				if !utils.IsPortFreeOn(listenIP, socksPort) || !utils.IsUDPPortFreeOn(listenIP, socksPort) {
-					return fmt.Errorf("SOCKS Port %d is in use on the host.", socksPort)
-				}
-			}
-			if !httpOwnedBySelf {
-				if !utils.IsPortFreeOn(listenIP, httpPort) {
-					return fmt.Errorf("HTTP Port %d is in use on the host.", httpPort)
-				}
-			}
-
-			cfg.CustomOutbounds[i].InternalProxyPort = socksPort
-			cfg.CustomOutbounds[i].InternalHttpPort = httpPort
-			cfg.CustomOutbounds[i].InternalListenAddr = listenIP
-
-			if err := cfg.SaveEx(true); err != nil {
-				return fmt.Errorf("Failed to save staging config: %w", err)
-			}
-			fmt.Printf("✔ Configured local proxy for '%s' in STAGING:\n", alias)
-			fmt.Printf("   SOCKS Port: %d\n", socksPort)
-			fmt.Printf("   HTTP Port:  %d\n", httpPort)
-			fmt.Printf("   Listen IP:  %s\n", listenIP)
-			fmt.Println("→ Run 'apply' to commit changes.")
-			return nil
+		} else {
+			httpPort = co.InternalHttpPort
 		}
+
+		if err := config.CheckProxyPortConflict(cfg, alias, listenIP, socksPort, httpPort); err != nil {
+			return fmt.Errorf("Port conflict: %w", err)
+		}
+
+		// Check if ports are already legitimately owned by this relay in active configuration
+		socksOwnedBySelf := false
+		httpOwnedBySelf := false
+		if activeCfg, _ := config.LoadConfig(); activeCfg != nil {
+			for _, aco := range activeCfg.CustomOutbounds {
+				if aco.Alias == alias && aco.HasLocalProxy() {
+					activeSocks := aco.InternalProxyPort
+					activeHttp := aco.InternalHttpPort
+					activeListen := aco.EffectiveListenAddr()
+					if utils.ListenAddressesOverlap(listenIP, activeListen) {
+						if socksPort > 0 && (socksPort == activeSocks || socksPort == activeHttp) {
+							socksOwnedBySelf = true
+						}
+						if httpPort > 0 && (httpPort == activeSocks || httpPort == activeHttp) {
+							httpOwnedBySelf = true
+						}
+					}
+					break
+				}
+			}
+		}
+
+		if socksPort > 0 && !socksOwnedBySelf {
+			if !utils.IsPortFreeOn(listenIP, socksPort) || !utils.IsUDPPortFreeOn(listenIP, socksPort) {
+				return fmt.Errorf("SOCKS Port %d is in use on the host.", socksPort)
+			}
+		}
+		if httpPort > 0 && !httpOwnedBySelf {
+			if !utils.IsPortFreeOn(listenIP, httpPort) {
+				return fmt.Errorf("HTTP Port %d is in use on the host.", httpPort)
+			}
+		}
+
+		cfg.CustomOutbounds[i].InternalProxyPort = socksPort
+		cfg.CustomOutbounds[i].InternalHttpPort = httpPort
+		cfg.CustomOutbounds[i].InternalListenAddr = listenIP
+
+		if err := cfg.SaveEx(true); err != nil {
+			return fmt.Errorf("Failed to save staging config: %w", err)
+		}
+		fmt.Fprintln(out, ui.Success(fmt.Sprintf("Configured local proxy for '%s' in STAGING:", alias)))
+		fmt.Fprintf(out, "  SOCKS Port : %s\n", formatProxyPort(socksPort, colorEnabled))
+		fmt.Fprintf(out, "  HTTP Port  : %s\n", formatProxyPort(httpPort, colorEnabled))
+		fmt.Fprintf(out, "  Listen IP  : %s\n", listenIP)
+		fmt.Fprintf(out, "  Protocols  : %s\n", formatProxyProtocolStatus(cfg.CustomOutbounds[i].ProxyProtocolStatus(), colorEnabled))
+		fmt.Fprintf(out, "%s Run '%s' to commit changes.\n", ui.Cyan("▸", colorEnabled), ui.Bold("xray-proxya apply", colorEnabled))
+		return nil
 	}
 	return fmt.Errorf("Relay '%s' not found.", alias)
 }
@@ -529,10 +411,13 @@ func runProxySet(cmd *cobra.Command, args []string) error {
 var proxySetCmd = &cobra.Command{
 	Use:   "set <alias>",
 	Short: "Configure local SOCKS/HTTP proxy for a relay in STAGING",
-	Example: `  # Configure SOCKS (10808) and HTTP (10809) for localhost
+	Example: `  # Configure SOCKS-only listener on localhost
   xray-proxya proxy set node-us -p 10808
 
-  # Configure custom SOCKS and HTTP ports with LAN sharing
+  # Configure HTTP-only listener on localhost
+  xray-proxya proxy set node-us --http-port 10809
+
+  # Configure both SOCKS and HTTP ports with LAN sharing
   xray-proxya proxy set node-hk --socks-port 10810 --http-port 10811 --listen 0.0.0.0`,
 	Args:              cobra.ExactArgs(1),
 	ValidArgsFunction: completeRelayAliasesArg,
@@ -545,22 +430,61 @@ func runProxyUnset(cmd *cobra.Command, args []string) error {
 	if err != nil || cfg == nil {
 		return fmt.Errorf("Failed to load staging config.")
 	}
+
+	out := cmd.OutOrStdout()
+	colorEnabled := ui.IsColorEnabled()
+
+	unsetSocks := proxyUnsetSocks
+	unsetHttp := proxyUnsetHttp
+	if !unsetSocks && !unsetHttp {
+		unsetSocks = true
+		unsetHttp = true
+	}
+
 	for i, co := range cfg.CustomOutbounds {
-		if co.Alias == alias {
-			if co.InternalProxyPort <= 0 {
-				fmt.Printf("ℹ Local proxy for '%s' was not configured.\n", alias)
-				return nil
-			}
-			cfg.CustomOutbounds[i].InternalProxyPort = 0
-			cfg.CustomOutbounds[i].InternalHttpPort = 0
-			cfg.CustomOutbounds[i].InternalListenAddr = ""
-			if err := cfg.SaveEx(true); err != nil {
-				return fmt.Errorf("Failed to save staging config: %w", err)
-			}
-			fmt.Printf("✔ Disabled local proxy for '%s' in STAGING.\n", alias)
-			fmt.Println("→ Run 'apply' to commit changes.")
+		if co.Alias != alias {
+			continue
+		}
+		if !co.HasLocalProxy() {
+			fmt.Fprintln(out, ui.Notice(fmt.Sprintf("Local proxy for '%s' was not configured.", alias)))
 			return nil
 		}
+		if unsetSocks && !unsetHttp && !co.HasSocksProxy() {
+			fmt.Fprintln(out, ui.Notice(fmt.Sprintf("SOCKS5 proxy for '%s' was not configured.", alias)))
+			return nil
+		}
+		if unsetHttp && !unsetSocks && !co.HasHttpProxy() {
+			fmt.Fprintln(out, ui.Notice(fmt.Sprintf("HTTP proxy for '%s' was not configured.", alias)))
+			return nil
+		}
+
+		if unsetSocks {
+			cfg.CustomOutbounds[i].InternalProxyPort = 0
+		}
+		if unsetHttp {
+			cfg.CustomOutbounds[i].InternalHttpPort = 0
+		}
+		if !cfg.CustomOutbounds[i].HasLocalProxy() {
+			cfg.CustomOutbounds[i].InternalListenAddr = ""
+		}
+
+		if err := cfg.SaveEx(true); err != nil {
+			return fmt.Errorf("Failed to save staging config: %w", err)
+		}
+
+		updated := cfg.CustomOutbounds[i]
+		switch {
+		case !updated.HasLocalProxy():
+			fmt.Fprintln(out, ui.Success(fmt.Sprintf("Disabled local proxy for '%s' in STAGING.", alias)))
+		case unsetSocks && updated.HasHttpProxy():
+			fmt.Fprintln(out, ui.Success(fmt.Sprintf("Disabled SOCKS5 proxy for '%s' in STAGING (HTTP remains on %s).",
+				alias, net.JoinHostPort(updated.EffectiveListenAddr(), strconv.Itoa(updated.InternalHttpPort)))))
+		case unsetHttp && updated.HasSocksProxy():
+			fmt.Fprintln(out, ui.Success(fmt.Sprintf("Disabled HTTP proxy for '%s' in STAGING (SOCKS5 remains on %s).",
+				alias, net.JoinHostPort(updated.EffectiveListenAddr(), strconv.Itoa(updated.InternalProxyPort)))))
+		}
+		fmt.Fprintf(out, "%s Run '%s' to commit changes.\n", ui.Cyan("▸", colorEnabled), ui.Bold("xray-proxya apply", colorEnabled))
+		return nil
 	}
 	return fmt.Errorf("Relay '%s' not found.", alias)
 }
@@ -568,9 +492,15 @@ func runProxyUnset(cmd *cobra.Command, args []string) error {
 var proxyUnsetCmd = &cobra.Command{
 	Use:   "unset <alias>",
 	Short: "Disable local SOCKS/HTTP proxy for a relay in STAGING",
-	Example: `  # Disable local proxy for a relay in STAGING
+	Example: `  # Disable all local proxy listeners for a relay
   xray-proxya proxy unset node-us
-  xray-proxya apply`,
+  xray-proxya apply
+
+  # Disable only the HTTP listener while keeping SOCKS5 active
+  xray-proxya proxy unset node-us --http
+
+  # Disable only the SOCKS5 listener while keeping HTTP active
+  xray-proxya proxy unset node-us --socks`,
 	Args:              cobra.ExactArgs(1),
 	ValidArgsFunction: completeConfiguredProxyAliasesArg,
 	RunE:              runProxyUnset,
@@ -587,9 +517,9 @@ func runProxyRun(cmd *cobra.Command, args []string) error {
 	}
 
 	var targetCO *config.CustomOutbound
-	for _, co := range cfg.CustomOutbounds {
-		if co.Alias == alias {
-			targetCO = &co
+	for i := range cfg.CustomOutbounds {
+		if cfg.CustomOutbounds[i].Alias == alias {
+			targetCO = &cfg.CustomOutbounds[i]
 			break
 		}
 	}
@@ -601,65 +531,53 @@ func runProxyRun(cmd *cobra.Command, args []string) error {
 	httpSpecified := cmd.Flags().Changed("http-port") || proxyRunHttpPort != 0
 	listenSpecified := cmd.Flags().Changed("listen") || proxyRunListenIP != ""
 
-	socksPort := proxyRunSocksPort
-	httpPort := proxyRunHttpPort
+	socksPort := 0
+	httpPort := 0
 	listenIP := proxyRunListenIP
 
 	// Listen IP
 	if !listenSpecified {
-		if targetCO.InternalListenAddr != "" {
-			listenIP = targetCO.InternalListenAddr
-		} else {
-			listenIP = "127.0.0.1"
-		}
+		listenIP = targetCO.EffectiveListenAddr()
 	}
 	if ip := net.ParseIP(listenIP); ip == nil {
 		return fmt.Errorf("Invalid listen IP address: %s", listenIP)
 	}
 
-	// SOCKS port
-	if !socksSpecified {
-		if targetCO.InternalProxyPort > 0 {
-			socksPort = targetCO.InternalProxyPort
-		} else {
-			for {
-				p, _ := xray.GetFreePort()
-				if p > 0 && p < 65535 &&
-					utils.IsPortFreeOn(listenIP, p) && utils.IsUDPPortFreeOn(listenIP, p) &&
-					utils.IsPortFreeOn(listenIP, p+1) {
-					socksPort = p
-					break
-				}
+	// Determine protocol ports: run only explicitly requested protocol(s), or fall back
+	// to the relay's configured protocol(s) when neither port flag is supplied.
+	if socksSpecified || httpSpecified {
+		if socksSpecified {
+			socksPort = proxyRunSocksPort
+			if socksPort < 1 || socksPort > 65535 {
+				return fmt.Errorf("Invalid SOCKS port: %d (must be between 1 and 65535)", socksPort)
 			}
 		}
-	}
-
-	// HTTP port: if socks is explicitly set and http is not, link http = socks + 1
-	if httpSpecified {
-		// Use explicitly specified httpPort
-	} else if socksSpecified {
-		httpPort = socksPort + 1
-	} else if targetCO.InternalHttpPort > 0 {
+		if httpSpecified {
+			httpPort = proxyRunHttpPort
+			if httpPort < 1 || httpPort > 65535 {
+				return fmt.Errorf("Invalid HTTP port: %d (must be between 1 and 65535)", httpPort)
+			}
+		}
+	} else if targetCO.HasLocalProxy() {
+		socksPort = targetCO.InternalProxyPort
 		httpPort = targetCO.InternalHttpPort
 	} else {
-		httpPort = socksPort + 1
+		return fmt.Errorf("Specify at least one protocol port: -p/--socks-port and/or --http-port (e.g. 'xray-proxya proxy run %s -p 20808' or '--http-port 20809').", alias)
 	}
 
-	if socksPort < 1 || socksPort > 65535 {
-		return fmt.Errorf("Invalid SOCKS port: %d (must be between 1 and 65535)", socksPort)
-	}
-	if httpPort < 1 || httpPort > 65535 {
-		return fmt.Errorf("Invalid HTTP port: %d (must be between 1 and 65535)", httpPort)
-	}
-	if socksPort == httpPort {
+	if socksPort > 0 && httpPort > 0 && socksPort == httpPort {
 		return fmt.Errorf("SOCKS port and HTTP port cannot be the same (%d).", socksPort)
 	}
 
-	if !utils.IsPortFreeOn(listenIP, socksPort) || !utils.IsUDPPortFreeOn(listenIP, socksPort) {
-		return fmt.Errorf("SOCKS Port %d is in use on the host.", socksPort)
+	if socksPort > 0 {
+		if !utils.IsPortFreeOn(listenIP, socksPort) || !utils.IsUDPPortFreeOn(listenIP, socksPort) {
+			return fmt.Errorf("SOCKS Port %d is in use on the host.", socksPort)
+		}
 	}
-	if !utils.IsPortFreeOn(listenIP, httpPort) {
-		return fmt.Errorf("HTTP Port %d is in use on the host.", httpPort)
+	if httpPort > 0 {
+		if !utils.IsPortFreeOn(listenIP, httpPort) {
+			return fmt.Errorf("HTTP Port %d is in use on the host.", httpPort)
+		}
 	}
 
 	// Setup a temporary configuration copy with only our target node and configured proxy ports
@@ -695,54 +613,73 @@ func runProxyRun(cmd *cobra.Command, args []string) error {
 	}
 	defer cleanup()
 
-	// Wait for SOCKS listener to become ready
-	dialAddr := net.JoinHostPort(listenIP, strconv.Itoa(socksPort))
-	if utils.IsWildcardIP(listenIP) {
-		dialAddr = net.JoinHostPort("127.0.0.1", strconv.Itoa(socksPort))
+	// Wait for all enabled listeners to become ready
+	type waitListener struct {
+		label string
+		port  int
+	}
+	var listeners []waitListener
+	if socksPort > 0 {
+		listeners = append(listeners, waitListener{label: "SOCKS", port: socksPort})
+	}
+	if httpPort > 0 {
+		listeners = append(listeners, waitListener{label: "HTTP", port: httpPort})
 	}
 
+	probeHost := normalizeProbeListenIP(listenIP)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	if err := utils.WaitForTCPPort(ctx, dialAddr, 5*time.Second); err != nil {
-		if cmdProc.Process != nil {
-			if sigErr := cmdProc.Process.Signal(syscall.Signal(0)); sigErr != nil {
-				out := strings.TrimSpace(stderrBuf.String())
-				if out != "" {
-					return fmt.Errorf("Temporary Xray instance exited prematurely: %s", out)
+	for _, lis := range listeners {
+		dialAddr := net.JoinHostPort(probeHost, strconv.Itoa(lis.port))
+		if err := utils.WaitForTCPPort(ctx, dialAddr, 5*time.Second); err != nil {
+			if cmdProc.Process != nil {
+				if sigErr := cmdProc.Process.Signal(syscall.Signal(0)); sigErr != nil {
+					outStr := strings.TrimSpace(stderrBuf.String())
+					if outStr != "" {
+						return fmt.Errorf("Temporary Xray instance exited prematurely: %s", outStr)
+					}
+					return fmt.Errorf("Temporary Xray instance exited prematurely: %w", sigErr)
 				}
-				return fmt.Errorf("Temporary Xray instance exited prematurely: %w", sigErr)
 			}
+			outStr := strings.TrimSpace(stderrBuf.String())
+			if outStr != "" {
+				return fmt.Errorf("%s listener %s not ready: %v (xray stderr: %s)", lis.label, dialAddr, err, outStr)
+			}
+			return fmt.Errorf("%s listener %s not ready: %w", lis.label, dialAddr, err)
 		}
-		out := strings.TrimSpace(stderrBuf.String())
-		if out != "" {
-			return fmt.Errorf("SOCKS listener %s not ready: %v (xray stderr: %s)", dialAddr, err, out)
-		}
-		return fmt.Errorf("SOCKS listener %s not ready: %w", dialAddr, err)
 	}
 
-	fmt.Printf("✔ Temporary SOCKS/HTTP proxy started successfully!\n")
-	fmt.Printf("   👉 SOCKS5: %s:%d\n", listenIP, socksPort)
-	fmt.Printf("   👉 HTTP:   %s:%d\n", listenIP, httpPort)
-	fmt.Printf("   Target:    %s (%s)\n", alias, outboundRemoteSummary(coCopy))
-	fmt.Println("\nPress Ctrl+C to terminate...")
+	out := cmd.OutOrStdout()
+	fmt.Fprintln(out, ui.Success("Temporary local proxy started:"))
+	if socksPort > 0 {
+		fmt.Fprintf(out, "  SOCKS5 : %s\n", net.JoinHostPort(listenIP, strconv.Itoa(socksPort)))
+	}
+	if httpPort > 0 {
+		fmt.Fprintf(out, "  HTTP   : %s\n", net.JoinHostPort(listenIP, strconv.Itoa(httpPort)))
+	}
+	fmt.Fprintf(out, "  Target : %s (%s)\n", alias, outboundRemoteSummary(coCopy))
+	fmt.Fprintln(out, "\nPress Ctrl+C to terminate...")
 
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
 	<-sigChan
 
-	fmt.Println("\nStopping proxy...")
+	fmt.Fprintln(out, "\nStopping proxy...")
 	return nil
 }
 
 var proxyRunCmd = &cobra.Command{
 	Use:   "run <alias>",
 	Short: "Run a temporary standalone local SOCKS/HTTP proxy for a relay",
-	Example: `  # Run temporary proxy in foreground
+	Example: `  # Run temporary SOCKS-only proxy in foreground
   xray-proxya proxy run node-us -p 20808
 
-  # Run temporary proxy with LAN sharing
-  xray-proxya proxy run node-us -p 20808 -l 0.0.0.0`,
+  # Run temporary HTTP-only proxy in foreground
+  xray-proxya proxy run node-us --http-port 20809
+
+  # Run temporary dual-protocol proxy with LAN sharing
+  xray-proxya proxy run node-us -p 20808 --http-port 20809 -l 0.0.0.0`,
 	Args:              cobra.ExactArgs(1),
 	ValidArgsFunction: completeRelayAliasesArg,
 	RunE:              runProxyRun,
@@ -811,9 +748,9 @@ func runProxyTest(cmd *cobra.Command, args []string) error {
 	}
 
 	var targetCO *config.CustomOutbound
-	for _, co := range cfg.CustomOutbounds {
-		if co.Alias == alias {
-			targetCO = &co
+	for i := range cfg.CustomOutbounds {
+		if cfg.CustomOutbounds[i].Alias == alias {
+			targetCO = &cfg.CustomOutbounds[i]
 			break
 		}
 	}
@@ -821,8 +758,8 @@ func runProxyTest(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("Relay '%s' not found.", alias)
 	}
 
-	if targetCO.InternalProxyPort <= 0 {
-		return fmt.Errorf("Local proxy is not configured for '%s'. Configure it first with 'xray-proxya proxy set %s'.", alias, alias)
+	if !targetCO.HasLocalProxy() {
+		return fmt.Errorf("Local proxy is not configured for '%s'. Configure it first with 'xray-proxya proxy set %s -p <socks_port>' or '--http-port <http_port>'.", alias, alias)
 	}
 
 	var activeCfg *config.UserConfig
@@ -832,67 +769,65 @@ func runProxyTest(cmd *cobra.Command, args []string) error {
 		activeCfg = cfg
 	}
 	applied := isProxyApplied(*targetCO, activeCfg)
-
-	socksPort := targetCO.InternalProxyPort
-	httpPort := targetCO.InternalHttpPort
-	if httpPort <= 0 {
-		httpPort = socksPort + 1
-	}
+	out := cmd.OutOrStdout()
 
 	probeListenIP := normalizeProbeListenIP(targetCO.InternalListenAddr)
-	socksAddr := net.JoinHostPort(probeListenIP, strconv.Itoa(socksPort))
-	httpAddr := net.JoinHostPort(probeListenIP, strconv.Itoa(httpPort))
 
-	dialer, err := utils.NewSOCKS5Dialer(socksAddr)
-	if err != nil {
-		if !applied {
-			fmt.Printf("ℹ Hint: Local proxy for '%s' is in STAGING but not yet active. Run 'xray-proxya apply' to start it.\n", alias)
+	if targetCO.HasSocksProxy() {
+		socksAddr := net.JoinHostPort(probeListenIP, strconv.Itoa(targetCO.InternalProxyPort))
+		dialer, err := utils.NewSOCKS5Dialer(socksAddr)
+		if err != nil {
+			if !applied {
+				fmt.Fprintf(out, "ℹ Hint: Local proxy for '%s' is in STAGING but not yet active. Run 'xray-proxya apply' to start it.\n", alias)
+			}
+			return fmt.Errorf("Failed to create SOCKS dialer: %w", err)
 		}
-		return fmt.Errorf("Failed to create SOCKS dialer: %w", err)
-	}
 
-	fmt.Printf("→ Testing local SOCKS5 proxy at %s...\n", socksAddr)
+		fmt.Fprintf(out, "→ Testing local SOCKS5 proxy at %s...\n", socksAddr)
 
-	socksTargets := []string{"8.8.8.8:53", "1.1.1.1:53", "9.9.9.9:53"}
-	var lastTCPErr error
-	tcpOK := false
-	for _, target := range socksTargets {
-		conn, err := dialer.Dial("tcp", target)
+		socksTargets := []string{"8.8.8.8:53", "1.1.1.1:53", "9.9.9.9:53"}
+		var lastTCPErr error
+		tcpOK := false
+		for _, target := range socksTargets {
+			conn, err := dialer.Dial("tcp", target)
+			if err == nil {
+				conn.Close()
+				tcpOK = true
+				break
+			}
+			lastTCPErr = err
+		}
+		if !tcpOK {
+			if !applied {
+				fmt.Fprintf(out, "ℹ Hint: Local proxy for '%s' is in STAGING but not yet active. Run 'xray-proxya apply' to start it.\n", alias)
+			}
+			return fmt.Errorf("TCP test failed: %w", lastTCPErr)
+		}
+		fmt.Fprintln(out, ui.Success("SOCKS5 TCP connectivity OK."))
+
+		// Test UDP query/ping if supported
+		duration, err := xray.TestUDP(socksAddr, "user-"+alias, "test")
 		if err == nil {
-			conn.Close()
-			tcpOK = true
-			break
+			fmt.Fprintln(out, ui.Success(fmt.Sprintf("SOCKS5 UDP connectivity OK (%dms).", duration.Milliseconds())))
+		} else {
+			fmt.Fprintln(out, ui.Warning(fmt.Sprintf("SOCKS5 UDP test failed: %v", err)))
 		}
-		lastTCPErr = err
-	}
-	if !tcpOK {
-		if !applied {
-			fmt.Printf("ℹ Hint: Local proxy for '%s' is in STAGING but not yet active. Run 'xray-proxya apply' to start it.\n", alias)
-		}
-		return fmt.Errorf("TCP test failed: %w", lastTCPErr)
-	}
-	fmt.Println("✔ SOCKS5 TCP connectivity OK.")
-
-	// Test UDP query/ping if supported
-	duration, err := xray.TestUDP(socksAddr, "user-"+alias, "test")
-	if err == nil {
-		fmt.Printf("✔ SOCKS5 UDP connectivity OK (%dms).\n", duration.Milliseconds())
-	} else {
-		fmt.Printf("▲ SOCKS5 UDP test failed: %v\n", err)
 	}
 
-	// Test HTTP proxy
-	fmt.Printf("→ Testing local HTTP proxy at %s...\n", httpAddr)
-	if err := testHTTPProxy(httpAddr); err != nil {
-		if !applied {
-			fmt.Printf("ℹ Hint: Local proxy for '%s' is in STAGING but not yet active. Run 'xray-proxya apply' to start it.\n", alias)
+	if targetCO.HasHttpProxy() {
+		httpAddr := net.JoinHostPort(probeListenIP, strconv.Itoa(targetCO.InternalHttpPort))
+		fmt.Fprintf(out, "→ Testing local HTTP proxy at %s...\n", httpAddr)
+		if err := testHTTPProxy(httpAddr); err != nil {
+			if !applied {
+				fmt.Fprintf(out, "ℹ Hint: Local proxy for '%s' is in STAGING but not yet active. Run 'xray-proxya apply' to start it.\n", alias)
+			}
+			return fmt.Errorf("HTTP proxy test failed: %w", err)
 		}
-		return fmt.Errorf("HTTP proxy test failed: %w", err)
+		fmt.Fprintln(out, ui.Success("HTTP proxy connectivity OK."))
 	}
-	fmt.Println("✔ HTTP proxy connectivity OK.")
 
 	if proxyTestProbe {
-		fmt.Printf("\nProbing outbound IP via local proxy...\n")
+		fmt.Fprintln(out, "\nProbing outbound IP via local proxy...")
 		runProxyProbeTarget(alias, *targetCO)
 	}
 
@@ -913,12 +848,8 @@ func completeConfiguredProxyAliasesArg(cmd *cobra.Command, args []string, toComp
 
 	var results []string
 	for _, co := range cfg.CustomOutbounds {
-		if co.InternalProxyPort > 0 {
-			httpPort := co.InternalHttpPort
-			if httpPort <= 0 {
-				httpPort = co.InternalProxyPort + 1
-			}
-			desc := fmt.Sprintf("%s\tsocks:%d http:%d", co.Alias, co.InternalProxyPort, httpPort)
+		if co.HasLocalProxy() {
+			desc := fmt.Sprintf("%s\t%s", co.Alias, formatInternalProxySummary(co))
 			results = append(results, desc)
 		}
 	}
@@ -928,8 +859,8 @@ func completeConfiguredProxyAliasesArg(cmd *cobra.Command, args []string, toComp
 var proxyTestProbe bool
 
 var proxyTestCmd = &cobra.Command{
-	Use:               "test <alias>",
-	Short:             "Test connectivity of a configured local proxy",
+	Use:   "test <alias>",
+	Short: "Test connectivity of a configured local proxy",
 	Example: `  # Test connectivity of configured local proxy
   xray-proxya proxy test node-us
 
@@ -942,19 +873,24 @@ var proxyTestCmd = &cobra.Command{
 
 func resolveProxyTargets(co config.CustomOutbound) (string, string) {
 	listenHost := normalizeProbeListenIP(co.InternalListenAddr)
-	httpPort := co.InternalHttpPort
-	if httpPort <= 0 {
-		httpPort = co.InternalProxyPort + 1
+	var socksTarget, httpTarget string
+	if co.HasSocksProxy() {
+		socksTarget = net.JoinHostPort(listenHost, strconv.Itoa(co.InternalProxyPort))
 	}
-	socksTarget := net.JoinHostPort(listenHost, strconv.Itoa(co.InternalProxyPort))
-	httpTarget := net.JoinHostPort(listenHost, strconv.Itoa(httpPort))
+	if co.HasHttpProxy() {
+		httpTarget = net.JoinHostPort(listenHost, strconv.Itoa(co.InternalHttpPort))
+	}
 	return socksTarget, httpTarget
 }
 
 func runProxyProbeTarget(alias string, co config.CustomOutbound) {
 	socksTarget, httpTarget := resolveProxyTargets(co)
-	printProxyProbe(alias, "SOCKS", probeBoundProxy("socks5h://"+socksTarget))
-	printProxyProbe(alias, "HTTP", probeBoundProxy("http://"+httpTarget))
+	if socksTarget != "" {
+		printProxyProbe(alias, "SOCKS", probeBoundProxy("socks5h://"+socksTarget))
+	}
+	if httpTarget != "" {
+		printProxyProbe(alias, "HTTP", probeBoundProxy("http://"+httpTarget))
+	}
 }
 
 func runProxyProbe(cmd *cobra.Command, args []string) error {
@@ -965,9 +901,9 @@ func runProxyProbe(cmd *cobra.Command, args []string) error {
 	}
 
 	var targetCO *config.CustomOutbound
-	for _, co := range cfg.CustomOutbounds {
-		if co.Alias == alias {
-			targetCO = &co
+	for i := range cfg.CustomOutbounds {
+		if cfg.CustomOutbounds[i].Alias == alias {
+			targetCO = &cfg.CustomOutbounds[i]
 			break
 		}
 	}
@@ -975,8 +911,8 @@ func runProxyProbe(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("Relay '%s' not found.", alias)
 	}
 
-	if targetCO.InternalProxyPort <= 0 {
-		return fmt.Errorf("Local proxy is not configured for '%s'. Configure it first with 'xray-proxya proxy set %s'.", alias, alias)
+	if !targetCO.HasLocalProxy() {
+		return fmt.Errorf("Local proxy is not configured for '%s'. Configure it first with 'xray-proxya proxy set %s -p <socks_port>' or '--http-port <http_port>'.", alias, alias)
 	}
 
 	runProxyProbeTarget(alias, *targetCO)
@@ -984,8 +920,8 @@ func runProxyProbe(cmd *cobra.Command, args []string) error {
 }
 
 var proxyProbeCmd = &cobra.Command{
-	Use:               "probe <alias>",
-	Short:             "Probe outbound public IP addresses via configured local proxy",
+	Use:   "probe <alias>",
+	Short: "Probe outbound public IP addresses via configured local proxy",
 	Example: `  # Probe outbound IPv4/IPv6 via configured local proxy
   xray-proxya proxy probe node-us`,
 	Args:              cobra.ExactArgs(1),
@@ -996,8 +932,9 @@ var proxyProbeCmd = &cobra.Command{
 var proxyEnvUnset bool
 
 func runProxyEnv(cmd *cobra.Command, args []string) error {
+	out := cmd.OutOrStdout()
 	if proxyEnvUnset {
-		fmt.Println("unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY")
+		fmt.Fprintln(out, "unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY")
 		return nil
 	}
 
@@ -1012,9 +949,9 @@ func runProxyEnv(cmd *cobra.Command, args []string) error {
 	}
 
 	var targetCO *config.CustomOutbound
-	for _, co := range cfg.CustomOutbounds {
-		if co.Alias == alias {
-			targetCO = &co
+	for i := range cfg.CustomOutbounds {
+		if cfg.CustomOutbounds[i].Alias == alias {
+			targetCO = &cfg.CustomOutbounds[i]
 			break
 		}
 	}
@@ -1022,8 +959,8 @@ func runProxyEnv(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("Relay '%s' not found.", alias)
 	}
 
-	if targetCO.InternalProxyPort <= 0 {
-		return fmt.Errorf("Local proxy is not configured for '%s'. Configure it first with 'xray-proxya proxy set %s'.", alias, alias)
+	if !targetCO.HasLocalProxy() {
+		return fmt.Errorf("Local proxy is not configured for '%s'. Configure it first with 'xray-proxya proxy set %s -p <socks_port>' or '--http-port <http_port>'.", alias, alias)
 	}
 
 	listenIP := normalizeProbeListenIP(targetCO.InternalListenAddr)
@@ -1031,28 +968,25 @@ func runProxyEnv(cmd *cobra.Command, args []string) error {
 		listenIP = "[" + listenIP + "]"
 	}
 
-	socksPort := targetCO.InternalProxyPort
-	httpPort := targetCO.InternalHttpPort
-	if httpPort <= 0 {
-		httpPort = socksPort + 1
+	if targetCO.HasHttpProxy() {
+		httpURL := fmt.Sprintf("http://%s:%d", listenIP, targetCO.InternalHttpPort)
+		fmt.Fprintf(out, "export http_proxy=%q\n", httpURL)
+		fmt.Fprintf(out, "export https_proxy=%q\n", httpURL)
+		fmt.Fprintf(out, "export HTTP_PROXY=%q\n", httpURL)
+		fmt.Fprintf(out, "export HTTPS_PROXY=%q\n", httpURL)
 	}
-
-	httpURL := fmt.Sprintf("http://%s:%d", listenIP, httpPort)
-	socksURL := fmt.Sprintf("socks5h://%s:%d", listenIP, socksPort)
-
-	fmt.Printf("export http_proxy=%q\n", httpURL)
-	fmt.Printf("export https_proxy=%q\n", httpURL)
-	fmt.Printf("export all_proxy=%q\n", socksURL)
-	fmt.Printf("export HTTP_PROXY=%q\n", httpURL)
-	fmt.Printf("export HTTPS_PROXY=%q\n", httpURL)
-	fmt.Printf("export ALL_PROXY=%q\n", socksURL)
+	if targetCO.HasSocksProxy() {
+		socksURL := fmt.Sprintf("socks5h://%s:%d", listenIP, targetCO.InternalProxyPort)
+		fmt.Fprintf(out, "export all_proxy=%q\n", socksURL)
+		fmt.Fprintf(out, "export ALL_PROXY=%q\n", socksURL)
+	}
 	return nil
 }
 
 var proxyEnvCmd = &cobra.Command{
 	Use:   "env [alias]",
 	Short: "Output shell export commands for local HTTP/SOCKS proxy",
-	Long:  "Generate shell export/unset statements for http_proxy, https_proxy, and all_proxy. Can be used with 'eval $(xray-proxya proxy env <alias>)'.",
+	Long:  "Generate shell export/unset statements for configured local proxy protocols (http_proxy/https_proxy for HTTP, all_proxy for SOCKS5). Can be used with 'eval $(xray-proxya proxy env <alias>)'.",
 	Example: `  # Set proxy environment variables in current shell
   eval $(xray-proxya proxy env node-us)
 
@@ -1067,15 +1001,18 @@ func init() {
 	proxyListCmd.Flags().BoolVar(&proxyListJSON, "json", false, "Output local proxies in JSON format")
 	proxyListCmd.Flags().BoolVarP(&proxyListAll, "all", "a", false, "List all relays including those without local proxy")
 
-	proxySetCmd.Flags().IntVarP(&proxySetSocksPort, "port", "p", 0, "Base port (SOCKS port, HTTP port will be SOCKS+1)")
-	proxySetCmd.Flags().IntVar(&proxySetSocksPort, "socks-port", 0, "Specific SOCKS port")
-	proxySetCmd.Flags().IntVar(&proxySetHttpPort, "http-port", 0, "Specific HTTP port")
+	proxySetCmd.Flags().IntVarP(&proxySetSocksPort, "port", "p", 0, "SOCKS5 proxy port (alias for --socks-port)")
+	proxySetCmd.Flags().IntVar(&proxySetSocksPort, "socks-port", 0, "SOCKS5 proxy port")
+	proxySetCmd.Flags().IntVar(&proxySetHttpPort, "http-port", 0, "HTTP proxy port")
 	proxySetCmd.Flags().StringVarP(&proxySetListenIP, "listen", "l", "127.0.0.1", "IP address to listen on")
 	proxySetCmd.RegisterFlagCompletionFunc("listen", completeIPListenAddresses)
 
-	proxyRunCmd.Flags().IntVarP(&proxyRunSocksPort, "port", "p", 0, "Base port (SOCKS port, HTTP port will be SOCKS+1)")
-	proxyRunCmd.Flags().IntVar(&proxyRunSocksPort, "socks-port", 0, "Specific SOCKS port")
-	proxyRunCmd.Flags().IntVar(&proxyRunHttpPort, "http-port", 0, "Specific HTTP port")
+	proxyUnsetCmd.Flags().BoolVar(&proxyUnsetSocks, "socks", false, "Disable only the SOCKS5 proxy listener")
+	proxyUnsetCmd.Flags().BoolVar(&proxyUnsetHttp, "http", false, "Disable only the HTTP proxy listener")
+
+	proxyRunCmd.Flags().IntVarP(&proxyRunSocksPort, "port", "p", 0, "SOCKS5 proxy port (alias for --socks-port)")
+	proxyRunCmd.Flags().IntVar(&proxyRunSocksPort, "socks-port", 0, "SOCKS5 proxy port")
+	proxyRunCmd.Flags().IntVar(&proxyRunHttpPort, "http-port", 0, "HTTP proxy port")
 	proxyRunCmd.Flags().StringVarP(&proxyRunListenIP, "listen", "l", "", "IP address to listen on")
 	proxyRunCmd.RegisterFlagCompletionFunc("listen", completeIPListenAddresses)
 

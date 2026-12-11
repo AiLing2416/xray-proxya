@@ -207,14 +207,7 @@ func runListOutbound(cmd *cobra.Command, args []string) error {
 	if relayListJSON {
 		items := make([]RelayListItemJSON, 0, len(cfg.CustomOutbounds))
 		for i, co := range cfg.CustomOutbounds {
-			internal := "-"
-			if co.InternalProxyPort > 0 {
-				httpPort := co.InternalHttpPort
-				if httpPort <= 0 {
-					httpPort = co.InternalProxyPort + 1
-				}
-				internal = fmt.Sprintf("socks:%d http:%d", co.InternalProxyPort, httpPort)
-			}
+			internal := formatInternalProxySummary(co)
 			strategy := co.DNSStrategy
 			if strategy == "" {
 				strategy = "default"
@@ -256,14 +249,7 @@ func runListOutbound(cmd *cobra.Command, args []string) error {
 		} else {
 			status = ui.Gray("OFF", colorEnabled)
 		}
-		internal := "-"
-		if co.InternalProxyPort > 0 {
-			httpPort := co.InternalHttpPort
-			if httpPort <= 0 {
-				httpPort = co.InternalProxyPort + 1
-			}
-			internal = fmt.Sprintf("socks:%d http:%d", co.InternalProxyPort, httpPort)
-		}
+		internal := formatInternalProxySummary(co)
 		strategy := co.DNSStrategy
 		if strategy == "" {
 			strategy = "default"
@@ -738,8 +724,8 @@ var probeLocalOutboundCmd = &cobra.Command{
 			if co.Alias != alias {
 				continue
 			}
-			if co.InternalProxyPort <= 0 {
-				return fmt.Errorf("Relay '%s' has no bound local proxy. Use 'proxy set %s'.", alias, alias)
+			if !co.HasLocalProxy() {
+				return fmt.Errorf("Relay '%s' has no bound local proxy. Use 'xray-proxya proxy set %s -p <socks_port>' or '--http-port <http_port>'.", alias, alias)
 			}
 			runProxyProbeTarget(alias, co)
 			return nil
@@ -1029,7 +1015,7 @@ func probeBoundProxy(proxyURL string) map[string]string {
 }
 
 func printProxyProbe(alias, proto string, results map[string]string) {
-	fmt.Printf("[%s/%s] -> IPv4: %s | IPv6: %s\n", alias, proto, results["IPv4"], results["IPv6"])
+	fmt.Printf("[%s/%s] → IPv4: %s │ IPv6: %s\n", alias, proto, results["IPv4"], results["IPv6"])
 }
 
 func choosePrimaryIP(v4, v6 string) string {
