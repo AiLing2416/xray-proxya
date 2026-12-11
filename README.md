@@ -20,6 +20,9 @@ Xray-Proxya is a Go-based manager for two primary roles: deploying proxy servers
   - Multi-LAN support, guest zone isolation (`isolate=true`), semantic aliases (devices, groups, zones), and declarative port forwarding.
   - Built-in DNS resolver with takeover modes (`dns_mode`: `intercept`, `local`, `off`), `bootstrap_dns` pre-proxy resolution, static A/AAAA records & internal `hosts` mappings, and client-traversed proxy relay routing.
   - Destination-domain routing (`gateway domain` / `domain <pattern> -> <target>`) using `routeOnly` payload sniffing without FakeIP or GeoSite databases.
+  - Per-protocol TCP/UDP split routing (`set tcp_relay`/`udp_relay` and rule-level `tcp=`/`udp=`) and QUIC policy control (`set quic` / `quic=`).
+  - Passive failover (`set failover passive`) with zero background probes in normal operation, confirmation probing (3 failures in 15s), `RoutingService` hot-switching, and traffic-gated exponential backoff recovery.
+  - Graceful TProxy handover (`set reload_drain`) with A/B port slot draining (`apply --hard` to force hard restart).
   - Bidirectional SSH safety: prevents interception of inbound SSH listeners while permitting gateway outbound SSH connections, with interactive lockout protection.
   - Optional geographical country bypass ([Gateway Guide](WIKI/gateway_en.md)).
 - **Relay Testing & Diagnostics**:
@@ -34,7 +37,7 @@ Xray-Proxya is a Go-based manager for two primary roles: deploying proxy servers
   - PathLink loopback ICMP diagnostics through upstream relays ([PathLink Guide](WIKI/pathlink_en.md)).
   - Temporary runtime kernel parameter tuning without modifying `/etc/sysctl.conf`, including intelligent 3-stage auto-diagnosis (`tune auto`) and pure relay/gateway line-tuning mode (`tune auto -r`).
   - SELinux security module support for Fedora Server ([SELinux Guide](WIKI/selinux-en.md)).
-  - Managed systemd unit lifecycles and interactive full-screen TUI dashboard (`tui`).
+  - Managed **Systemd, OpenRC, and Procd** service lifecycles and interactive full-screen TUI dashboard (`tui`), including the `RELAYS` tab `Enter` menu for configuring Local Proxy (all roles) and PathLink (Gateway role, root-only).
 
 ## Installation
 
@@ -120,6 +123,11 @@ xray-proxya diff
 # Run adaptive bandwidth test with live waveform chart
 xray-proxya relay speed upstream --auto --chart
 
+# Configure independent single-protocol SOCKS5 or HTTP local proxy listeners
+xray-proxya proxy set my-proxy -p 10808
+xray-proxya proxy set my-proxy --http-port 10809
+xray-proxya proxy unset my-proxy --http
+
 # Query egress IP of a local proxy instance
 xray-proxya proxy probe my-proxy
 
@@ -149,20 +157,20 @@ xray-proxya purge -i config,core,service --dry-run
 
 ## CLI Reference
 
-- `apply / undo`: Validate and commit, or discard pending staging changes.
+- `apply / undo`: Validate and commit (use `--hard` to bypass `reload_drain` graceful TProxy handover), or discard pending staging changes.
 - `cert`: Manage ACME / Let's Encrypt TLS certificates (root-only).
 - `completion`: Generate shell completion script for stdout (Bash V2, Zsh, Fish).
 - `config`: Inspect and upgrade configuration files.
 - `diff`: Display structured differences between active and staging configurations.
 - `doctor`: Automated environment diagnostics (`check`), SELinux management, backup/rollback, and user linger checks.
 - `endpoint`: Manage connection endpoints and address providers for proxy nodes.
-- `gateway`: Manage declarative transparent gateway configuration (`gateway.conf`), TProxy/TUN dataplanes, DNS (`dns_mode`, `bootstrap_dns`, records), destination-domain routing (`domain`), and runtime routing state.
+- `gateway`: Manage declarative transparent gateway configuration (`gateway.conf`), TProxy/TUN dataplanes, TCP/UDP split & QUIC policies (`tcp_relay`, `udp_relay`, `quic`), passive failover (`failover`, `failover_probe_url`), graceful handover (`reload_drain`), DNS (`dns_mode`, `bootstrap_dns`, records), destination-domain routing (`domain`), and runtime status/failover inspection (`status`).
 - `guests`: Manage multi-tenant users, bandwidth quotas, alert triggers, and relay bindings.
 - `logs`: Inspect unified journal or service logs across managed services.
 - `mirror`: Manage the path-authenticated streaming HTTP/HTTPS mirror proxy mounted on active Web skins (Server role).
 - `path`: Manage loopback PathLink ICMP diagnostic agent and probe tools (root-only).
 - `presets`: Configure inbound protocol slots (Reality, Vision, KEM, ML-DSA-65) and web camouflage.
-- `proxy`: Manage and run local SOCKS/HTTP proxy listeners, probe egress IPs, and export shell variables.
+- `proxy`: Manage and run independent single-protocol or dual-protocol local SOCKS5/HTTP proxy listeners (`proxy set -p / --http-port`, `proxy unset --socks / --http`, `proxy run`), test connectivity, probe egress IPs, and export shell variables.
 - `purge`: Safely delete and purge specified resources (`config`, `service`, `core`, `selinux`, `all`).
 - `relay`: Manage relay nodes, upstream subscriptions (`relay sub`), and test suites (`test`, `info`, `speed`).
 - `run`: Run Xray core in the foreground for debugging.

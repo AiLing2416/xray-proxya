@@ -123,7 +123,7 @@ xray-proxya gateway check
 xray-proxya gateway test
 nft list table inet xray_proxya
 ip rule show
-ip route show table 101
+ip route show table 100
 ```
 
 测试结束务必清理：

@@ -68,36 +68,53 @@ var gatewayRequireRoot = func(op string) error {
 var gatewayCmd = &cobra.Command{
 	Use:   "gateway",
 	Short: "Manage transparent proxy gateway (STAGING)",
-	Args:  cobra.NoArgs,
+	Long: `Manage the transparent proxy gateway backed by the declarative gateway.conf.
+
+Supports protocol split relay (set tcp_relay / set udp_relay), a global QUIC
+policy (set quic) with per-rule tcp= / udp= / quic= overrides, passive failover
+(set failover passive with set failover_probe_url), and graceful reload
+(set reload_drain), which 'xray-proxya apply --hard' can bypass with a standard
+hard restart. Rule-level tcp= / udp= / quic= modifiers are configured by
+editing gateway.conf with 'xray-proxya gateway edit'.`,
+	Example: `  # Show gateway configuration and runtime state
+  xray-proxya gateway status
+
+  # Bind a relay and enable LAN gateway in STAGING
+  xray-proxya gateway set --relay hk --lan
+  xray-proxya apply
+
+  # Edit gateway.conf (split relay, quic, failover, reload_drain, rule modifiers)
+  xray-proxya gateway edit`,
+	Args: cobra.NoArgs,
 	Run: func(cmd *cobra.Command, args []string) {
 		_ = cmd.Help()
 	},
 }
 
 type GatewayConfigJSON struct {
-	Mode          string                   `json:"mode,omitempty"`
-	TUNEnabled    bool                     `json:"tun_enabled"`
-	LocalEnabled  bool                     `json:"local_enabled"`
-	LANEnabled    bool                     `json:"lan_enabled"`
-	Relay         string                   `json:"relay"`
-	Interface     string                   `json:"interface"`
-	LANInterfaces []string                 `json:"lan_interfaces,omitempty"`
-	WANInterface  string                   `json:"wan_interface,omitempty"`
+	Mode               string                     `json:"mode,omitempty"`
+	TUNEnabled         bool                       `json:"tun_enabled"`
+	LocalEnabled       bool                       `json:"local_enabled"`
+	LANEnabled         bool                       `json:"lan_enabled"`
+	Relay              string                     `json:"relay"`
+	Interface          string                     `json:"interface"`
+	LANInterfaces      []string                   `json:"lan_interfaces,omitempty"`
+	WANInterface       string                     `json:"wan_interface,omitempty"`
 	NATDisabled        bool                       `json:"nat_disabled,omitempty"`
 	Rules              []config.GatewayRule       `json:"rules,omitempty"`
 	DomainRules        []config.GatewayDomainRule `json:"domain_rules,omitempty"`
 	State              string                     `json:"state"`
-	DNSMode       string                   `json:"dns_mode,omitempty"`
-	DNSListen     string                   `json:"dns_listen,omitempty"`
-	DNSStrategy   string                   `json:"dns_strategy,omitempty"`
-	DNSServers    []string                 `json:"dns_servers,omitempty"`
-	DNSRecords    map[string][]string      `json:"dns_records,omitempty"`
-	PortForwards       []config.PortForwardRule `json:"port_forwards,omitempty"`
-	BypassCountries    []string                 `json:"bypass_countries,omitempty"`
-	BypassDNS          []string                 `json:"bypass_dns,omitempty"`
-	IsolatedInterfaces []string                 `json:"isolated_interfaces,omitempty"`
-	FailoverMode       string                   `json:"failover_mode,omitempty"`
-	FailoverProbeURL   string                   `json:"failover_probe_url,omitempty"`
+	DNSMode            string                     `json:"dns_mode,omitempty"`
+	DNSListen          string                     `json:"dns_listen,omitempty"`
+	DNSStrategy        string                     `json:"dns_strategy,omitempty"`
+	DNSServers         []string                   `json:"dns_servers,omitempty"`
+	DNSRecords         map[string][]string        `json:"dns_records,omitempty"`
+	PortForwards       []config.PortForwardRule   `json:"port_forwards,omitempty"`
+	BypassCountries    []string                   `json:"bypass_countries,omitempty"`
+	BypassDNS          []string                   `json:"bypass_dns,omitempty"`
+	IsolatedInterfaces []string                   `json:"isolated_interfaces,omitempty"`
+	FailoverMode       string                     `json:"failover_mode,omitempty"`
+	FailoverProbeURL   string                     `json:"failover_probe_url,omitempty"`
 }
 
 type GatewayRuntimeJSON struct {
@@ -174,8 +191,17 @@ func getEffectiveGatewayState(cfg *config.UserConfig) string {
 var gatewayStatusCmd = &cobra.Command{
 	Use:   "status",
 	Short: "Show current gateway configuration and system state",
-	Args:  cobra.NoArgs,
-	RunE:  runGatewayStatus,
+	Long: `Show active and staging gateway.conf settings (mode, relay, local/LAN, NAT,
+rules, DNS, bypasses) together with runtime state: TProxy port, nftables,
+policy routing, TUN adapter, and passive failover balancers with their probe
+URL and current target.`,
+	Example: `  # Show gateway configuration and runtime state
+  xray-proxya gateway status
+
+  # Machine-readable output
+  xray-proxya gateway status --json`,
+	Args: cobra.NoArgs,
+	RunE: runGatewayStatus,
 }
 
 func runGatewayStatus(cmd *cobra.Command, args []string) error {
@@ -500,7 +526,7 @@ var gatewayStateCmd = &cobra.Command{
 		}
 		return nil
 	},
-	RunE:       runGatewayState,
+	RunE: runGatewayState,
 }
 
 func runGatewayState(cmd *cobra.Command, args []string) error {
@@ -591,7 +617,7 @@ var gatewayTProxyCmd = &cobra.Command{
 		}
 		return nil
 	},
-	RunE:              runGatewayTProxy,
+	RunE: runGatewayTProxy,
 }
 
 func runGatewayTProxy(cmd *cobra.Command, args []string) error {
@@ -864,7 +890,7 @@ var gatewayTunCmd = &cobra.Command{
 		}
 		return nil
 	},
-	RunE:       runGatewayTun,
+	RunE: runGatewayTun,
 }
 
 func runGatewayTun(cmd *cobra.Command, args []string) error {
@@ -964,14 +990,31 @@ var gatewayDisableCmd = &cobra.Command{
 }
 
 var gatewaySetCmd = &cobra.Command{
-	Use:               "set [relay]",
-	Short:             "Configure gateway parameters in STAGING",
+	Use:   "set [relay]",
+	Short: "Configure gateway parameters in STAGING",
+	Long: `Configure gateway parameters in STAGING (gateway.conf): gateway state, mode,
+relay binding, local/LAN switching, WAN/LAN interfaces, NAT, TProxy port and
+bypass lists. Protocol split relay (set tcp_relay / set udp_relay), the global
+QUIC policy (set quic), per-rule tcp= / udp= / quic= modifiers, passive
+failover (set failover passive with set failover_probe_url) and graceful
+reload (set reload_drain, bypassed by 'xray-proxya apply --hard') are
+configured by editing gateway.conf with 'xray-proxya gateway edit'.`,
+	Example: `  # Bind a relay and enable LAN gateway
+  xray-proxya gateway set hk --lan
+  xray-proxya apply
+
+  # Switch to standalone TUN adapter mode
+  xray-proxya gateway set --mode tun --tun
+  xray-proxya apply
+
+  # Change state and commit immediately with runtime sync
+  xray-proxya gateway set --state proxy --now`,
 	Args:              cobra.MaximumNArgs(1),
 	ValidArgsFunction: completeRelayAliasesArg,
 	PreRunE: func(cmd *cobra.Command, args []string) error {
 		return gatewayRequireRoot("gateway set")
 	},
-	RunE:              runGatewayTProxy,
+	RunE: runGatewayTProxy,
 }
 
 var gatewayUpCmd = &cobra.Command{
@@ -1339,7 +1382,19 @@ var gatewayExportCmd = &cobra.Command{
 var gatewayEditCmd = &cobra.Command{
 	Use:   "edit",
 	Short: "Edit gateway.conf interactively with syntax validation",
-	Args:  cobra.NoArgs,
+	Long: `Open staging gateway.conf in $EDITOR with parse and compile validation
+before saving to STAGING. This is where protocol split relay
+(set tcp_relay / set udp_relay), the global QUIC policy (set quic), rule-level
+tcp= / udp= / quic= modifiers, passive failover (set failover passive with
+set failover_probe_url) and graceful reload (set reload_drain, seconds;
+0 disables it and 'xray-proxya apply --hard' bypasses it) are configured.`,
+	Example: `  # Edit gateway.conf with validation
+  xray-proxya gateway edit
+
+  # Example rule with per-protocol overrides, then commit
+  #   ip 10.0.83.11 -> hk tcp=us udp=direct quic=block
+  xray-proxya apply`,
+	Args: cobra.NoArgs,
 	PreRunE: func(cmd *cobra.Command, args []string) error {
 		return gatewayRequireRoot("gateway edit")
 	},

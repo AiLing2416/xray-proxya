@@ -248,9 +248,14 @@ func TestCLIAutocompletionCoverage(t *testing.T) {
 	}
 
 	// 9. Verify proxy commands completion
-	for _, proxyCommand := range []*cobra.Command{proxySetCmd, proxyUnsetCmd, proxyRunCmd, proxyTestCmd} {
+	for _, proxyCommand := range []*cobra.Command{proxySetCmd, proxyUnsetCmd, proxyRunCmd, proxyTestCmd, proxyProbeCmd, proxyEnvCmd} {
 		if proxyCommand.ValidArgsFunction == nil {
 			t.Errorf("proxy command %q missing ValidArgsFunction", proxyCommand.Name())
+		}
+	}
+	for _, flag := range []string{"socks", "http"} {
+		if proxyUnsetCmd.Flags().Lookup(flag) == nil {
+			t.Errorf("proxy unset missing --%s flag", flag)
 		}
 	}
 
@@ -307,6 +312,16 @@ func TestCLIAutocompletionCoverage(t *testing.T) {
 		if fn, ok := gatewayRuleDelCmd.GetFlagCompletionFunc(flag); !ok || fn == nil {
 			t.Errorf("gateway rule del missing --%s completion", flag)
 		}
+	}
+	for _, gwDomainCmd := range []*cobra.Command{gatewayDomainSetCmd, gatewayDomainRemoveCmd, gatewayRuleDelCmd} {
+		if gwDomainCmd.ValidArgsFunction == nil {
+			t.Errorf("gateway command %q missing ValidArgsFunction", gwDomainCmd.Name())
+		}
+	}
+
+	// 13. Verify apply --hard flag exists
+	if applyCmd.Flags().Lookup("hard") == nil {
+		t.Error("apply missing --hard flag")
 	}
 }
 

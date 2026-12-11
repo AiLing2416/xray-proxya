@@ -43,7 +43,22 @@ var gatewayRuleCmd = &cobra.Command{
 	Use:     "rule",
 	Aliases: []string{"rules"},
 	Short:   "Manage gateway per-MAC, per-IP/CIDR, and per-interface routing rules (STAGING)",
-	Args:    cobra.NoArgs,
+	Long: `Manage per-client routing rules that direct LAN clients to 'direct', 'block',
+or a relay alias. Each rule can additionally override protocols with
+tcp= / udp= / quic= modifiers (quic accepts udp, tcp, block, direct, or a
+relay alias); these rule-level modifiers are configured by editing
+gateway.conf with 'xray-proxya gateway edit'.`,
+	Example: `  # List active and staging rules
+  xray-proxya gateway rule list
+
+  # Route a client MAC through a relay
+  xray-proxya gateway rule set --mac 52:54:00:83:00:11 --to hk
+  xray-proxya apply
+
+  # Override protocols per rule in gateway.conf
+  #   mac 52:54:00:83:00:11 -> hk tcp=us udp=direct quic=block
+  xray-proxya gateway edit`,
+	Args: cobra.NoArgs,
 	Run: func(cmd *cobra.Command, args []string) {
 		_ = cmd.Help()
 	},
@@ -156,11 +171,25 @@ var gatewayRuleSetCmd = &cobra.Command{
 	Use:     "set",
 	Aliases: []string{"add"},
 	Short:   "Add or update a gateway routing rule in STAGING",
-	Args:    cobra.NoArgs,
+	Long: `Add or update a routing rule selecting a client by MAC, IP/CIDR or interface,
+with --to setting the primary target ('direct', 'block', or a relay alias).
+Per-rule tcp= / udp= / quic= protocol overrides are configured on the
+resulting rule line in gateway.conf via 'xray-proxya gateway edit'.`,
+	Example: `  # Bypass a subnet directly
+  xray-proxya gateway rule set --ip 10.0.83.0/24 --to direct
+  xray-proxya apply
+
+  # Block an interface (lockout protection prompts unless --force)
+  xray-proxya gateway rule set --interface eth2 --to block
+
+  # Add per-protocol overrides to the rule in gateway.conf
+  #   ip 10.0.83.11 -> hk tcp=us udp=direct quic=block
+  xray-proxya gateway edit`,
+	Args: cobra.NoArgs,
 	PreRunE: func(cmd *cobra.Command, args []string) error {
 		return gatewayRequireRoot("gateway rule set")
 	},
-	RunE:    runGatewayRuleSet,
+	RunE: runGatewayRuleSet,
 }
 
 func detectLockoutRisk(targetRule config.GatewayRule) (bool, string) {
@@ -444,7 +473,7 @@ var gatewayRuleDelCmd = &cobra.Command{
 	PreRunE: func(cmd *cobra.Command, args []string) error {
 		return gatewayRequireRoot("gateway rule remove")
 	},
-	RunE:              runGatewayRuleDel,
+	RunE: runGatewayRuleDel,
 }
 
 func runGatewayRuleDel(cmd *cobra.Command, args []string) error {

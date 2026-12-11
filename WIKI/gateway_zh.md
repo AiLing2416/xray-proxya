@@ -1,6 +1,6 @@
 # Xray-Proxya 透明网关教程
 
-本文说明如何使用 Xray-Proxya 的 TUN 透明网关模式。当前 gateway 只支持 TUN 模式，因此不再需要配置 `--mode`。
+本文说明如何使用 Xray-Proxya 的透明网关模式。当前 gateway 默认采用基于 Linux `nftables` 的 `tproxy` 透明代理模式，同时兼容 `--mode tun` 独立虚拟网卡模式。
 
 ## 目标
 
@@ -8,7 +8,7 @@
 
 - 网关机本机流量可以透明进入代理。
 - 局域网内其他设备把默认网关指向这台机器后，也可以透明进入代理。
-- Xray 出站流量会打 `mark 255`，避免被再次送回 TUN 形成回环。
+- Xray 出站流量会打 `mark 255`，避免再次进入透明拦截路径形成回环。
 
 ## 角色
 
@@ -161,7 +161,7 @@ xray-proxya apply
 
 ## gateway.conf 语法规范与示例
 
-`gateway.conf` 采用纯文本行语法，支持使用 `#` 添加单行或行尾注释。主要指令涵盖以下五大类别：
+`gateway.conf` 采用纯文本行语法，支持使用 `#` 添加单行或行尾注释。主要指令涵盖以下类别：
 
 ### 1. 区域定义 (`def zone`)
 用于定义网络出口（WAN）与内网业务接口（LAN），支持绑定多网卡与关联子网：
@@ -321,6 +321,112 @@ xray-proxya gateway domain set full:api.example.com direct
 xray-proxya gateway domain remove example.com
 xray-proxya gateway domain clear
 ```
+
+### 8. TCP / UDP 协议分流 (`set tcp_relay` / `udp_relay` 与 `tcp=` / `udp=`)
+网关支持为默认策略及每条源规则分别指定 TCP 与 UDP 流量目标（例如 TCP 走低延迟稳定节点，UDP 走支持 FullCone/QUIC 的节点或直连）：
+
+- **全局协议分流参数**：
+  ```text
+  set relay hk-relay
+  set tcp_relay hk-relay
+  set udp_relay hy2-relay
+  ```
+  - 当仅配置 `set tcp_relay` 或 `set udp_relay` 其中一项时，必须同时显式配置主目标 `set relay <target>`（或同时显式配置 `set tcp_relay` 与 `set udp_relay`）；
+  - `<target>` 可为 `direct`、`block` 或已启用的上游 Relay 别名；
+  - 显式声明的 `local -> ...`、`zone ... -> ...` 及客户端规则**不会**隐式继承全局 `set tcp_relay` / `set udp_relay`，仅在未匹配更具体规则时适用全局默认策略。
+
+- **规则级协议覆盖 (`tcp=` / `udp=`)**：
+  支持全部 8 种源规则（`local`、`zone`、`device`、`group`、`mac`、`interface`、`ip`、`rule`）。未指定的协议自动回退到规则主目标：
+  ```text
+  # 宿主机本机：TCP 走 hk-relay，UDP 直连
+  local -> hk-relay udp=direct
+
+  # 区域默认：TCP 走 hk-relay，UDP 走 hy2-relay
+  zone lan -> hk-relay udp=hy2-relay
+
+  # 组合示例：主目标阻断，显式放行特定协议
+  device tv -> block tcp=hk-relay udp=direct
+
+  # 复合条件规则覆盖
+  rule mac=52:54:00:84:00:11 ip=192.168.1.50 interface=eth1 -> hk-relay tcp=hk-relay udp=hy2-relay
+  ```
+
+- **约束与运行语义**：
+  - `local` 规则的有效 TCP 目标**不能**解析为 `block`（如 `local -> block`、`local -> hk-relay tcp=block` 或 `local -> block udp=hk-relay` 均会被拒绝，避免切断宿主机与 DNS 流量）；若仅需阻断本机 UDP，可写作 `local -> hk-relay udp=block` 或 `local -> block tcp=hk-relay`；
+  - `domain` 目的域名规则**不支持** `tcp=` / `udp=` 选项；
+  - 开启 DNS 劫持（`intercept` / `local`）时，`:53` DNS 劫持路径锚定规则的**有效 TCP 目标**（TCP 为 `block` 时丢弃 `:53`）；
+  - 当某规则仅一侧为 `block`、另一侧为 `direct`（且未触发 QUIC TProxy 嗅探）时，`nftables` 在 `block_guard` 阶段按单协议丢弃（`meta l4proto tcp drop` 或 `meta l4proto udp drop`），无需额外分配 TProxy 监听口。
+
+### 9. QUIC 策略控制 (`set quic` 与规则级 `quic=`)
+针对 HTTP/3 / QUIC 流量（如需要强制回落至 TCP、直连或阻断），网关支持全局与规则级 QUIC 策略：
+
+- **全局 QUIC 策略 (`set quic <udp|tcp|block>`)**：
+  ```text
+  # 默认 udp（QUIC 跟随当前策略的有效 UDP 目标）
+  # tcp: 当规则处于 TCP/UDP 分流状态（TCP != UDP）时，将 QUIC 改道至有效 TCP 目标
+  # block: 当规则处于 TCP/UDP 分流状态时，通过 Xray 嗅探阻断 QUIC
+  set quic block
+  ```
+  - 全局 `set quic` 仅允许 `udp`、`tcp`、`block`（不支持 `direct` 或 Relay 别名），且仅对 TCP 与 UDP 目标不同的分流规则生效。
+
+- **规则级 QUIC 覆盖 (`quic=`)**：
+  支持全部 8 种源规则，允许值为 `udp`、`tcp`、`block`、`direct` 或已启用的 Relay 别名：
+  ```text
+  # 规则级可用值：udp | tcp | block | direct | <relay_alias>
+  local -> direct quic=block
+  zone guest -> direct quic=block
+  device tv -> hk-relay udp=hy2-relay quic=udp
+  mac 52:54:00:84:00:11 -> hk-relay quic=direct
+  ip 192.168.1.95 -> direct quic=hk-relay
+  ```
+  - `quic=udp`：显式跟随该规则自身的有效 UDP 目标（可覆盖全局 `set quic tcp/block`）；
+  - `quic=tcp`：当该规则为 TCP/UDP 分流时，将 QUIC 路由至其有效 TCP 目标；
+  - `quic=block` / `quic=direct` / `quic=<relay>`：即使规则主目标为 `direct`（如 `zone guest -> direct quic=block`），也会自动为该策略启用 Xray `routeOnly: true` 负载嗅探，先匹配 `protocol: ["quic"]` 后再执行其余 UDP/TCP 规则；
+  - **限制**：`domain` 目的域名规则**不支持** `quic=` 选项；`local -> block quic=direct` 仍因 TCP 为 `block` 而被拒绝。
+
+### 10. 被动故障转移 (Passive Failover)
+当网关使用 TCP/UDP 分流（`tcp=`/`udp=`）或规则级 QUIC 分流（`quic=<relay>`）时，系统为覆盖目标与主目标不同的路径生成单选择器均衡器（Balancer），并内置**零后台探测开销**的被动故障转移控制器：
+
+- **声明式参数配置**：
+  ```text
+  # 故障转移模式：passive（默认，未配置时即启用）| off（关闭；on/auto 归一化为 passive，none/disabled 归一化为 off）
+  set failover passive
+
+  # 自定义确认与恢复探测 URL（默认 https://www.gstatic.com/generate_204；设为 off/none/"" 可恢复默认）
+  set failover_probe_url https://www.gstatic.com/generate_204
+  ```
+
+- **工作原理与状态机**：
+  1. **正常态 (`active`) — 零后台探测**：不配置 Xray `observatory` / `fallbackTag`，也不启动任何定时探测或后台轮询；仅在内存中旁路解析 Xray 运行日志中的真实隧道/拨号/握手错误（自动屏蔽普通访问日志、DNS NXDOMAIN、客户端主动取消及远端 HTTP 4xx/5xx 响应，并抑制冗余 `[Info]` 日志输出至标准输出/syslog）。
+  2. **确认态 (`confirming`) — 15s 内 3 次失败触发确认**：当受监控的覆盖出站（Override Outbound）在 **15 秒滑动窗口内累计 3 次**隧道/拨号/握手失败时，立即触发 **1 次**针对 `failover_probe_url` 的主动确认探测（超时 5 秒）。若确认探测成功（防误判），直接回到 `active` 状态。
+  3. **回退态 (`fallback`) — `RoutingService` 热切换**：确认探测失败后，控制器通过 Xray 本地 gRPC `RoutingService`（`OverrideBalancerTarget`）将受影响均衡器热切换至主目标（若主目标为 `direct` 则切至 `direct`，若主目标为 `block` 或失效节点则 Fail-Closed 切至 `blocked`），**全程不重启 Xray 进程**，也不中断其他正常连接。
+  4. **指数退避与有流量门控恢复**：进入 `fallback` 后，按 **`1 分钟 → 2 分钟 → 5 分钟 → 10 分钟`** 的指数退避周期安排恢复探测；每次到期前先查询 Xray `StatsService` 累计流量，若网关处于完全空闲状态则跳过探测并等待下一周期。一旦在活跃流量下恢复探测成功，立即通过 gRPC 清除覆盖（`ClearOverride`）切回原覆盖出站并停止所有恢复定时器。
+
+- **状态查看**：
+  运行 `xray-proxya gateway status`（或 `--json`）可在底部的 `Failover Balancers` 表格中查看每个均衡器的协议、状态（`active` / `confirming` / `fallback` / `inactive`）、当前目标、切换时间、原因及恢复探测状态。
+
+### 11. TProxy 平滑热重载 (`reload_drain`)
+在默认 `tproxy` 模式下，普通 `apply` 会重启 Xray 并短暂中断既有长连接。启用 `reload_drain` 后，`xray-proxya run` 进程内托管的双槽位（A/B Slot）监督器可实现**零断流热切换**：
+
+- **配置方式**：
+  ```text
+  # 设置旧 Xray 实例连接排空的最大等待秒数（整数 0..86400；0 表示关闭，使用常规重启）
+  set reload_drain 300
+  ```
+  > [!NOTE]
+  > `reload_drain` 仅接受纯整数秒数（如 `300`），不接受 `300s` 等时间后缀。
+
+- **A/B 槽位切换流程**：
+  1. 执行 `xray-proxya apply` 时，若当前与目标均为 `gateway` 角色且处于已启用的 `tproxy` 运行态，系统通过根目录配置下的控制套接字（`reload.sock`）向 `xray-proxya run` 发起平滑移交请求（同一时刻最多保留 **1 个活跃实例 + 1 个排空实例**）。
+  2. 监督器自动分配无冲突的备选连续 TProxy 端口段（优先复用基础端口或偏移 `+64/+128/+256/-64/-128` 槽位），先通过 Xray gRPC `RemoveInbound` 释放旧实例上会冲突的非 TProxy 入站（保留旧 `tproxy-in*` 监听），随后启动新槽位 Xray 并校验端口就绪。
+  3. 晋升新 Xray 为活跃槽位（接管故障转移监控），`apply` 原子更新 `nftables`：在 `input` 链同时保护新旧两套 TProxy 端口，在 `prerouting` 链通过 `socket transparent 1 meta mark set 1 accept` 让既有 TCP 连接继续由旧 Xray 处理（位于 `jump block_guard` 之后，确保新加入 `block` 的设备立即被切断），同时将所有新连接导向新槽位端口。
+  4. 监督器每 **20 秒**巡检 `/proc/<pid>/fd` 与 `/proc/<pid>/net/tcp{,6}`，一旦旧实例活跃 TCP 连接归零或达到 `reload_drain` 超时上限，立即回收旧实例及临时槽位配置。
+
+- **强制硬重启 (`apply --hard`)**：
+  若需跳过 `reload_drain` 平滑移交（或在平滑移交失败后强制恢复），可执行：
+  ```bash
+  xray-proxya apply --hard
+  ```
 
 ---
 
@@ -487,7 +593,7 @@ xray-proxya gateway down
 xray-proxya gateway check
 ```
 
-`gateway down` 会先清理 Xray-Proxya 管理的 nftables、policy routing 和 table 100，然后重启单一 Xray 核心为无 TUN 入站模式。服务会继续运行以支持非 Gateway 功能；持久的 `proxy` 配置保持不变，运行 `gateway up` 可再次启用它。
+`gateway down` 会先清理 Xray-Proxya 管理的 nftables、policy routing 和 table 100，然后重启单一 Xray 核心为不带网关 TProxy/TUN 入站模式。服务会继续运行以支持非 Gateway 功能；持久的 `proxy` 配置保持不变，运行 `gateway up` 可再次启用它。
 
 如果要在配置层禁用 gateway：
 
@@ -527,9 +633,9 @@ xray-proxya gateway down
 # 1. 检查 nftables 规则是否载入
 nft list table inet xray_proxya
 
-# 2. 检查策略路由规则与 table 101
+# 2. 检查策略路由规则与 table 100
 ip rule show
-ip route show table 101
+ip route show table 100
 
 # 3. 检查 Xray TProxy 端口是否处于监听状态
 ss -tulpn | grep 53905
@@ -573,6 +679,16 @@ xray-proxya gateway edit              # 安全交互式编辑 gateway.conf（保
 xray-proxya gateway export            # 导出声明式配置至控制台 (stdout)
 xray-proxya gateway export -w         # 将当前活跃/暂存配置写回 gateway.conf 文件
 xray-proxya apply                     # 自动编译 gateway.conf 并热重载运行态
+xray-proxya apply --hard              # 跳过 reload_drain 平滑移交，强制常规重启
+
+# gateway.conf 高级指令示例（协议分流 / QUIC / 被动故障转移 / 平滑热重载）
+# set tcp_relay hk-relay              # 全局默认 TCP 节点
+# set udp_relay hy2-relay             # 全局默认 UDP 节点
+# set quic block                      # 全局分流 QUIC 策略 (udp | tcp | block)
+# set failover passive                # 被动故障转移模式 (passive | off)
+# set failover_probe_url https://www.gstatic.com/generate_204
+# set reload_drain 300                # TProxy A/B 槽位平滑排空秒数 (0..86400)
+# mac 52:54:00:84:00:11 -> hk-relay tcp=hk-relay udp=hy2-relay quic=block
 
 # DNS & 静态解析管理 (STAGING)
 xray-proxya gateway dns set --mode local --off

@@ -1,6 +1,6 @@
 # Xray-Proxya Transparent Gateway Guide
 
-This guide explains how to run Xray-Proxya as a TUN-based transparent gateway. Gateway mode is TUN-only now, so there is no `--mode` flag to configure.
+This guide explains how to run Xray-Proxya as a transparent gateway. Gateway mode defaults to Linux `nftables`-based `tproxy`, while maintaining compatibility with `--mode tun` for standalone virtual network adapter setups.
 
 ## Goal
 
@@ -161,7 +161,7 @@ xray-proxya apply
 
 ## gateway.conf Syntax Specification And Examples
 
-`gateway.conf` uses a plain-text line-oriented syntax, supporting comments starting with `#`. Directives are organized into five primary categories:
+`gateway.conf` uses a plain-text line-oriented syntax, supporting comments starting with `#`. Directives are organized into the following categories:
 
 ### 1. Zone Definitions (`def zone`)
 Define WAN egress and LAN service interfaces, with support for comma-separated interfaces and optional subnet annotations:
@@ -321,6 +321,112 @@ xray-proxya gateway domain set full:api.example.com direct
 xray-proxya gateway domain remove example.com
 xray-proxya gateway domain clear
 ```
+
+### 8. TCP / UDP Split Routing (`set tcp_relay` / `udp_relay` and `tcp=` / `udp=`)
+The gateway supports routing TCP and UDP traffic to different targets at both the global default level and per source rule (for example, sending TCP through a low-latency relay while sending UDP through a FullCone/QUIC relay or `direct`):
+
+- **Global Split Parameters**:
+  ```text
+  set relay hk-relay
+  set tcp_relay hk-relay
+  set udp_relay hy2-relay
+  ```
+  - If only one of `set tcp_relay` or `set udp_relay` is specified, an explicit primary `set relay <target>` must also be configured (or both `set tcp_relay` and `set udp_relay` must be explicitly specified).
+  - `<target>` may be `direct`, `block`, or an active upstream relay alias.
+  - Explicit `local -> ...`, `zone ... -> ...`, and client rules do **not** implicitly inherit global `set tcp_relay` / `set udp_relay`; global split defaults apply only when no explicit rule overrides them.
+
+- **Rule-Level Protocol Overrides (`tcp=` / `udp=`)**:
+  Supported across all 8 source rule kinds (`local`, `zone`, `device`, `group`, `mac`, `interface`, `ip`, `rule`). Any omitted protocol falls back to the rule's primary `<target>`:
+  ```text
+  # Gateway host: proxy TCP via hk-relay, send UDP direct
+  local -> hk-relay udp=direct
+
+  # Zone default: TCP via hk-relay, UDP via hy2-relay
+  zone lan -> hk-relay udp=hy2-relay
+
+  # Block primary target while explicitly permitting specific protocols
+  device tv -> block tcp=hk-relay udp=direct
+
+  # Composite rule with per-protocol overrides
+  rule mac=52:54:00:84:00:11 ip=192.168.1.50 interface=eth1 -> hk-relay tcp=hk-relay udp=hy2-relay
+  ```
+
+- **Restrictions & Runtime Semantics**:
+  - A `local` rule **cannot** resolve its effective TCP target to `block` (e.g., `local -> block`, `local -> hk-relay tcp=block`, and `local -> block udp=hk-relay` are rejected so host and DNS traffic are never severed); to block host UDP only, use `local -> hk-relay udp=block` or `local -> block tcp=hk-relay`.
+  - Destination-domain (`domain`) rules do **not** support `tcp=` / `udp=` overrides.
+  - When DNS hijacking (`intercept` / `local`) is enabled, `:53` DNS hijacking anchors to the profile's **effective TCP target** (`:53` is dropped if the TCP target resolves to `block`).
+  - When a rule blocks one protocol and sends the other `direct` (with no relay or QUIC TProxy sniffing required), `nftables` enforces single-protocol drops in `block_guard` (`meta l4proto tcp drop` or `meta l4proto udp drop`) without allocating a TProxy listener.
+
+### 9. QUIC Policy Control (`set quic` and Rule-Level `quic=`)
+To control HTTP/3 / QUIC traffic independently of generic UDP (for example, forcing browsers to fall back to TCP, bypassing UDP relays, or blocking QUIC), the gateway supports global and rule-level QUIC policies:
+
+- **Global QUIC Policy (`set quic <udp|tcp|block>`)**:
+  ```text
+  # udp (default): QUIC follows the profile's effective UDP target
+  # tcp: on split profiles (TCP != UDP), route QUIC via the effective TCP target
+  # block: on split profiles (TCP != UDP), drop QUIC via Xray sniffing
+  set quic block
+  ```
+  - Global `set quic` only accepts `udp`, `tcp`, or `block` (not `direct` or a relay alias) and applies only to split profiles where `TCP != UDP`.
+
+- **Rule-Level QUIC Override (`quic=`)**:
+  Supported on all 8 source rule kinds; accepts `udp`, `tcp`, `block`, `direct`, or an active relay alias:
+  ```text
+  # Rule-level values: udp | tcp | block | direct | <relay_alias>
+  local -> direct quic=block
+  zone guest -> direct quic=block
+  device tv -> hk-relay udp=hy2-relay quic=udp
+  mac 52:54:00:84:00:11 -> hk-relay quic=direct
+  ip 192.168.1.95 -> direct quic=hk-relay
+  ```
+  - `quic=udp`: Explicitly follows the rule's own effective UDP target (suppressing global `set quic tcp/block`).
+  - `quic=tcp`: Routes QUIC via the rule's effective TCP target when split (`TCP != UDP`).
+  - `quic=block` / `quic=direct` / `quic=<relay>`: Automatically enables Xray `routeOnly: true` payload sniffing (`protocol: ["quic"]`) for that profile—even when the primary target is `direct` (such as `zone guest -> direct quic=block`).
+  - **Restrictions**: Destination-domain (`domain`) rules do **not** support `quic=`; `local -> block quic=direct` is still rejected because the effective `local` TCP target is `block`.
+
+### 10. Passive Failover (`set failover` / `failover_probe_url`)
+When TCP/UDP split (`tcp=`/`udp=`) or rule-level QUIC overrides (`quic=<relay>`) route traffic through an override relay distinct from the primary target, the gateway emits single-selector balancers and manages them with a **zero-background-probe** passive failover controller:
+
+- **Declarative Parameters**:
+  ```text
+  # Failover mode: passive (default when omitted) | off (aliases: on/auto -> passive, none/disabled -> off)
+  set failover passive
+
+  # Optional HTTP/HTTPS URL for confirmation & recovery probes (default: https://www.gstatic.com/generate_204; set off/none/"" to reset)
+  set failover_probe_url https://www.gstatic.com/generate_204
+  ```
+
+- **State Machine & Behavior**:
+  1. **Normal State (`active`) — Zero Background Probes**: Omits Xray `observatory` / `fallbackTag` and runs zero periodic timers or background health checks. The controller passively inspects Xray's log stream in-process for genuine tunnel/dial/handshake failures (filtering out normal access logs, DNS NXDOMAIN, client cancellations, and remote HTTP 4xx/5xx responses, while suppressing noisy Xray `[Info]` lines from stdout/syslog).
+  2. **Confirming State (`confirming`) — 3 Failures in 15s**: When a watched override outbound records **3 tunnel/dial/handshake failures within a 15-second sliding window**, the controller triggers **1** active confirmation probe against `failover_probe_url` (5s timeout). If the probe succeeds (false-positive guard), the balancer returns immediately to `active`.
+  3. **Fallback State (`fallback`) — `RoutingService` Hot-Switch**: If the confirmation probe fails, the controller invokes Xray's local gRPC `RoutingService` (`OverrideBalancerTarget`) to hot-switch affected balancer(s) to the fallback target (`direct`, primary relay, or fail-closed `blocked` if primary is `block` or inactive) **without restarting Xray or disrupting unrelated flows**.
+  4. **Exponential Backoff & Active-Traffic-Gated Recovery**: While in `fallback`, recovery probes follow an exponential backoff schedule of **`1m → 2m → 5m → 10m`**. Before probing, the controller queries Xray `StatsService` (`statsquery`); if total non-API traffic has not increased since the previous check (gateway is idle), the probe is skipped and rescheduled for the current backoff interval. Once a probe succeeds during active traffic, `ClearOverride` restores the override outbound and stops all recovery timers.
+
+- **Status Inspection**:
+  Run `xray-proxya gateway status` (or `--json`) to inspect the `Failover Balancers` table showing each balancer's protocol, state (`active`, `confirming`, `fallback`, `inactive`), current target, transition timestamp/reason, and recovery probe status.
+
+### 11. Graceful TProxy Handover (`reload_drain`)
+In default `tproxy` mode, a standard `apply` restarts Xray and interrupts active long-lived connections. Configuring `reload_drain` enables in-process **A/B slot draining** inside `xray-proxya run` for zero-drop TProxy handovers:
+
+- **Configuration**:
+  ```text
+  # Maximum seconds to drain existing TCP connections on the old Xray slot (integer 0..86400; 0 disables handover)
+  set reload_drain 300
+  ```
+  > [!NOTE]
+  > `reload_drain` accepts plain integer seconds only (e.g., `300`), not duration suffixes such as `300s`.
+
+- **A/B Slot Handover Workflow**:
+  1. When `xray-proxya apply` runs in active `tproxy` gateway mode (without `--hard`), it sends a reload request over the root-only Unix control socket (`reload.sock` in the config directory) to the `xray-proxya run` supervisor (which holds at most **1 active + 1 draining** Xray child process).
+  2. The supervisor allocates a conflict-free contiguous TProxy port block (preferring the base port or deterministic offsets `+64/+128/+256/-64/-128`), strips conflicting non-TProxy inbounds on the old Xray via gRPC `RemoveInbound` (keeping old `tproxy-in*` listeners alive), and starts and verifies the new Xray instance on the alternate slot.
+  3. The new Xray becomes `active` (taking over failover monitoring), and `apply` atomically updates `nftables`: `chain input` guards both active and draining TProxy ports, while `chain prerouting` uses `socket transparent 1 meta mark set 1 accept` (placed *after* `jump block_guard` so newly blocked clients are cut immediately) to keep established TCP sockets on the draining Xray while routing new flows to the new slot.
+  4. The supervisor polls `/proc/<pid>/fd` and `/proc/<pid>/net/tcp{,6}` every **20s** and reaps the draining Xray as soon as 0 active TCP connections remain or `reload_drain` seconds elapse.
+
+- **Bypassing Handover (`apply --hard`)**:
+  To bypass `reload_drain` and force an immediate standard hard restart (or recover from a failed handover), run:
+  ```bash
+  xray-proxya apply --hard
+  ```
 
 ---
 
@@ -487,7 +593,7 @@ xray-proxya gateway down
 xray-proxya gateway check
 ```
 
-`gateway down` first removes Xray-Proxya-managed nftables, policy routing, and table 100 entries, then restarts the single Xray core without its TUN inbound. The service remains running for non-Gateway features. The persistent `proxy` configuration remains unchanged; run `gateway up` to reactivate it.
+`gateway down` first removes Xray-Proxya-managed nftables, policy routing, and table 100 entries, then restarts the single Xray core without gateway TProxy/TUN inbounds. The service remains running for non-Gateway features. The persistent `proxy` configuration remains unchanged; run `gateway up` to reactivate it.
 
 To disable gateway mode at the configuration level:
 
@@ -527,9 +633,9 @@ Under the default TProxy mode, no `proxya-tun` interface is created; traffic is 
 # 1. Inspect loaded nftables rules
 nft list table inet xray_proxya
 
-# 2. Verify policy routing rules and Table 101
+# 2. Verify policy routing rules and Table 100
 ip rule show
-ip route show table 101
+ip route show table 100
 
 # 3. Check Xray TProxy listener port
 ss -tulpn | grep 53905
@@ -573,6 +679,16 @@ xray-proxya gateway edit              # Safely edit gateway.conf with real-time 
 xray-proxya gateway export            # Export declarative configuration to stdout
 xray-proxya gateway export -w         # Write active/staged configuration back to gateway.conf
 xray-proxya apply                     # Compile gateway.conf and hot-reload runtime
+xray-proxya apply --hard              # Bypass reload_drain graceful handover and force hard restart
+
+# Advanced gateway.conf directives (TCP/UDP split, QUIC, passive failover, graceful reload)
+# set tcp_relay hk-relay              # Global default TCP target
+# set udp_relay hy2-relay             # Global default UDP target
+# set quic block                      # Global split QUIC policy (udp | tcp | block)
+# set failover passive                # Passive failover mode (passive | off)
+# set failover_probe_url https://www.gstatic.com/generate_204
+# set reload_drain 300                # TProxy A/B slot drain timeout in seconds (0..86400)
+# mac 52:54:00:84:00:11 -> hk-relay tcp=hk-relay udp=hy2-relay quic=block
 
 # DNS & Static Record Management (STAGING)
 xray-proxya gateway dns set --mode local --off
