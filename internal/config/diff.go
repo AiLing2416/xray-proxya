@@ -219,6 +219,15 @@ func DiffUserConfig(active, staging *UserConfig) []string {
 	if active.Gateway.EffectiveTUNEnabled() != staging.Gateway.EffectiveTUNEnabled() {
 		gwDiffs = append(gwDiffs, fmt.Sprintf("  ~ TUN Adapter: %v -> %v", active.Gateway.EffectiveTUNEnabled(), staging.Gateway.EffectiveTUNEnabled()))
 	}
+	if active.Gateway.EffectiveReloadDrain() != staging.Gateway.EffectiveReloadDrain() {
+		fmtDrain := func(sec int) string {
+			if sec <= 0 {
+				return "off"
+			}
+			return fmt.Sprintf("%ds", sec)
+		}
+		gwDiffs = append(gwDiffs, fmt.Sprintf("  ~ Reload Drain: %s -> %s", fmtDrain(active.Gateway.EffectiveReloadDrain()), fmtDrain(staging.Gateway.EffectiveReloadDrain())))
+	}
 	if active.Gateway.RelayAlias != staging.Gateway.RelayAlias {
 		actR := active.Gateway.RelayAlias
 		if actR == "" {

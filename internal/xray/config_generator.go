@@ -680,7 +680,11 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 		}
 	}
 	hasDomainRules := len(validatedDomainRules) > 0
-	tproxyBindings := config.GatewayTProxyBindings(userCfg)
+	tproxyBasePort := userCfg.Gateway.EffectiveTProxyPort()
+	if overridePorts != nil && overridePorts["tproxy-base"] > 0 {
+		tproxyBasePort = overridePorts["tproxy-base"]
+	}
+	tproxyBindings := config.GatewayTProxyBindingsWithBase(userCfg, tproxyBasePort)
 	quicPolicy := userCfg.Gateway.EffectiveQUICPolicy()
 	relayAlias := ""
 	if isGateway {
@@ -1037,7 +1041,7 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 		var tags []string
 		var routes []gatewayRoute
 		usedTags := make(map[string]bool, len(tproxyBindings)+1)
-		basePort := userCfg.Gateway.EffectiveTProxyPort()
+		basePort := tproxyBasePort
 		tproxyPort := getPort("tproxy-in", basePort)
 		baseInb := map[string]interface{}{
 			"tag":      "tproxy-in",

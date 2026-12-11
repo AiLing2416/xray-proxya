@@ -9,6 +9,7 @@ import (
 	"xray-proxya/internal/config"
 	"xray-proxya/internal/endpoint"
 	"xray-proxya/internal/gateway"
+	"xray-proxya/internal/gracefulreload"
 	"xray-proxya/internal/service"
 	"xray-proxya/internal/ui"
 	"xray-proxya/internal/xray"
@@ -17,7 +18,32 @@ import (
 var (
 	validateRealityTargetFunc           = config.ValidateRealityTarget
 	validateRealityTargetForMLDSA65Func = config.ValidateRealityTargetForMLDSA65
+	isXrayServiceActiveFn               = xray.IsServiceActive
+	restartXrayWithoutHookFn            = xray.RestartXrayServiceWithoutHook
+	restoreTunStateLockedFn             = gateway.RestoreTunStateLocked
+	syncDesiredLockedFn                 = gateway.SyncDesiredLocked
+	sendGracefulReloadFn                = gracefulreload.SendReload
+	applyFirewallAndVerifyLockedFn      = gateway.ApplyFirewallAndVerifyLocked
 )
+
+func canGracefulHandover(activeCfg, stagingCfg *config.UserConfig, opts Options) bool {
+	if opts.Hard || stagingCfg == nil || activeCfg == nil {
+		return false
+	}
+	if stagingCfg.Role != config.RoleGateway || activeCfg.Role != config.RoleGateway {
+		return false
+	}
+	if stagingCfg.Gateway.EffectiveMode() != "tproxy" || activeCfg.Gateway.EffectiveMode() != "tproxy" {
+		return false
+	}
+	if !gateway.WantsTunnel(stagingCfg) || !gateway.WantsTunnel(activeCfg) {
+		return false
+	}
+	if config.GatewayTunDisabled() {
+		return false
+	}
+	return stagingCfg.Gateway.EffectiveReloadDrain() > 0
+}
 
 // StaticValidationStep validates configuration syntax, REALITY target reachability, and certificates.
 type StaticValidationStep struct{}
@@ -217,10 +243,31 @@ func (s *XrayGatewaySyncStep) ShouldRun(ctx *ApplyContext) bool {
 }
 
 func (s *XrayGatewaySyncStep) Run(ctx *ApplyContext) error {
-	xrayActive := xray.IsServiceActive()
+	xrayActive := isXrayServiceActiveFn()
 	opts := ctx.Options
 	impact := ctx.Impact
 	cfg := ctx.StagingCfg
+
+	needsCoreReload := opts.Full || impact.XrayConfigChanged || ctx.GatewaySyncRequired
+	if xrayActive && needsCoreReload && canGracefulHandover(ctx.ActiveCfg, cfg, opts) {
+		drainSec := cfg.Gateway.EffectiveReloadDrain()
+		ctx.AppendLine(ui.Notice(fmt.Sprintf("Performing graceful TProxy handover (drain up to %ds)...", drainSec)))
+		resp, err := sendGracefulReloadFn(gracefulreload.ControlSocketPath(), drainSec, 30*time.Second)
+		if err != nil {
+			if !gracefulreload.IsDialError(err) {
+				ctx.XrayRestarted = true
+			}
+			ctx.AppendLine(ui.Error(fmt.Sprintf("Graceful TProxy handover failed: %v", err)))
+			return fmt.Errorf("graceful TProxy handover failed: %w (retry with 'xray-proxya apply --hard' to perform a standard hard restart)", err)
+		}
+		ctx.XrayRestarted = true
+		if err := applyFirewallAndVerifyLockedFn(cfg); err != nil {
+			ctx.AppendLine(ui.Error(fmt.Sprintf("Failed to apply gateway firewall after graceful handover: %v", err)))
+			return fmt.Errorf("graceful TProxy handover firewall update failed: %w (retry with 'xray-proxya apply --hard' to perform a standard hard restart)", err)
+		}
+		ctx.AppendLine(ui.Success(fmt.Sprintf("Graceful TProxy handover complete (slot port %d; draining old PID %d up to %ds).", resp.ActiveBasePort, resp.DrainingPID, drainSec)))
+		return nil
+	}
 
 	if opts.Full || impact.XrayConfigChanged {
 		if !xrayActive {
@@ -241,12 +288,12 @@ func (s *XrayGatewaySyncStep) Run(ctx *ApplyContext) error {
 			ctx.AppendLine(ui.Notice("Restarting Xray and synchronizing Gateway runtime..."))
 		} else {
 			ctx.AppendLine(ui.Notice("Restarting Xray service..."))
-			if err := xray.RestartXrayServiceWithoutHook(); err != nil {
+			if err := restartXrayWithoutHookFn(); err != nil {
 				ctx.AppendLine(ui.Error(fmt.Sprintf("Error restarting Xray service: %v", err)))
 				return fmt.Errorf("restart Xray service: %w", err)
 			}
 			if cfg.Role == config.RoleGateway {
-				if err := gateway.RestoreTunStateLocked(cfg); err != nil {
+				if err := restoreTunStateLockedFn(cfg); err != nil {
 					ctx.AppendLine(ui.Error(fmt.Sprintf("Error restoring Gateway runtime: %v", err)))
 					return fmt.Errorf("failed to restore gateway runtime: %w", err)
 				}
@@ -260,7 +307,7 @@ func (s *XrayGatewaySyncStep) Run(ctx *ApplyContext) error {
 	if ctx.GatewaySyncRequired {
 		if !xrayActive {
 			ctx.AppendLine(ui.Notice("Gateway runtime synchronization skipped: Xray service is stopped."))
-		} else if err := gateway.SyncDesiredLocked(cfg); err != nil {
+		} else if err := syncDesiredLockedFn(cfg); err != nil {
 			ctx.AppendLine(ui.Error(fmt.Sprintf("Failed to synchronize gateway runtime: %v", err)))
 			return fmt.Errorf("failed to synchronize gateway runtime: %w", err)
 		} else {

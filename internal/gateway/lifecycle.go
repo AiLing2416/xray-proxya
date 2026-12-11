@@ -389,6 +389,28 @@ func syncDesiredLocked(cfg *config.UserConfig) error {
 	return ApplyFirewall(cfg)
 }
 
+// ApplyFirewallAndVerifyLocked applies nftables/policy routing rules and verifies
+// runtime readiness without restarting Xray. Used after an in-process graceful
+// TProxy handover where the new Xray instance is already listening.
+func ApplyFirewallAndVerifyLocked(cfg *config.UserConfig) error {
+	if proxyaSELinux.IsEnforcing() && !proxyaSELinux.InGatewayDomain() {
+		delegated, err := ensureManagementDomainWithLock("system-apply-firewall", true)
+		if err != nil {
+			return err
+		}
+		if delegated {
+			return nil
+		}
+	}
+	if err := ApplyFirewall(cfg); err != nil {
+		return fmt.Errorf("apply gateway firewall: %w", err)
+	}
+	if err := waitForReady(cfg); err != nil {
+		return err
+	}
+	return nil
+}
+
 // ensureManagementDomain re-executes Gateway mutations in the short-lived
 // SELinux domain. On non-SELinux hosts and from the child process it is a no-op.
 func ensureManagementDomain(operation string) (bool, error) {

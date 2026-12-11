@@ -27,6 +27,7 @@ type Options struct {
 	Full   bool
 	DryRun bool
 	Start  bool
+	Hard   bool
 }
 
 func ApplyPending(opts Options) ([]string, error) {
@@ -142,6 +143,9 @@ func applyPendingLocked(opts Options) ([]string, error) {
 			return nil, err
 		}
 		if err := config.ValidateGatewayPorts(cfg); err != nil {
+			return nil, err
+		}
+		if err := config.ValidateGatewayReloadDrain(cfg); err != nil {
 			return nil, err
 		}
 		for _, pf := range cfg.Gateway.PortForwards {
@@ -459,6 +463,13 @@ func BuildImpact(activeCfg, stagingCfg *config.UserConfig) Impact {
 		mark("gateway.domain_rules")
 	}
 
+	if activeCfg.Gateway.ReloadDrain != stagingCfg.Gateway.ReloadDrain {
+		mark("gateway.reload_drain")
+		if (activeCfg.Gateway.EffectiveReloadDrain() > 0) != (stagingCfg.Gateway.EffectiveReloadDrain() > 0) {
+			impact.GatewayRuntimeChanged = true
+		}
+	}
+
 	return impact
 }
 
@@ -621,7 +632,13 @@ func BuildDryRunPreview(activeCfg, stagingCfg *config.UserConfig, impact Impact,
 	if opts.Full || impact.XrayConfigChanged {
 		coreActive := service.IsUnitActive(service.MainUnit)
 		if coreActive {
-			actions = append(actions, "  - Core Service        : [State: Active]  -> Will RESTART")
+			if canGracefulHandover(activeCfg, stagingCfg, opts) {
+				actions = append(actions, fmt.Sprintf("  - Core Service        : [State: Active]  -> Will GRACEFUL RELOAD (drain up to %ds)", stagingCfg.Gateway.EffectiveReloadDrain()))
+			} else if opts.Hard {
+				actions = append(actions, "  - Core Service        : [State: Active]  -> Will RESTART (--hard requested)")
+			} else {
+				actions = append(actions, "  - Core Service        : [State: Active]  -> Will RESTART")
+			}
 		} else {
 			if opts.Start {
 				actions = append(actions, "  - Core Service        : [State: Stopped] -> Will START (--start requested)")

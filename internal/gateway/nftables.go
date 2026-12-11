@@ -149,7 +149,12 @@ func ApplyFirewall(cfg *config.UserConfig) (err error) {
 	if wanIface == "" && !skipManagedNAT && cfg.Gateway.LANEnabled {
 		fmt.Println("⚠️ WAN interface could not be detected (no default route) and none is configured; managed NAT is skipped. Run 'gateway set --wan <iface>' or re-apply once the default route is up.")
 	}
-	rules := buildNFTMultiWithOptions(cfg, lanIfaces, lanCIDRs, lanIPv6CIDRs, wanIface, skipManagedNAT)
+	activeBasePort, drainingPorts := effectiveRuntimeTProxyState(cfg)
+	rules := buildNFTMultiWithRuntimeOptions(cfg, lanIfaces, lanCIDRs, lanIPv6CIDRs, wanIface, nftRuntimeOptions{
+		natDisabled:    skipManagedNAT,
+		tproxyBasePort: activeBasePort,
+		drainingPorts:  drainingPorts,
+	})
 	configDir := filepath.Dir(config.GetConfigPathEx(false))
 	_ = os.MkdirAll(configDir, 0700)
 	f, err := os.CreateTemp(configDir, "xray-proxya-*.nft")
@@ -187,11 +192,11 @@ func ApplyFirewall(cfg *config.UserConfig) (err error) {
 	}
 
 	// 1. Primary TProxy Listeners
-	if err := waitForTProxyListener(cfg.Gateway.EffectiveTProxyPort()); err != nil {
+	if err := waitForTProxyListener(activeBasePort); err != nil {
 		return err
 	}
-	for _, binding := range config.GatewayTProxyBindings(cfg) {
-		if binding.Port != cfg.Gateway.EffectiveTProxyPort() {
+	for _, binding := range config.GatewayTProxyBindingsWithBase(cfg, activeBasePort) {
+		if binding.Port != activeBasePort {
 			if err := waitForTProxyListener(binding.Port); err != nil {
 				return fmt.Errorf("wait for profile %s tproxy listener on port %d: %w", binding.Key, binding.Port, err)
 			}
@@ -409,6 +414,7 @@ func CleanupFirewall() error {
 	record("filter block_guard chain", runDelete("nft", "delete", "chain", "inet", "filter", "block_guard"))
 	record("fw4 forward rules", cleanupTableManagedRules("fw4", "forward"))
 	record("fw4 forward include", removeIfExists(fw4ForwardIncludePath()))
+	record("tproxy runtime state", config.ClearTProxyRuntimeState())
 
 	rules, rulesErr := loadPolicyRules()
 	if rulesErr != nil {
@@ -725,11 +731,12 @@ func Verify(cfg *config.UserConfig) []string {
 		if err := execCommandRun("nft", "list", "table", "inet", tableName); err != nil {
 			problems = append(problems, "nft table inet "+tableName+" is not present")
 		}
-		if !isTProxyPortListening(cfg.Gateway.EffectiveTProxyPort()) {
-			problems = append(problems, fmt.Sprintf("tproxy port %d is not listening", cfg.Gateway.EffectiveTProxyPort()))
+		activeBasePort, _ := effectiveRuntimeTProxyState(cfg)
+		if !isTProxyPortListening(activeBasePort) {
+			problems = append(problems, fmt.Sprintf("tproxy port %d is not listening", activeBasePort))
 		}
-		for _, binding := range config.GatewayTProxyBindings(cfg) {
-			if binding.Port != cfg.Gateway.EffectiveTProxyPort() && !isTProxyPortListening(binding.Port) {
+		for _, binding := range config.GatewayTProxyBindingsWithBase(cfg, activeBasePort) {
+			if binding.Port != activeBasePort && !isTProxyPortListening(binding.Port) {
 				problems = append(problems, fmt.Sprintf("tproxy port %d (profile %s) is not listening", binding.Port, binding.Key))
 			}
 		}
@@ -1354,27 +1361,66 @@ func ruleTProxyFamily(r config.GatewayRule) string {
 	return "ip "
 }
 
+type nftRuntimeOptions struct {
+	natDisabled             bool
+	tproxyBasePort          int
+	drainingPorts           []int
+	enableSocketTransparent bool
+}
+
+func effectiveRuntimeTProxyState(cfg *config.UserConfig) (int, []int) {
+	basePort := config.DefaultTProxyPort
+	if cfg != nil {
+		basePort = cfg.Gateway.EffectiveTProxyPort()
+	}
+	st, err := config.LoadTProxyRuntimeState()
+	if err != nil || st == nil {
+		return basePort, nil
+	}
+	if st.ActiveBasePort > 0 {
+		basePort = st.ActiveBasePort
+	}
+	return basePort, append([]int(nil), st.DrainingPorts...)
+}
+
 func buildNFTMulti(cfg *config.UserConfig, lanIfaces []string, lanCIDRs, lanIPv6CIDRs []string, wanIface string) string {
 	return buildNFTMultiWithOptions(cfg, lanIfaces, lanCIDRs, lanIPv6CIDRs, wanIface, cfg != nil && cfg.Gateway.NATDisabled)
 }
 
 func buildNFTMultiWithOptions(cfg *config.UserConfig, lanIfaces []string, lanCIDRs, lanIPv6CIDRs []string, wanIface string, natDisabled bool) string {
+	return buildNFTMultiWithRuntimeOptions(cfg, lanIfaces, lanCIDRs, lanIPv6CIDRs, wanIface, nftRuntimeOptions{
+		natDisabled: natDisabled,
+	})
+}
+
+func buildNFTMultiWithRuntimeOptions(cfg *config.UserConfig, lanIfaces []string, lanCIDRs, lanIPv6CIDRs []string, wanIface string, opts nftRuntimeOptions) string {
 	var b strings.Builder
-	basePort := cfg.Gateway.EffectiveTProxyPort()
-	tproxyPorts := config.GatewayTProxyPorts(cfg)
+	natDisabled := opts.natDisabled
+	basePort := opts.tproxyBasePort
+	if basePort <= 0 {
+		basePort = cfg.Gateway.EffectiveTProxyPort()
+	}
+	tproxyPorts := config.GatewayTProxyPortsWithBase(cfg, basePort)
 	isoIfaces := cfg.Gateway.EffectiveIsolatedInterfaces()
 	dnsMode := cfg.Gateway.EffectiveDNSMode()
 	localPlan := resolveLocalProxyPlan(cfg, tproxyPorts)
 	localPort, localProxyActive := localPlan.TProxyPort, localPlan.UseTProxy
 	blockEntries := blockGuardEntries(cfg)
 	sortedRules := sortedAllClientRules(cfg)
+	enableTransparent := opts.enableSocketTransparent || cfg.Gateway.EffectiveReloadDrain() > 0 || len(opts.drainingPorts) > 0
 
 	var allPorts []int
 	seenPort := make(map[int]bool)
 	allPorts = append(allPorts, basePort)
 	seenPort[basePort] = true
 	for _, p := range tproxyPorts {
-		if !seenPort[p] {
+		if p > 0 && !seenPort[p] {
+			seenPort[p] = true
+			allPorts = append(allPorts, p)
+		}
+	}
+	for _, p := range opts.drainingPorts {
+		if p > 0 && !seenPort[p] {
 			seenPort[p] = true
 			allPorts = append(allPorts, p)
 		}
@@ -1420,6 +1466,9 @@ func buildNFTMultiWithOptions(cfg *config.UserConfig, lanIfaces []string, lanCID
 		// Handle host-originated loopback traffic redirected by policy table 100
 		// before LAN rules so host local_relay never hits LAN client rules.
 		if localProxyActive {
+			if enableTransparent {
+				b.WriteString("        iifname \"lo\" meta mark " + tunMark + " meta l4proto tcp socket transparent 1 meta mark set " + tunMark + " accept\n")
+			}
 			b.WriteString("        iifname \"lo\" meta mark " + tunMark + " meta l4proto { tcp, udp } tproxy to :" + strconv.Itoa(localPort) + " meta mark set " + tunMark + " accept\n")
 		}
 		b.WriteString("        iifname \"lo\" return\n")
@@ -1437,6 +1486,9 @@ func buildNFTMultiWithOptions(cfg *config.UserConfig, lanIfaces []string, lanCID
 				b.WriteString("        iifname != " + nftIfaceList(lanIfaces) + " return\n")
 			} else {
 				b.WriteString("        return\n")
+			}
+			if enableTransparent {
+				b.WriteString("        meta l4proto tcp socket transparent 1 meta mark set " + tunMark + " accept\n")
 			}
 			if dnsMode == config.DNSModeIntercept {
 				b.WriteString("        iifname != \"lo\" fib daddr type local meta l4proto != { tcp, udp } return\n")

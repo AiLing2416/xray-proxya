@@ -1,15 +1,12 @@
 package main
 
 import (
-	"context"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"os/signal"
-	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -17,7 +14,7 @@ import (
 	"xray-proxya/internal/config"
 	"xray-proxya/internal/endpoint"
 	"xray-proxya/internal/gateway"
-	"xray-proxya/internal/gatewayfailover"
+	"xray-proxya/internal/gracefulreload"
 	"xray-proxya/internal/mirror"
 	"xray-proxya/internal/pathd"
 	"xray-proxya/internal/pathtun"
@@ -82,7 +79,6 @@ var runCmd = &cobra.Command{
 			}
 		}
 
-		confPath := filepath.Join(config.GetConfigDir(), "config.active.json")
 		overrides := make(map[string]int)
 		pathdPort := 0
 		gatewayState := cfg.Gateway.State
@@ -120,18 +116,7 @@ var runCmd = &cobra.Command{
 			quotaMonitor = quota.NewMonitor()
 		}
 
-		var failoverCtrl *gatewayfailover.Controller
-		stopFailover := func() {
-			if failoverCtrl != nil {
-				failoverCtrl.Stop()
-				failoverCtrl = nil
-			}
-			_ = gatewayfailover.ClearStateFile("")
-		}
-
-		startProcess := func(currentCfg *config.UserConfig) (*exec.Cmd, chan error, error) {
-			stopFailover()
-
+		reconcileDynamicEndpoints := func(currentCfg *config.UserConfig) {
 			// Reconcile dynamic-v6 endpoints asynchronously in the background so Xray starts immediately.
 			// Endpoints only provide addresses for subscription links and are not consumed directly by Xray core.
 			endpointsToReconcile := make(map[string]config.EndpointConfig)
@@ -158,72 +143,23 @@ var runCmd = &cobra.Command{
 					}
 				}(endpointsToReconcile)
 			}
-
-			fmt.Println("→ Generating configuration...")
-			jsonData, err := xray.GenerateXrayJSON(currentCfg, overrides, "")
-			if err != nil {
-				return nil, nil, err
-			}
-			if err := os.WriteFile(confPath, jsonData, 0644); err != nil {
-				return nil, nil, err
-			}
-
-			fmt.Println("→ Starting Xray core in foreground...")
-			nextFailover := gatewayfailover.NewRuntimeController(currentCfg, currentCfg.APIInbound, func(msg string) {
-				fmt.Println(msg)
-			})
-			var process *exec.Cmd
-			var stdoutTap, stderrTap *gatewayfailover.LogTapWriter
-			if nextFailover != nil {
-				stdoutTap = gatewayfailover.NewLogTapWriter(os.Stdout, true, nextFailover.ObserveLogLine)
-				stderrTap = gatewayfailover.NewLogTapWriter(os.Stderr, true, nextFailover.ObserveLogLine)
-				process, err = startXrayWithWriters(confPath, stdoutTap, stderrTap)
-			} else {
-				process, err = xray.StartXray(confPath)
-			}
-			if err != nil {
-				return nil, nil, err
-			}
-			if nextFailover != nil {
-				failoverCtrl = nextFailover
-				failoverCtrl.Start(context.Background())
-				fmt.Printf("→ Passive failover monitoring active (%d balancer(s))\n", len(failoverCtrl.Snapshot().Balancers))
-			}
-			waitCh := make(chan error, 1)
-			go func() {
-				waitErr := process.Wait()
-				if stdoutTap != nil {
-					stdoutTap.Flush()
-				}
-				if stderrTap != nil {
-					stderrTap.Flush()
-				}
-				waitCh <- waitErr
-			}()
-			return process, waitCh, nil
 		}
 
-		stopProcess := func(process *exec.Cmd, waitCh chan error) error {
-			stopFailover()
-			if process == nil || process.Process == nil {
-				return nil
-			}
-			_ = process.Process.Signal(syscall.SIGTERM)
-			select {
-			case err := <-waitCh:
-				return err
-			case <-time.After(5 * time.Second):
-				_ = process.Process.Kill()
-				return <-waitCh
-			}
-		}
+		supervisor := gracefulreload.NewSupervisor(gracefulreload.SupervisorConfig{
+			ConfigDir:     config.GetConfigDir(),
+			BaseOverrides: overrides,
+		})
 
+		var controlServer *gracefulreload.ControlServer
 		var skinServers []io.Closer
 		var pathTunManager *pathtun.Manager
 		var pathClient *pathd.IdleClient
 		var pathRuntimeStop chan struct{}
 		cleanup := func() {
-			stopFailover()
+			if controlServer != nil {
+				_ = controlServer.Close()
+				controlServer = nil
+			}
 			for _, s := range skinServers {
 				_ = s.Close()
 			}
@@ -362,10 +298,16 @@ var runCmd = &cobra.Command{
 			}
 		}
 
-		process, waitCh, err := startProcess(cfg)
-		if err != nil {
+		reconcileDynamicEndpoints(cfg)
+		if err := supervisor.StartInitial(cfg); err != nil {
 			cleanup()
 			return fmt.Errorf("start Xray: %w", err)
+		}
+		if cfg.Role == config.RoleGateway {
+			controlServer, err = gracefulreload.StartControlServer(gracefulreload.ControlSocketPath(), supervisor.HandleRequest)
+			if err != nil {
+				fmt.Printf("▲ Graceful reload control socket unavailable: %v\n", err)
+			}
 		}
 		if pathdEnabled {
 			idle := time.Duration(pathEndpoint.IdleSeconds) * time.Second
@@ -382,7 +324,7 @@ var runCmd = &cobra.Command{
 			})
 			if err != nil {
 				if markerErr := config.SetPathTunDisabled(true); markerErr != nil {
-					_ = stopProcess(process, waitCh)
+					supervisor.StopAll()
 					cleanup()
 					return fmt.Errorf("create PathLink TUN: %w (record runtime state: %v)", err, markerErr)
 				}
@@ -395,7 +337,7 @@ var runCmd = &cobra.Command{
 					pathTunManager = nil
 					_ = pathClient.Close()
 					pathClient = nil
-					_ = stopProcess(process, waitCh)
+					supervisor.StopAll()
 					cleanup()
 					return fmt.Errorf("record PathLink TUN runtime state: %w", markerErr)
 				}
@@ -429,7 +371,7 @@ var runCmd = &cobra.Command{
 		if !(cfg.Role == config.RoleGateway && proxyaSELinux.IsEnforcing() && !proxyaSELinux.InGatewayDomain()) {
 			if err := gateway.RestoreTunState(cfg); err != nil {
 				fmt.Printf("✖ Failed to restore gateway runtime state: %v\n", err)
-				_ = stopProcess(process, waitCh)
+				supervisor.StopAll()
 				cleanup()
 				return fmt.Errorf("restore gateway runtime state: %w", err)
 			}
@@ -464,10 +406,11 @@ var runCmd = &cobra.Command{
 				}
 			case sig := <-sigChan:
 				fmt.Printf("\n🛑 Stopping Xray (%s)...\n", sig)
-				_ = stopProcess(process, waitCh)
+				supervisor.StopAll()
 				cleanup()
 				return nil
-			case err := <-waitCh:
+			case err := <-supervisor.ActiveExitCh():
+				supervisor.StopAll()
 				cleanup()
 				if err != nil {
 					fmt.Printf("\n✖ Xray core exited unexpectedly: %v\n", err)
@@ -497,20 +440,19 @@ var runCmd = &cobra.Command{
 					}
 					fmt.Println("→ Reloading Xray to apply guest quota changes...")
 					restartErr := config.WithLifecycleLock(func() error {
-						_ = stopProcess(process, waitCh)
 						quotaMonitor.Reset()
 						if err := quotaMonitor.Save(); err != nil {
 							fmt.Printf("▲ Failed to reset quota monitor state: %v\n", err)
 						}
-						process, waitCh, err = startProcess(cfg)
-						if err != nil {
+						reconcileDynamicEndpoints(cfg)
+						if err := supervisor.HardRestart(cfg); err != nil {
 							return fmt.Errorf("restart Xray after quota update: %w", err)
 						}
 						return gateway.RestoreTunStateLocked(cfg)
 					})
 					if restartErr != nil {
 						fmt.Printf("✖ Failed to restart Xray after quota update: %v\n", restartErr)
-						_ = stopProcess(process, waitCh)
+						supervisor.StopAll()
 						cleanup()
 						return fmt.Errorf("restart Xray after quota update: %w", restartErr)
 					}
@@ -591,18 +533,6 @@ func auditConfigPorts(cfg *config.UserConfig, runAudit bool) (bool, error) {
 		}
 	}
 	return changed, nil
-}
-
-func startXrayWithWriters(configPath string, stdout, stderr io.Writer) (*exec.Cmd, error) {
-	bin := xray.GetXrayBinaryPath()
-	cmd := exec.Command(bin, "run", "-c", configPath)
-	cmd.Env = append(os.Environ(), "XRAY_LOCATION_ASSET="+xray.GetXrayAssetPath())
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
-	if err := cmd.Start(); err != nil {
-		return nil, err
-	}
-	return cmd, nil
 }
 
 func init() {

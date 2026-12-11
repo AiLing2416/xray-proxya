@@ -1181,6 +1181,23 @@ var gatewaySystemRestoreCmd = &cobra.Command{
 	},
 }
 
+var gatewaySystemApplyFirewallCmd = &cobra.Command{
+	Use:    "system-apply-firewall",
+	Short:  "Apply Gateway firewall rules and verify readiness from the SELinux management domain",
+	Args:   cobra.NoArgs,
+	Hidden: true,
+	RunE: func(cmd *cobra.Command, args []string) error {
+		cfg, err := config.LoadConfig()
+		if err != nil {
+			return fmt.Errorf("load active config: %w", err)
+		}
+		if err := gateway.ApplyFirewallAndVerifyLocked(cfg); err != nil {
+			return fmt.Errorf("apply gateway firewall: %w", err)
+		}
+		return nil
+	},
+}
+
 func runGatewayManagement(operation string) error {
 	if !proxyaSELinux.IsEnforcing() || proxyaSELinux.InGatewayDomain() {
 		if operation == "system-up" {
@@ -1662,6 +1679,7 @@ func init() {
 		gatewaySystemDownCmd,
 		gatewaySystemSyncCmd,
 		gatewaySystemRestoreCmd,
+		gatewaySystemApplyFirewallCmd,
 		gatewayCheckCmd,
 		gatewayDiffCmd,
 		gatewayTestCmd,

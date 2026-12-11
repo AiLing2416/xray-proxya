@@ -40,6 +40,7 @@ func Generate(gw *config.GatewayConfig) string {
 	b.WriteString("#    * <q> can be 'udp', 'tcp', 'block', 'direct', or an active relay alias.\n")
 	b.WriteString("#    * Global split defaults: set tcp_relay <t>, set udp_relay <u>, set quic <udp|tcp|block>\n")
 	b.WriteString("#    * Passive failover: set failover <passive|off>, set failover_probe_url <http(s)://url|off>\n")
+	b.WriteString("#    * Graceful reload: set reload_drain <seconds> (0 = disabled, 1..86400)\n")
 	b.WriteString("#\n")
 	b.WriteString("# 4. Port Forwarding & Internal DNS / Hosts:\n")
 	b.WriteString("#    forward <wan_port> -> <target>:<port> [proto=tcp|udp]\n")
@@ -161,6 +162,10 @@ func Generate(gw *config.GatewayConfig) string {
 	}
 	if gw.TProxyPort > 0 && gw.TProxyPort != config.DefaultTProxyPort {
 		b.WriteString(fmt.Sprintf("set tproxy_port %d\n", gw.TProxyPort))
+		hasGlobal = true
+	}
+	if gw.ReloadDrain > 0 {
+		b.WriteString(fmt.Sprintf("set reload_drain %d\n", gw.ReloadDrain))
 		hasGlobal = true
 	}
 	if len(gw.BypassCountries) > 0 {

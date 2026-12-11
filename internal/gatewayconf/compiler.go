@@ -305,6 +305,12 @@ func Compile(ast *ConfigAST, opts ...CompileOption) (*config.GatewayConfig, erro
 				return nil, &CompileError{Line: s.Line, Msg: fmt.Sprintf("invalid tproxy_port %q: must be between 1 and 65535", v)}
 			}
 			gwConfig.TProxyPort = port
+		case "reload_drain":
+			secs, err := strconv.Atoi(v)
+			if err != nil || secs < 0 || secs > config.MaxReloadDrainSeconds {
+				return nil, &CompileError{Line: s.Line, Msg: fmt.Sprintf("invalid reload_drain %q: must be an integer between 0 and %d seconds", v, config.MaxReloadDrainSeconds)}
+			}
+			gwConfig.ReloadDrain = secs
 		case "bypass_countries":
 			parts := strings.Split(v, ",")
 			var countries []string

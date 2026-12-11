@@ -38,6 +38,9 @@ const (
 const (
 	DefaultTProxyPort = 53905
 
+	// MaxReloadDrainSeconds is the upper bound for gateway reload_drain (24 hours).
+	MaxReloadDrainSeconds = 86400
+
 	// tproxyPortSpan is the number of consecutive ports (base + relay offsets)
 	// that must be free for a base port to be accepted.
 	tproxyPortSpan = 8
@@ -670,6 +673,7 @@ type GatewayConfig struct {
 	Rules                []GatewayRule       `json:"rules,omitempty"`
 	DomainRules          []GatewayDomainRule `json:"domain_rules,omitempty"`
 	TProxyPort           int                 `json:"tproxy_port,omitempty"`
+	ReloadDrain          int                 `json:"reload_drain,omitempty"` // TProxy graceful handover drain window in seconds (0 = disabled, 1..86400)
 	BypassDNS            []string            `json:"bypass_dns,omitempty"`
 	State                string              `json:"state,omitempty"` // "disabled", "forward-only", "proxy"
 	BypassCountries      []string            `json:"bypass_countries,omitempty"`
@@ -987,6 +991,26 @@ func (g GatewayConfig) EffectiveTProxyPort() int {
 		return g.TProxyPort
 	}
 	return DefaultTProxyPort
+}
+
+// EffectiveReloadDrain returns the configured TProxy graceful handover drain
+// window in seconds, or 0 when disabled.
+func (g GatewayConfig) EffectiveReloadDrain() int {
+	if g.ReloadDrain > 0 {
+		return g.ReloadDrain
+	}
+	return 0
+}
+
+// ValidateGatewayReloadDrain checks that Gateway.ReloadDrain is within 0..MaxReloadDrainSeconds.
+func ValidateGatewayReloadDrain(cfg *UserConfig) error {
+	if cfg == nil {
+		return nil
+	}
+	if cfg.Gateway.ReloadDrain < 0 || cfg.Gateway.ReloadDrain > MaxReloadDrainSeconds {
+		return fmt.Errorf("invalid reload_drain %d: must be between 0 and %d seconds", cfg.Gateway.ReloadDrain, MaxReloadDrainSeconds)
+	}
+	return nil
 }
 
 // NormalizeGatewayTarget trims a gateway target and canonicalizes "direct" and "block" to lowercase.
@@ -2206,7 +2230,18 @@ func GatewayTProxyBindings(userCfg *UserConfig) []GatewayTProxyBinding {
 	if userCfg == nil {
 		return nil
 	}
-	basePort := userCfg.Gateway.EffectiveTProxyPort()
+	return GatewayTProxyBindingsWithBase(userCfg, userCfg.Gateway.EffectiveTProxyPort())
+}
+
+// GatewayTProxyBindingsWithBase returns the deterministically ordered list of
+// GatewayTProxyBinding entries anchored at basePort (basePort + idx).
+func GatewayTProxyBindingsWithBase(userCfg *UserConfig, basePort int) []GatewayTProxyBinding {
+	if userCfg == nil {
+		return nil
+	}
+	if basePort <= 0 {
+		basePort = userCfg.Gateway.EffectiveTProxyPort()
+	}
 	globalQUIC := userCfg.Gateway.EffectiveQUICPolicy()
 	var bindings []GatewayTProxyBinding
 	seen := make(map[string]bool)
@@ -2245,7 +2280,15 @@ func GatewayTProxyBindings(userCfg *UserConfig) []GatewayTProxyBinding {
 // For non-split single-relay profiles, the profile key equals the relay alias, preserving
 // full backward compatibility.
 func GatewayTProxyPorts(userCfg *UserConfig) map[string]int {
-	bindings := GatewayTProxyBindings(userCfg)
+	if userCfg == nil {
+		return nil
+	}
+	return GatewayTProxyPortsWithBase(userCfg, userCfg.Gateway.EffectiveTProxyPort())
+}
+
+// GatewayTProxyPortsWithBase returns a map of profile keys to TProxy ports anchored at basePort.
+func GatewayTProxyPortsWithBase(userCfg *UserConfig, basePort int) map[string]int {
+	bindings := GatewayTProxyBindingsWithBase(userCfg, basePort)
 	ports := make(map[string]int, len(bindings))
 	for _, b := range bindings {
 		ports[b.Key] = b.Port
