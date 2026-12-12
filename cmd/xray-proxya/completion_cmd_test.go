@@ -587,7 +587,7 @@ func TestBashLayoutFrameworkAndProfileBlock(t *testing.T) {
 	if !strings.Contains(block, "/usr/share/bash-completion/bash_completion") {
 		t.Errorf("profile block missing system framework candidate:\n%s", block)
 	}
-	if !strings.Contains(block, `_get_comp_words_by_ref() { _comp_get_words "$@" }`) {
+	if !strings.Contains(block, `_get_comp_words_by_ref() { _comp_get_words "$@"; }`) {
 		t.Errorf("profile block missing _comp_get_words compat alias:\n%s", block)
 	}
 }
