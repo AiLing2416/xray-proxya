@@ -49,19 +49,19 @@ func TestRenderSingleCard(t *testing.T) {
 	res := sampleSpeedResult()
 	out := RenderSingleCard(res)
 
-	if !strings.Contains(out, "[JP-TK] (Provider: Cloudflare)") {
+	if !strings.Contains(out, "▸ JP-TK │ Provider: Cloudflare") {
 		t.Fatalf("missing header: %s", out)
 	}
-	if !strings.Contains(out, "Download  : 85.42 Mbps (Peak: 102.10 Mbps | Low 20%: 71.20 Mbps)") {
+	if !strings.Contains(out, "Download  : 85.42 Mbps (Peak: 102.10 Mbps │ Low 20%: 71.20 Mbps)") {
 		t.Fatalf("missing download line: %s", out)
 	}
-	if !strings.Contains(out, "Upload    : 32.15 Mbps (Peak: 38.40 Mbps | Low 20%: 28.50 Mbps)") {
+	if !strings.Contains(out, "Upload    : 32.15 Mbps (Peak: 38.40 Mbps │ Low 20%: 28.50 Mbps)") {
 		t.Fatalf("missing upload line: %s", out)
 	}
 	if !strings.Contains(out, "Data      : ↓ 25.00 MB / ↑ 10.00 MB (Time: 4.8s)") {
 		t.Fatalf("missing data line: %s", out)
 	}
-	if !strings.Contains(out, "Latency   : Idle: 42ms | Load: 58ms (+16ms) | Loss: 0.0%") {
+	if !strings.Contains(out, "Latency   : Idle: 42ms │ Load: 58ms (+16ms) │ Loss: 0.0%") {
 		t.Fatalf("missing latency line: %s", out)
 	}
 }
@@ -201,9 +201,9 @@ func TestLatencyProber(t *testing.T) {
 
 func TestApplyBrowserHeaders(t *testing.T) {
 	providers := []struct {
-		provider     Provider
-		wantOrigin   string
-		wantReferer  string
+		provider    Provider
+		wantOrigin  string
+		wantReferer string
 	}{
 		{
 			provider:    &CloudflareProvider{},
@@ -410,10 +410,10 @@ func TestSingleStreamDownload(t *testing.T) {
 
 func TestCalculateAdaptiveSize(t *testing.T) {
 	tests := []struct {
-		name       string
-		probeBps   float64
-		targetSec  float64
-		wantBytes  int64
+		name      string
+		probeBps  float64
+		targetSec float64
+		wantBytes int64
 	}{
 		{
 			name:      "low speed 1Mbps clamped to min 2MB",
@@ -918,7 +918,7 @@ func TestProgressRenderer_FormatCurrentLine(t *testing.T) {
 		StepGain:    96,
 	}
 	line = r.formatCurrentLine("⠴")
-	if !strings.Contains(line, "⠴ [hk-01] Download (4 streams): 58.20 MB | 142.50 Mbps (stability: 96%)") {
+	if !strings.Contains(line, "⠴ [hk-01] Download (4 streams): 58.20 MB │ 142.50 Mbps (stability: 96%)") {
 		t.Errorf("unexpected auto_sustaining line: %s", line)
 	}
 
@@ -932,7 +932,7 @@ func TestProgressRenderer_FormatCurrentLine(t *testing.T) {
 		CurrentBps:  86400000,
 	}
 	line = r.formatCurrentLine("⠸")
-	if !strings.Contains(line, "⠸ [hk-01] Download: [████████████░░░░░░]  65%  16.30 MB / 25.00 MB | 86.40 Mbps") {
+	if !strings.Contains(line, "⠸ [hk-01] Download: [████████████░░░░░░]  65%  16.30 MB / 25.00 MB │ 86.40 Mbps") {
 		t.Errorf("unexpected standard download line: %s", line)
 	}
 	if !strings.Contains(line, "ETA:") {
@@ -949,7 +949,7 @@ func TestProgressRenderer_FormatCurrentLine(t *testing.T) {
 		StepGain:    94,
 	}
 	line = r.formatCurrentLine("⠸")
-	if !strings.Contains(line, "⠸ [hk-01] Upload (2 streams): 18.50 MB | 32.10 Mbps (stability: 94%)") {
+	if !strings.Contains(line, "⠸ [hk-01] Upload (2 streams): 18.50 MB │ 32.10 Mbps (stability: 94%)") {
 		t.Errorf("unexpected upload line: %s", line)
 	}
 
@@ -985,7 +985,7 @@ func TestProgressRenderer_FormatCurrentLine(t *testing.T) {
 		CurrentBps:    86400000,
 	}
 	line = r.formatCurrentLine("⠸")
-	if !strings.Contains(line, "⠸ [hk-01] Download (2 streams): [████████████░░░░░░]  65%  6.5s / 10s (16.30 MB) | 86.40 Mbps (left: 3.5s)") {
+	if !strings.Contains(line, "⠸ [hk-01] Download (2 streams): [████████████░░░░░░]  65%  6.5s / 10s (16.30 MB) │ 86.40 Mbps (left: 3.5s)") {
 		t.Errorf("unexpected time-based download line: %s", line)
 	}
 
@@ -1000,7 +1000,7 @@ func TestProgressRenderer_FormatCurrentLine(t *testing.T) {
 		StepGain:    96,
 	}
 	line = r.formatCurrentLine("⠴")
-	if !strings.Contains(line, "⠴ [hk-01] Download (4 streams): 6.0s (58.20 MB) | 142.50 Mbps (stability: 96%)") {
+	if !strings.Contains(line, "⠴ [hk-01] Download (4 streams): 6.0s (58.20 MB) │ 142.50 Mbps (stability: 96%)") {
 		t.Errorf("unexpected time-based auto_sustaining line: %s", line)
 	}
 
@@ -1014,7 +1014,7 @@ func TestProgressRenderer_FormatCurrentLine(t *testing.T) {
 		CurrentBps:  145000000,
 	}
 	line = r.formatCurrentLine("⠴")
-	if !strings.Contains(line, "⠴ [hk-01] Download (4 streams): 3.6s (65.40 MB) | 145.00 Mbps (converged)") {
+	if !strings.Contains(line, "⠴ [hk-01] Download (4 streams): 3.6s (65.40 MB) │ 145.00 Mbps (converged)") {
 		t.Errorf("unexpected auto_converged line: %s", line)
 	}
 }
@@ -1048,7 +1048,7 @@ func TestProgressRenderer_NonTTY_Fallback(t *testing.T) {
 	res := sampleSpeedResult()
 	r.CompleteNode(res)
 	out2 := buf.String()
-	if !strings.Contains(out2, "[JP-TK] Done: ↓ 85.42 Mbps | ↑ 32.15 Mbps | Ping 42ms\n") {
+	if !strings.Contains(out2, "[JP-TK] Done: ↓ 85.42 Mbps │ ↑ 32.15 Mbps │ Ping 42ms\n") {
 		t.Errorf("expected non-TTY done summary, got: %q", out2)
 	}
 	if strings.Contains(out2, "\r") || strings.Contains(out2, "\033") {
@@ -1402,8 +1402,8 @@ func TestSpeedSampleCollection(t *testing.T) {
 func TestRenderSparkline(t *testing.T) {
 	// 1. Empty samples
 	spEmpty := RenderSparkline(nil, 10)
-	if spEmpty != "----------" {
-		t.Errorf("expected '----------', got %q", spEmpty)
+	if spEmpty != "░░░░░░░░░░" {
+		t.Errorf("expected '░░░░░░░░░░', got %q", spEmpty)
 	}
 
 	// 2. All zero samples
@@ -1696,16 +1696,10 @@ func TestRenderSingleCard_ErrorSymbol(t *testing.T) {
 		Error:    "dial timeout",
 	}
 	out := RenderSingleCard(res)
-	if !strings.Contains(out, "✖ Error: dial timeout") {
+	if !strings.Contains(out, "✖ dial timeout") {
 		t.Errorf("expected monochrome ✖ Error symbol, got: %q", out)
 	}
 	if strings.Contains(out, "❌") {
 		t.Errorf("unexpected emoji ❌ in output: %q", out)
 	}
 }
-
-
-
-
-
-

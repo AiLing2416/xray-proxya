@@ -33,14 +33,13 @@ func RenderSingleCardStyled(r *InfoResult, colorEnabled bool) string {
 	if r == nil {
 		return ""
 	}
-	if r.Error != "" {
-		return fmt.Sprintf("[%s]\n  %s\n", r.Alias, ui.Red("FAIL: "+r.Error, colorEnabled))
-	}
-
 	var sb strings.Builder
-	aliasHeader := r.Alias
-	if aliasHeader != "" {
-		sb.WriteString(fmt.Sprintf("[%s]\n", aliasHeader))
+	if r.Alias != "" {
+		sb.WriteString(fmt.Sprintf("▸ %s\n", ui.BoldCyan(r.Alias, colorEnabled)))
+	}
+	if r.Error != "" {
+		sb.WriteString(fmt.Sprintf("  %s %s\n", ui.Red(ui.SymCross, colorEnabled), r.Error))
+		return sb.String()
 	}
 
 	// 1. Exit IP
@@ -53,11 +52,11 @@ func RenderSingleCardStyled(r *InfoResult, colorEnabled bool) string {
 			v4 = ui.Red("FAIL", colorEnabled)
 		}
 		if v6 == "" {
-			v6 = ui.Gray("N/A", colorEnabled)
+			v6 = ui.Gray("-", colorEnabled)
 		}
 	case IPFamilyIPv6:
 		if v4 == "" {
-			v4 = ui.Gray("N/A", colorEnabled)
+			v4 = ui.Gray("-", colorEnabled)
 		}
 		if v6 == "" {
 			v6 = ui.Red("FAIL", colorEnabled)
@@ -67,16 +66,16 @@ func RenderSingleCardStyled(r *InfoResult, colorEnabled bool) string {
 			v4 = ui.Red("FAIL", colorEnabled)
 		}
 		if v6 == "" {
-			v6 = ui.Gray("N/A", colorEnabled)
+			v6 = ui.Gray("-", colorEnabled)
 		}
 	}
-	sb.WriteString(fmt.Sprintf("Exit IP   : IPv4: %s | IPv6: %s\n", v4, v6))
+	sb.WriteString(fmt.Sprintf("  Exit IP   : IPv4: %s │ IPv6: %s\n", v4, v6))
 
 	// 2. Geo / ASN
 	loc := formatLocation(r.Profile)
 	asnOrg := formatASNOrg(r.Profile)
 	typeRisk := formatTypeRisk(r.Profile)
-	sb.WriteString(fmt.Sprintf("Geo / ASN : %s | %s [%s]\n", loc, asnOrg, typeRisk))
+	sb.WriteString(fmt.Sprintf("  Geo / ASN : %s │ %s [%s]\n", loc, asnOrg, typeRisk))
 
 	// 3. Timezone (Only in ModeFull)
 	if r.Mode == ModeFull {
@@ -86,22 +85,22 @@ func RenderSingleCardStyled(r *InfoResult, colorEnabled bool) string {
 		}
 		lt := r.Profile.LocalTime
 		if lt == "" {
-			lt = "N/A"
+			lt = "-"
 		}
-		sb.WriteString(fmt.Sprintf("Timezone  : %s (Local Time: %s)\n", tz, lt))
+		sb.WriteString(fmt.Sprintf("  Timezone  : %s (Local Time: %s)\n", tz, lt))
 	}
 
 	// 4. Streaming
 	nf := formatUnlockCard(r.Streaming.Netflix, "Yes", colorEnabled)
 	ds := formatUnlockCard(r.Streaming.Disney, "Yes", colorEnabled)
 	tk := formatUnlockCard(r.Streaming.TikTok, "Yes", colorEnabled)
-	sb.WriteString(fmt.Sprintf("Streaming : Netflix: %s | Disney+: %s | TikTok: %s\n", nf, ds, tk))
+	sb.WriteString(fmt.Sprintf("  Streaming : Netflix: %s │ Disney+: %s │ TikTok: %s\n", nf, ds, tk))
 
 	// 5. AI / Web
 	gg := formatUnlockCard(r.General.Google, "Yes", colorEnabled)
 	oa := formatUnlockCard(r.General.OpenAI, "Yes", colorEnabled)
 	cl := formatUnlockCard(r.General.Claude, "Yes", colorEnabled)
-	sb.WriteString(fmt.Sprintf("AI / Web  : Google: %s | OpenAI: %s | Claude: %s\n", gg, oa, cl))
+	sb.WriteString(fmt.Sprintf("  AI / Web  : Google: %s │ OpenAI: %s │ Claude: %s\n", gg, oa, cl))
 
 	return sb.String()
 }
@@ -129,9 +128,9 @@ func RenderTableStyled(results []*InfoResult, colorEnabled bool) string {
 		}
 
 		if r.Error != "" {
-			failText := "FAIL: " + r.Error
+			failText := ui.SymCross + " " + r.Error
 			if colorEnabled {
-				failText = ui.Red("FAIL: ", true) + r.Error
+				failText = ui.Red(ui.SymCross+" ", true) + r.Error
 			}
 			table.AddSpannedRow(failText, r.Alias)
 			continue
@@ -155,8 +154,11 @@ func FormatDoneSummary(r *InfoResult) string {
 	if r == nil {
 		return "Done"
 	}
-	if r.Error != "" {
-		return "Failed: " + r.Error
+	if r.Failed() {
+		if r.Error != "" {
+			return "Failed: " + r.Error
+		}
+		return "Failed: exit IP unreachable"
 	}
 
 	loc := r.Profile.CountryCode
@@ -184,7 +186,7 @@ func FormatDoneSummary(r *InfoResult) string {
 		parts = append(parts, "AI: Yes")
 	}
 
-	return "Done: " + strings.Join(parts, " | ")
+	return "Done: " + strings.Join(parts, " │ ")
 }
 
 func formatLocation(p LandingProfile) string {
@@ -201,7 +203,7 @@ func formatLocation(p LandingProfile) string {
 
 	loc := strings.Join(parts, ", ")
 	if loc == "" {
-		loc = "N/A"
+		loc = "-"
 	}
 	if p.CountryCode != "" {
 		loc = fmt.Sprintf("%s [%s]", loc, p.CountryCode)
@@ -211,12 +213,15 @@ func formatLocation(p LandingProfile) string {
 
 func formatASNOrg(p LandingProfile) string {
 	asn := strings.TrimSpace(p.ASN)
-	if asn == "" {
-		asn = "N/A"
+	if asn == "" || asn == "N/A" {
+		asn = "-"
 	}
 	org := strings.TrimSpace(p.Org)
 	if org == "" || org == "N/A" || org == asn {
 		return asn
+	}
+	if asn == "-" {
+		return org
 	}
 	if strings.HasPrefix(org, asn) {
 		return org
@@ -226,12 +231,12 @@ func formatASNOrg(p LandingProfile) string {
 
 func formatTypeRisk(p LandingProfile) string {
 	t := p.ASNType
-	if t == "" {
-		t = "N/A"
+	if t == "" || t == "N/A" {
+		t = "-"
 	}
 	priv := p.Privacy
-	if priv == "" {
-		priv = "N/A"
+	if priv == "" || priv == "N/A" {
+		priv = "-"
 	}
 	return fmt.Sprintf("%s/%s", t, priv)
 }
@@ -262,7 +267,7 @@ func formatUnlockCard(item UnlockItem, fallback string, colorEnabled bool) strin
 	case StatusError:
 		return ui.Red("Fail", colorEnabled)
 	default:
-		return ui.Gray("N/A", colorEnabled)
+		return ui.Gray("-", colorEnabled)
 	}
 }
 
@@ -290,7 +295,7 @@ func formatUnlockTable(item UnlockItem, colorEnabled bool) string {
 	case StatusError:
 		return ui.Red("FAIL", colorEnabled)
 	default:
-		return ui.Gray("N/A", colorEnabled)
+		return ui.Gray("-", colorEnabled)
 	}
 }
 

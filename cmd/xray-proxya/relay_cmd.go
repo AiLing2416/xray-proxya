@@ -348,8 +348,6 @@ func normalizeDNSFlags(strategy string, servers []string, reset bool) (string, [
 	return normalizedStrategy, normalizedServers, nil
 }
 
-
-
 func applyDNSConfigUpdate(co *config.CustomOutbound, strategy string, servers []string, reset bool) {
 	if reset {
 		co.DNSStrategy = ""
@@ -364,7 +362,6 @@ func applyDNSConfigUpdate(co *config.CustomOutbound, strategy string, servers []
 	}
 }
 
-
 func trimText(value string, limit int) string {
 	if limit <= 0 || len(value) <= limit {
 		return value
@@ -375,11 +372,44 @@ func trimText(value string, limit int) string {
 	return value[:limit-3] + "..."
 }
 
+// outputIsTerminal reports whether the command output writer is a terminal.
+func outputIsTerminal(out io.Writer) bool {
+	f, ok := out.(*os.File)
+	return ok && ui.IsTerminal(f.Fd())
+}
+
+// printRelayCompletion writes a locked completion line for concurrent
+// multi-node queues, where a single-node spinner cannot represent progress.
+func printRelayCompletion(out io.Writer, colorEnabled bool, alias string, success bool, summary string) {
+	glyph := ui.Green(ui.SymCheck, colorEnabled)
+	if !success {
+		glyph = ui.Red(ui.SymCross, colorEnabled)
+	}
+	fmt.Fprintf(out, "%s [%s] %s\n", glyph, alias, summary)
+}
+
 var testOutboundCmd = &cobra.Command{
-	Use:               "test [alias...]",
-	Short:             "Verify relay node connectivity and protocol health",
+	Use:   "test [alias...]",
+	Short: "Verify relay node connectivity and protocol health",
+	Long: strings.TrimSpace(`
+Test relay node connectivity (TCP/UDP transport and exit IP).
+With no alias, all configured nodes are queued. --concurrency controls how
+many nodes are tested in parallel across the queue; probes within a single
+node already run in parallel.
+`),
+	Example: strings.TrimSpace(`
+  xray-proxya relay test
+  xray-proxya relay test hk-01
+  xray-proxya relay test --full --concurrency 2
+  xray-proxya relay test hk-01 jp-02 --json
+`),
 	ValidArgsFunction: completeRelayAliasesArg,
 	RunE: func(cmd *cobra.Command, args []string) error {
+		if relayTestConcurrency < 1 || relayTestConcurrency > 16 {
+			return fmt.Errorf("Invalid concurrency: %d (must be between 1 and 16)", relayTestConcurrency)
+		}
+		out := cmd.OutOrStdout()
+		colorEnabled := ui.IsColorEnabled()
 		cfg, _ := config.LoadConfigEx(true)
 		if cfg == nil {
 			return fmt.Errorf("Failed to load staging config.")
@@ -392,8 +422,7 @@ var testOutboundCmd = &cobra.Command{
 
 		ctx := context.Background()
 
-		realTTY := ui.IsTerminal(os.Stdout.Fd())
-		progressTTY := realTTY && !relayTestNoProgress
+		progressTTY := outputIsTerminal(out) && !relayTestNoProgress
 		disabled := relayTestJSON || relayTestNoProgress
 
 		// 1. Single node test
@@ -410,7 +439,7 @@ var testOutboundCmd = &cobra.Command{
 				return fmt.Errorf("Relay '%s' not found.", target)
 			}
 
-			renderer := ui.NewProgressRenderer(os.Stdout, progressTTY, disabled)
+			renderer := ui.NewProgressRenderer(out, progressTTY, disabled)
 			renderer.Start(target, "Testing transport (TCP & UDP)...")
 
 			res, err := relaytest.RunTest(ctx, cfg, target, mode)
@@ -427,13 +456,16 @@ var testOutboundCmd = &cobra.Command{
 			renderer.Stop()
 
 			if relayTestJSON {
-				out, _ := relaytest.RenderJSON(res)
-				fmt.Println(out)
+				jsonOut, _ := relaytest.RenderJSON(res)
+				fmt.Fprintln(out, jsonOut)
 			} else {
 				if !relayTestNoProgress {
-					fmt.Println()
+					fmt.Fprintln(out)
 				}
-				fmt.Print(relaytest.RenderSingleCard(res))
+				fmt.Fprint(out, relaytest.RenderSingleCard(res))
+			}
+			if res.Status == relaytest.StatusFail {
+				return &SilentError{Err: fmt.Errorf("relay test failed for '%s'", target)}
 			}
 			return nil
 		}
@@ -457,10 +489,10 @@ var testOutboundCmd = &cobra.Command{
 		} else {
 			if len(cfg.CustomOutbounds) == 0 {
 				if relayTestJSON {
-					fmt.Println("[]")
+					fmt.Fprintln(out, "[]")
 					return nil
 				}
-				fmt.Println("No custom relay nodes configured.")
+				fmt.Fprintln(out, ui.Notice("No custom relay nodes configured."))
 				return nil
 			}
 			for _, co := range cfg.CustomOutbounds {
@@ -473,57 +505,93 @@ var testOutboundCmd = &cobra.Command{
 			if relayTestFull {
 				modeLabel = "Full Diagnostics"
 			}
-			fmt.Printf("Starting relay connectivity test queue (%d nodes, Mode: %s)...\n\n", len(targets), modeLabel)
+			concSuffix := ""
+			if relayTestConcurrency > 1 {
+				concSuffix = fmt.Sprintf(", Concurrency: %d", relayTestConcurrency)
+			}
+			fmt.Fprintf(out, "%s Starting relay connectivity test queue (%d nodes, Mode: %s%s)...\n\n", ui.Cyan("▸", colorEnabled), len(targets), modeLabel, concSuffix)
 		}
 
-		renderer := ui.NewProgressRenderer(os.Stdout, progressTTY, disabled)
-		defer renderer.Stop()
-
 		var results []*relaytest.TestResult
-		for _, target := range targets {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			default:
-			}
-
-			renderer.Start(target, "Testing transport (TCP & UDP)...")
-			res, err := relaytest.RunTest(ctx, cfg, target, mode)
-			if err != nil {
-				res = &relaytest.TestResult{
-					Alias:  target,
-					Mode:   mode,
-					Status: relaytest.StatusFail,
-					Error:  err.Error(),
+		if relayTestConcurrency > 1 {
+			var onComplete func(*relaytest.TestResult)
+			if !disabled {
+				onComplete = func(res *relaytest.TestResult) {
+					success := res.Status == relaytest.StatusPass || res.Status == relaytest.StatusWarn
+					printRelayCompletion(out, colorEnabled, res.Alias, success, relaytest.FormatDoneSummary(res))
 				}
 			}
-			isSuccess := res.Status == relaytest.StatusPass || res.Status == relaytest.StatusWarn
-			renderer.Complete(target, isSuccess, relaytest.FormatDoneSummary(res))
-			results = append(results, res)
+			results, _ = relaytest.RunTestsWithProgress(ctx, cfg, targets, mode, relayTestConcurrency, relayTestFailFast, onComplete)
+		} else {
+			renderer := ui.NewProgressRenderer(out, progressTTY, disabled)
+			defer renderer.Stop()
+			for _, target := range targets {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				default:
+				}
 
-			if relayTestFailFast && res.Status == relaytest.StatusFail {
-				break
+				renderer.Start(target, "Testing transport (TCP & UDP)...")
+				res, err := relaytest.RunTest(ctx, cfg, target, mode)
+				if err != nil {
+					res = &relaytest.TestResult{
+						Alias:  target,
+						Mode:   mode,
+						Status: relaytest.StatusFail,
+						Error:  err.Error(),
+					}
+				}
+				isSuccess := res.Status == relaytest.StatusPass || res.Status == relaytest.StatusWarn
+				renderer.Complete(target, isSuccess, relaytest.FormatDoneSummary(res))
+				results = append(results, res)
+
+				if relayTestFailFast && res.Status == relaytest.StatusFail {
+					break
+				}
 			}
 		}
 
 		if relayTestJSON {
-			out, _ := relaytest.RenderJSON(results)
-			fmt.Println(out)
+			jsonOut, _ := relaytest.RenderJSON(results)
+			fmt.Fprintln(out, jsonOut)
 		} else {
-			if !relayTestNoProgress {
-				fmt.Println()
+			if !disabled {
+				fmt.Fprintln(out)
 			}
-			fmt.Print(relaytest.RenderTable(results))
+			fmt.Fprint(out, relaytest.RenderTable(results))
+		}
+		for _, res := range results {
+			if res != nil && res.Status == relaytest.StatusFail {
+				return &SilentError{Err: fmt.Errorf("relay test failed")}
+			}
 		}
 		return nil
 	},
 }
 
 var infoOutboundCmd = &cobra.Command{
-	Use:               "info [alias...]",
-	Short:             "Fetch detailed landing profile and media unlock status",
+	Use:   "info [alias...]",
+	Short: "Fetch detailed landing profile and media unlock status",
+	Long: strings.TrimSpace(`
+Fetch the landing profile (exit IP, geo, ASN) and streaming/AI unlock status
+for a relay node. With no alias, all configured nodes are queued.
+--concurrency controls how many nodes are probed in parallel across the
+queue; probes within a single node already run in parallel.
+`),
+	Example: strings.TrimSpace(`
+  xray-proxya relay info
+  xray-proxya relay info hk-01 --full
+  xray-proxya relay info --ipv4 --concurrency 2
+  xray-proxya relay info hk-01 jp-02 --json
+`),
 	ValidArgsFunction: completeRelayAliasesArg,
 	RunE: func(cmd *cobra.Command, args []string) error {
+		if relayInfoConcurrency < 1 || relayInfoConcurrency > 16 {
+			return fmt.Errorf("Invalid concurrency: %d (must be between 1 and 16)", relayInfoConcurrency)
+		}
+		out := cmd.OutOrStdout()
+		colorEnabled := ui.IsColorEnabled()
 		cfg, _ := config.LoadConfigEx(true)
 		if cfg == nil {
 			return fmt.Errorf("Failed to load staging config.")
@@ -545,8 +613,7 @@ var infoOutboundCmd = &cobra.Command{
 
 		ctx := context.Background()
 
-		realTTY := ui.IsTerminal(os.Stdout.Fd())
-		progressTTY := realTTY && !relayInfoNoProgress
+		progressTTY := outputIsTerminal(out) && !relayInfoNoProgress
 		disabled := relayInfoJSON || relayInfoNoProgress
 
 		// 1. Single node
@@ -563,7 +630,7 @@ var infoOutboundCmd = &cobra.Command{
 				return fmt.Errorf("Relay '%s' not found.", target)
 			}
 
-			renderer := ui.NewProgressRenderer(os.Stdout, progressTTY, disabled)
+			renderer := ui.NewProgressRenderer(out, progressTTY, disabled)
 			renderer.Start(target, "Probing exit IP and streaming unlocks...")
 
 			res, err := relayinfo.RunInfo(ctx, cfg, target, mode, family)
@@ -575,17 +642,20 @@ var infoOutboundCmd = &cobra.Command{
 					Error:  err.Error(),
 				}
 			}
-			renderer.Complete(target, res.Error == "", relayinfo.FormatDoneSummary(res))
+			renderer.Complete(target, !res.Failed(), relayinfo.FormatDoneSummary(res))
 			renderer.Stop()
 
 			if relayInfoJSON {
-				out, _ := relayinfo.RenderJSON(res)
-				fmt.Println(out)
+				jsonOut, _ := relayinfo.RenderJSON(res)
+				fmt.Fprintln(out, jsonOut)
 			} else {
 				if !relayInfoNoProgress {
-					fmt.Println()
+					fmt.Fprintln(out)
 				}
-				fmt.Print(relayinfo.RenderSingleCard(res))
+				fmt.Fprint(out, relayinfo.RenderSingleCard(res))
+			}
+			if res.Failed() {
+				return &SilentError{Err: fmt.Errorf("relay info probe failed for '%s'", target)}
 			}
 			return nil
 		}
@@ -609,10 +679,10 @@ var infoOutboundCmd = &cobra.Command{
 		} else {
 			if len(cfg.CustomOutbounds) == 0 {
 				if relayInfoJSON {
-					fmt.Println("[]")
+					fmt.Fprintln(out, "[]")
 					return nil
 				}
-				fmt.Println("No custom relay nodes configured.")
+				fmt.Fprintln(out, ui.Notice("No custom relay nodes configured."))
 				return nil
 			}
 			for _, co := range cfg.CustomOutbounds {
@@ -621,51 +691,68 @@ var infoOutboundCmd = &cobra.Command{
 		}
 
 		if !relayInfoJSON {
-			fmt.Printf("Starting relay info probe queue (%d nodes, Family: %s)...\n\n", len(targets), family)
+			concSuffix := ""
+			if relayInfoConcurrency > 1 {
+				concSuffix = fmt.Sprintf(", Concurrency: %d", relayInfoConcurrency)
+			}
+			fmt.Fprintf(out, "%s Starting relay info probe queue (%d nodes, Family: %s%s)...\n\n", ui.Cyan("▸", colorEnabled), len(targets), family, concSuffix)
 		}
 
-		renderer := ui.NewProgressRenderer(os.Stdout, progressTTY, disabled)
-		defer renderer.Stop()
-
 		var results []*relayinfo.InfoResult
-		for _, target := range targets {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			default:
-			}
-
-			renderer.Start(target, "Probing exit IP and streaming unlocks...")
-			res, err := relayinfo.RunInfo(ctx, cfg, target, mode, family)
-			if err != nil {
-				res = &relayinfo.InfoResult{
-					Alias:  target,
-					Mode:   mode,
-					Family: family,
-					Error:  err.Error(),
+		if relayInfoConcurrency > 1 {
+			var onComplete func(*relayinfo.InfoResult)
+			if !disabled {
+				onComplete = func(res *relayinfo.InfoResult) {
+					printRelayCompletion(out, colorEnabled, res.Alias, !res.Failed(), relayinfo.FormatDoneSummary(res))
 				}
 			}
-			renderer.Complete(target, res.Error == "", relayinfo.FormatDoneSummary(res))
-			results = append(results, res)
+			results, _ = relayinfo.RunInfosWithProgress(ctx, cfg, targets, mode, family, relayInfoConcurrency, relayInfoFailFast, onComplete)
+		} else {
+			renderer := ui.NewProgressRenderer(out, progressTTY, disabled)
+			defer renderer.Stop()
+			for _, target := range targets {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				default:
+				}
 
-			if relayInfoFailFast && res.Error != "" {
-				break
+				renderer.Start(target, "Probing exit IP and streaming unlocks...")
+				res, err := relayinfo.RunInfo(ctx, cfg, target, mode, family)
+				if err != nil {
+					res = &relayinfo.InfoResult{
+						Alias:  target,
+						Mode:   mode,
+						Family: family,
+						Error:  err.Error(),
+					}
+				}
+				renderer.Complete(target, !res.Failed(), relayinfo.FormatDoneSummary(res))
+				results = append(results, res)
+
+				if relayInfoFailFast && res.Failed() {
+					break
+				}
 			}
 		}
 
 		if relayInfoJSON {
-			out, _ := relayinfo.RenderJSON(results)
-			fmt.Println(out)
+			jsonOut, _ := relayinfo.RenderJSON(results)
+			fmt.Fprintln(out, jsonOut)
 		} else {
-			if !relayInfoNoProgress {
-				fmt.Println()
+			if !disabled {
+				fmt.Fprintln(out)
 			}
-			fmt.Print(relayinfo.RenderTable(results))
+			fmt.Fprint(out, relayinfo.RenderTable(results))
+		}
+		for _, res := range results {
+			if res != nil && res.Failed() {
+				return &SilentError{Err: fmt.Errorf("relay info probe failed")}
+			}
 		}
 		return nil
 	},
 }
-
 
 func fetchText(client *http.Client, url string) string {
 	req, err := http.NewRequest("GET", url, nil)
@@ -688,7 +775,6 @@ func fetchText(client *http.Client, url string) string {
 	return strings.TrimSpace(string(body))
 }
 
-
 func fetchFamilyIP(client *http.Client, family string) string {
 	var urls []string
 	switch family {
@@ -706,8 +792,6 @@ func fetchFamilyIP(client *http.Client, family string) string {
 	}
 	return ""
 }
-
-
 
 var probeLocalOutboundCmd = &cobra.Command{
 	Use:               "probe-local <alias>",
@@ -805,10 +889,23 @@ without changing the running service.
 }
 
 var speedOutboundCmd = &cobra.Command{
-	Use:               "speed [alias...]",
-	Short:             "Measure relay throughput and latency under load across providers with queue execution",
+	Use:   "speed [alias...]",
+	Short: "Measure relay throughput and latency across providers",
+	Long: strings.TrimSpace(`
+Measure relay throughput and latency through a speed test provider.
+With no alias, all configured nodes are queued. Nodes are tested
+sequentially (FIFO) so parallel traffic cannot distort measurements;
+use --threads or --auto to parallelize streams within a single node.
+`),
+	Example: strings.TrimSpace(`
+  xray-proxya relay speed hk-01 --auto --chart
+  xray-proxya relay speed --provider mlab --both
+  xray-proxya relay speed hk-01 jp-02 --json
+`),
 	ValidArgsFunction: completeRelayAliasesArg,
 	RunE: func(cmd *cobra.Command, args []string) error {
+		out := cmd.OutOrStdout()
+		colorEnabled := ui.IsColorEnabled()
 		cfg, _ := config.LoadConfigEx(true)
 		if cfg == nil {
 			return fmt.Errorf("Failed to load staging config.")
@@ -878,8 +975,7 @@ var speedOutboundCmd = &cobra.Command{
 
 		ctx := context.Background()
 
-		realTTY := ui.IsColorEnabled()
-		progressTTY := realTTY && !relaySpeedNoProgress
+		progressTTY := outputIsTerminal(out) && !relaySpeedNoProgress
 		disabled := relaySpeedJSON || relaySpeedNoProgress
 
 		// Single node test
@@ -896,7 +992,7 @@ var speedOutboundCmd = &cobra.Command{
 				return fmt.Errorf("Relay '%s' not found.", target)
 			}
 
-			renderer := relayspeed.NewProgressRenderer(os.Stdout, progressTTY, disabled)
+			renderer := relayspeed.NewProgressRenderer(out, progressTTY, disabled)
 			renderer.StartNode(target)
 
 			res, err := relayspeed.RunSpeed(ctx, cfg, target, opts, renderer.ProgressCallback())
@@ -911,13 +1007,16 @@ var speedOutboundCmd = &cobra.Command{
 			renderer.Stop()
 
 			if relaySpeedJSON {
-				out, _ := relayspeed.RenderJSON(res)
-				fmt.Println(out)
+				jsonOut, _ := relayspeed.RenderJSON(res)
+				fmt.Fprintln(out, jsonOut)
 			} else {
 				if !relaySpeedNoProgress {
-					fmt.Println()
+					fmt.Fprintln(out)
 				}
-				fmt.Print(relayspeed.RenderSingleCardWithChart(res, relaySpeedChart, realTTY))
+				fmt.Fprint(out, relayspeed.RenderSingleCardWithChart(res, relaySpeedChart, colorEnabled))
+			}
+			if res.Error != "" {
+				return &SilentError{Err: fmt.Errorf("relay speed test failed for '%s'", target)}
 			}
 			return nil
 		}
@@ -941,10 +1040,10 @@ var speedOutboundCmd = &cobra.Command{
 		} else {
 			if len(cfg.CustomOutbounds) == 0 {
 				if relaySpeedJSON {
-					fmt.Println("[]")
+					fmt.Fprintln(out, "[]")
 					return nil
 				}
-				fmt.Println("No custom relay nodes configured.")
+				fmt.Fprintln(out, ui.Notice("No custom relay nodes configured."))
 				return nil
 			}
 			for _, co := range cfg.CustomOutbounds {
@@ -957,10 +1056,10 @@ var speedOutboundCmd = &cobra.Command{
 			if providerName == "" {
 				providerName = "cloudflare"
 			}
-			fmt.Printf("Starting speed test queue (%d nodes, Provider: %s)...\n\n", len(targets), providerName)
+			fmt.Fprintf(out, "%s Starting speed test queue (%d nodes, Provider: %s)...\n\n", ui.Cyan("▸", colorEnabled), len(targets), providerName)
 		}
 
-		renderer := relayspeed.NewProgressRenderer(os.Stdout, progressTTY, disabled)
+		renderer := relayspeed.NewProgressRenderer(out, progressTTY, disabled)
 		defer renderer.Stop()
 
 		var results []*relayspeed.SpeedResult
@@ -985,13 +1084,18 @@ var speedOutboundCmd = &cobra.Command{
 		}
 
 		if relaySpeedJSON {
-			out, _ := relayspeed.RenderJSON(results)
-			fmt.Println(out)
+			jsonOut, _ := relayspeed.RenderJSON(results)
+			fmt.Fprintln(out, jsonOut)
 		} else {
 			if !relaySpeedNoProgress {
-				fmt.Println()
+				fmt.Fprintln(out)
 			}
-			fmt.Print(relayspeed.RenderTableWithChart(results, relaySpeedChart, realTTY))
+			fmt.Fprint(out, relayspeed.RenderTableWithChart(results, relaySpeedChart, colorEnabled))
+		}
+		for _, res := range results {
+			if res != nil && res.Error != "" {
+				return &SilentError{Err: fmt.Errorf("relay speed test failed")}
+			}
 		}
 		return nil
 	},
@@ -1312,12 +1416,12 @@ func init() {
 	setDNSRelayCmd.Flags().BoolP("reset", "r", false, "Clear relay-specific DNS overrides and return to the default DNS config")
 	testOutboundCmd.Flags().BoolVarP(&relayTestFull, "full", "f", false, "Run complete diagnostic mode including modern web protocols and UDP stack")
 	testOutboundCmd.Flags().BoolVar(&relayTestJSON, "json", false, "Output test results in JSON format")
-	testOutboundCmd.Flags().IntVar(&relayTestConcurrency, "concurrency", 4, "Number of concurrent relay tests")
+	testOutboundCmd.Flags().IntVar(&relayTestConcurrency, "concurrency", 4, "Number of nodes to test concurrently (multi-node queue only, 1-16)")
 	testOutboundCmd.Flags().BoolVar(&relayTestNoProgress, "no-progress", false, "Disable live progress bar and terminal animations")
 	testOutboundCmd.Flags().BoolVarP(&relayTestFailFast, "fail-fast", "x", false, "Cancel remaining test queue on first node failure")
 	infoOutboundCmd.Flags().BoolVarP(&relayInfoFull, "full", "f", false, "Run complete profile and unlock mode including timezone and local time")
 	infoOutboundCmd.Flags().BoolVar(&relayInfoJSON, "json", false, "Output info results in JSON format")
-	infoOutboundCmd.Flags().IntVarP(&relayInfoConcurrency, "concurrency", "c", 4, "Number of concurrent relay info tests")
+	infoOutboundCmd.Flags().IntVar(&relayInfoConcurrency, "concurrency", 4, "Number of nodes to probe concurrently (multi-node queue only, 1-16)")
 	infoOutboundCmd.Flags().BoolVarP(&relayInfoIPv4, "ipv4", "4", false, "Force IPv4 stack for unlock and profile testing")
 	infoOutboundCmd.Flags().BoolVarP(&relayInfoIPv6, "ipv6", "6", false, "Force IPv6 stack for unlock and profile testing")
 	infoOutboundCmd.Flags().BoolVarP(&relayInfoNatural, "natural", "n", false, "Use natural dual-stack DNS resolution and domain routing")
@@ -1325,7 +1429,7 @@ func init() {
 	infoOutboundCmd.Flags().BoolVarP(&relayInfoFailFast, "fail-fast", "x", false, "Cancel remaining probe queue on first node failure")
 	probeLocalOutboundCmd.Flags().BoolVarP(&outboundIPv4, "ipv4", "4", false, "Probe IPv4")
 	probeLocalOutboundCmd.Flags().BoolVarP(&outboundIPv6, "ipv6", "6", false, "Probe IPv6")
-	speedOutboundCmd.Flags().StringVarP(&relaySpeedProvider, "provider", "p", "cloudflare", "Speed test provider (cloudflare, fast, mlab, ookla, custom)")
+	speedOutboundCmd.Flags().StringVarP(&relaySpeedProvider, "provider", "p", "cloudflare", "Speed test provider (cloudflare, fast, mlab, ookla, custom; aliases: cf, netflix, ndt7, speedtest)")
 	speedOutboundCmd.Flags().BoolVar(&relaySpeedJSON, "json", false, "Output speed test results in JSON format")
 	speedOutboundCmd.Flags().BoolVarP(&relaySpeedDownload, "download", "d", false, "Run a download speed test")
 	speedOutboundCmd.Flags().BoolVarP(&relaySpeedUpload, "upload", "u", false, "Run an upload speed test")
@@ -1338,7 +1442,7 @@ func init() {
 	speedOutboundCmd.Flags().StringVar(&relaySpeedLinkDL, "link-download", "", "Custom download URL (for custom provider)")
 	speedOutboundCmd.Flags().StringVar(&relaySpeedLinkUL, "link-upload", "", "Custom upload URL (for custom provider)")
 	speedOutboundCmd.Flags().BoolVar(&relaySpeedNoProgress, "no-progress", false, "Disable live progress bar and terminal animations")
-	speedOutboundCmd.Flags().BoolVarP(&relaySpeedChart, "chart", "c", false, "Display ASCII/Unicode bandwidth waveforms and trend sparklines")
+	speedOutboundCmd.Flags().BoolVarP(&relaySpeedChart, "chart", "c", false, "Display Unicode bandwidth waveforms and trend sparklines")
 	_ = speedOutboundCmd.RegisterFlagCompletionFunc("provider", func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		return relayspeed.SupportedProviders(), cobra.ShellCompDirectiveNoFileComp
 	})

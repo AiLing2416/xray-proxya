@@ -70,6 +70,13 @@ func RunTest(ctx context.Context, cfg *config.UserConfig, alias string, mode Mod
 
 // RunTests executes tests across multiple relay nodes concurrently.
 func RunTests(ctx context.Context, cfg *config.UserConfig, aliases []string, mode Mode, concurrency int) ([]*TestResult, error) {
+	return RunTestsWithProgress(ctx, cfg, aliases, mode, concurrency, false, nil)
+}
+
+// RunTestsWithProgress runs the concurrent node pool, invoking onComplete
+// (serialized) as each node finishes. When failFast is set, the first failed
+// node cancels the remaining queue; nodes that never started are omitted.
+func RunTestsWithProgress(ctx context.Context, cfg *config.UserConfig, aliases []string, mode Mode, concurrency int, failFast bool, onComplete func(*TestResult)) ([]*TestResult, error) {
 	if len(aliases) == 0 {
 		return nil, nil
 	}
@@ -79,6 +86,9 @@ func RunTests(ctx context.Context, cfg *config.UserConfig, aliases []string, mod
 	if concurrency > len(aliases) {
 		concurrency = len(aliases)
 	}
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
 	results := make([]*TestResult, len(aliases))
 	type testJob struct {
@@ -93,11 +103,15 @@ func RunTests(ctx context.Context, cfg *config.UserConfig, aliases []string, mod
 	close(jobs)
 
 	var wg sync.WaitGroup
+	var cbMu sync.Mutex
 	for w := 0; w < concurrency; w++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for job := range jobs {
+				if ctx.Err() != nil {
+					continue
+				}
 				res, err := RunTest(ctx, cfg, job.alias, mode)
 				if err != nil {
 					res = &TestResult{
@@ -108,12 +122,26 @@ func RunTests(ctx context.Context, cfg *config.UserConfig, aliases []string, mod
 					}
 				}
 				results[job.index] = res
+				if onComplete != nil {
+					cbMu.Lock()
+					onComplete(res)
+					cbMu.Unlock()
+				}
+				if failFast && res.Status == StatusFail {
+					cancel()
+				}
 			}
 		}()
 	}
 
 	wg.Wait()
-	return results, nil
+	filtered := make([]*TestResult, 0, len(results))
+	for _, res := range results {
+		if res != nil {
+			filtered = append(filtered, res)
+		}
+	}
+	return filtered, nil
 }
 
 func evaluateOverallStatus(r *TestResult) Status {

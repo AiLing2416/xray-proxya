@@ -44,6 +44,13 @@ func WithOverrides(overrides map[string]int) SessionOption {
 	}
 }
 
+// sessionStartMu serializes temporary session startup (free-port allocation
+// through listener readiness) so concurrent sessions within this process
+// cannot be handed the same port between allocation and Xray bind.
+// GetFreePorts releases its probe listeners on return, so without this lock
+// two racing sessions could receive identical ports.
+var sessionStartMu sync.Mutex
+
 // TestSession represents an isolated, running temporary Xray test proxy instance.
 type TestSession struct {
 	Alias      string
@@ -134,6 +141,9 @@ func StartTestSession(ctx context.Context, cfg *config.UserConfig, alias string,
 			needed++
 		}
 	}
+
+	sessionStartMu.Lock()
+	defer sessionStartMu.Unlock()
 
 	freePorts, err := utils.GetFreePorts(needed)
 	if err != nil {

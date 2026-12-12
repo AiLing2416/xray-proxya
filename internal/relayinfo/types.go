@@ -57,7 +57,7 @@ type LandingProfile struct {
 	CountryCode string `json:"country_code,omitempty"`
 	Region      string `json:"region,omitempty"`
 	City        string `json:"city,omitempty"`
-	Privacy     string `json:"privacy,omitempty"`   // Clear / Flagged / N/A
+	Privacy     string `json:"privacy,omitempty"`    // Clear / Flagged / N/A
 	Timezone    string `json:"timezone,omitempty"`   // populated only in ModeFull
 	LocalTime   string `json:"local_time,omitempty"` // populated only in ModeFull
 }
@@ -71,4 +71,31 @@ type InfoResult struct {
 	Streaming  StreamingUnlock `json:"streaming"`
 	General    GeneralUnlock   `json:"general"`
 	Error      string          `json:"error,omitempty"`
+}
+
+// Failed reports whether the probe yielded no usable result: either the run
+// itself failed (Error set at session start) or the node produced neither an
+// exit IP nor any successful unlock check (e.g. unreachable outbound).
+// Partial results (exit IP present, some unlock items in error) are not
+// failures, mirroring relaytest's WARN semantics.
+func (r *InfoResult) Failed() bool {
+	if r == nil {
+		return false
+	}
+	if r.Error != "" {
+		return true
+	}
+	if r.Profile.IPv4 != "" || r.Profile.IPv6 != "" {
+		return false
+	}
+	items := []UnlockItem{
+		r.Streaming.Netflix, r.Streaming.Disney, r.Streaming.TikTok,
+		r.General.Google, r.General.OpenAI, r.General.Claude,
+	}
+	for _, item := range items {
+		if item.Status != StatusError && item.Status != "" {
+			return false
+		}
+	}
+	return true
 }

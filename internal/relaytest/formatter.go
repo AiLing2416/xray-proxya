@@ -39,18 +39,17 @@ func RenderSingleCardStyled(r *TestResult, colorEnabled bool) string {
 	if r.Mode == ModeFull {
 		modeStr = "Full Diagnostics"
 	}
-	sb.WriteString(fmt.Sprintf("[%s] (Mode: %s)\n", r.Alias, modeStr))
+	sb.WriteString(fmt.Sprintf("▸ %s │ Mode: %s\n", ui.BoldCyan(r.Alias, colorEnabled), modeStr))
 
 	if r.Error != "" && r.Transport.TCPStatus == StatusFail && r.Transport.UDPStatus == StatusFail {
-		statusStr := ui.Red("FAIL: "+r.Error, colorEnabled)
-		sb.WriteString(fmt.Sprintf("Status    : %s\n", statusStr))
+		sb.WriteString(fmt.Sprintf("  %s %s\n", ui.Red(ui.SymCross, colorEnabled), r.Error))
 		return sb.String()
 	}
 
 	// Transport line
 	tcpStr := formatRTT(r.Transport.TCPStatus, r.Transport.TCPRTTMs, colorEnabled)
 	udpStr := formatRTT(r.Transport.UDPStatus, r.Transport.UDPRTTMs, colorEnabled)
-	sb.WriteString(fmt.Sprintf("Transport : TCP: %s | UDP: %s\n", tcpStr, udpStr))
+	sb.WriteString(fmt.Sprintf("  Transport : TCP: %s │ UDP: %s\n", tcpStr, udpStr))
 
 	// Exit IP line
 	v4Str := r.ExitIP.IPv4
@@ -61,15 +60,15 @@ func RenderSingleCardStyled(r *TestResult, colorEnabled bool) string {
 	if r.ExitIP.IPv6Status != StatusPass || v6Str == "" {
 		v6Str = ui.Red("FAIL", colorEnabled)
 	}
-	sb.WriteString(fmt.Sprintf("Exit IP   : IPv4: %s | IPv6: %s\n", v4Str, v6Str))
+	sb.WriteString(fmt.Sprintf("  Exit IP   : IPv4: %s │ IPv6: %s\n", v4Str, v6Str))
 
 	// Full mode extras
 	if r.Mode == ModeFull {
 		if r.ModernProtocols != nil {
-			sb.WriteString(fmt.Sprintf("Modern Web: %s\n", formatCategoryCard(r.ModernProtocols, colorEnabled)))
+			sb.WriteString(fmt.Sprintf("  Modern Web: %s\n", formatCategoryCard(r.ModernProtocols, colorEnabled)))
 		}
 		if r.UDPCapabilities != nil {
-			sb.WriteString(fmt.Sprintf("UDP Stack : %s\n", formatCategoryCard(r.UDPCapabilities, colorEnabled)))
+			sb.WriteString(fmt.Sprintf("  UDP Stack : %s\n", formatCategoryCard(r.UDPCapabilities, colorEnabled)))
 		}
 	}
 
@@ -79,7 +78,7 @@ func RenderSingleCardStyled(r *TestResult, colorEnabled bool) string {
 	if r.DurationMs > 0 {
 		timeStr = fmt.Sprintf(" (Time: %dms)", r.DurationMs)
 	}
-	sb.WriteString(fmt.Sprintf("Status    : %s%s\n", statusLabel, timeStr))
+	sb.WriteString(fmt.Sprintf("  Status    : %s%s\n", statusLabel, timeStr))
 
 	return sb.String()
 }
@@ -126,9 +125,9 @@ func RenderTableStyled(results []*TestResult, colorEnabled bool) string {
 		statusStr := formatStatus(r.Status, colorEnabled)
 
 		if r.Error != "" && r.Transport.TCPStatus == StatusFail && r.Transport.UDPStatus == StatusFail {
-			failText := "FAIL: " + r.Error
+			failText := ui.SymCross + " " + r.Error
 			if colorEnabled {
-				failText = ui.Red("FAIL: ", true) + r.Error
+				failText = ui.Red(ui.SymCross+" ", true) + r.Error
 			}
 			table.AddSpannedRow(failText, r.Alias, statusStr)
 			continue
@@ -205,7 +204,7 @@ func FormatDoneSummary(res *TestResult) string {
 		}
 	}
 
-	return "Done: " + strings.Join(parts, " | ")
+	return "Done: " + strings.Join(parts, " │ ")
 }
 
 func formatStatus(s Status, colorEnabled bool) string {

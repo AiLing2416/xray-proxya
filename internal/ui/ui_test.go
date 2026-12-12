@@ -56,14 +56,14 @@ func TestProgressRenderer_NonTTY(t *testing.T) {
 	r := NewProgressRenderer(&buf, false, false)
 
 	r.Start("hk-01", "Testing transport...")
-	r.Complete("hk-01", true, "Done: TCP 42ms | UDP 48ms")
+	r.Complete("hk-01", true, "Done: TCP 42ms │ UDP 48ms")
 	r.Stop()
 
 	out := buf.String()
 	if !strings.Contains(out, "[hk-01] Testing transport...\n") {
 		t.Errorf("expected non-TTY start output, got: %q", out)
 	}
-	if !strings.Contains(out, "[hk-01] Done: TCP 42ms | UDP 48ms\n") {
+	if !strings.Contains(out, "[hk-01] Done: TCP 42ms │ UDP 48ms\n") {
 		t.Errorf("expected non-TTY complete output, got: %q", out)
 	}
 }
@@ -76,11 +76,11 @@ func TestProgressRenderer_TTY(t *testing.T) {
 	time.Sleep(20 * time.Millisecond)
 	r.Update("Testing exit IP...")
 	time.Sleep(20 * time.Millisecond)
-	r.Complete("hk-01", true, "Done: TCP 42ms | UDP 48ms")
+	r.Complete("hk-01", true, "Done: TCP 42ms │ UDP 48ms")
 	r.Stop()
 
 	out := buf.String()
-	if !strings.Contains(out, "✔ [hk-01] Done: TCP 42ms | UDP 48ms") {
+	if !strings.Contains(out, "✔ [hk-01] Done: TCP 42ms │ UDP 48ms") {
 		t.Errorf("expected TTY complete output, got: %q", out)
 	}
 }

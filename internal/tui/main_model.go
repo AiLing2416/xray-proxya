@@ -311,11 +311,10 @@ func fetchRelayTest(alias string) tea.Cmd {
 		}
 		cmd := exec.Command(exe, "relay", "test", alias, "--json")
 		out, err := cmd.CombinedOutput()
-		if err != nil {
-			return relayTestMsg{alias: alias, tcp: "Fail", udp: "Fail", dns: "Fail", ipv4: "--", ipv6: "--", raw: string(out), err: err}
-		}
+		// A failed node now exits non-zero after rendering its JSON result;
+		// parse the result whenever present instead of discarding it.
 		var res relaytest.TestResult
-		if err := json.Unmarshal(out, &res); err == nil {
+		if jsonErr := json.Unmarshal(out, &res); jsonErr == nil && res.Alias != "" {
 			tcpStr := "--"
 			if res.Transport.TCPRTTMs > 0 {
 				tcpStr = fmt.Sprintf("%dms", res.Transport.TCPRTTMs)
@@ -356,6 +355,9 @@ func fetchRelayTest(alias string) tea.Cmd {
 				ipv6:  ipv6Str,
 				raw:   terminalText,
 			}
+		}
+		if err != nil {
+			return relayTestMsg{alias: alias, tcp: "Fail", udp: "Fail", dns: "Fail", ipv4: "--", ipv6: "--", raw: string(out), err: err}
 		}
 		return relayTestMsg{alias: alias, tcp: "OK", udp: "OK", dns: "OK", ipv4: "--", ipv6: "--", raw: strings.TrimSpace(string(out))}
 	}
@@ -546,7 +548,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case relayTestMsg:
 		m.relayLoading = ""
 		m.relayResults[msg.alias] = msg
-		if msg.err != nil {
+		if msg.err != nil && strings.TrimSpace(msg.raw) == "" {
 			m.setOverride(fmt.Sprintf("Relay Test Error (exit != 0):\n%v\n%s", msg.err, msg.raw))
 			return m, nil
 		}
@@ -557,7 +559,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case relayInfoMsg:
 		m.relayLoading = ""
-		if msg.err != nil {
+		if msg.err != nil && strings.TrimSpace(msg.body) == "" {
 			m.setOverride(fmt.Sprintf("Relay Info Error (exit != 0):\n%v\n%s", msg.err, msg.body))
 			return m, nil
 		}
@@ -568,7 +570,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case relaySpeedMsg:
 		m.relayLoading = ""
-		if msg.err != nil {
+		if msg.err != nil && strings.TrimSpace(msg.body) == "" {
 			m.setOverride(fmt.Sprintf("Relay Speed Error (exit != 0):\n%v\n%s", msg.err, msg.body))
 			return m, nil
 		}

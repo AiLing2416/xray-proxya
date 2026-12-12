@@ -99,7 +99,7 @@ func RenderSparkline(samples []SpeedSample, width int) string {
 		width = 12
 	}
 	if len(samples) == 0 {
-		return strings.Repeat("-", width)
+		return strings.Repeat("░", width)
 	}
 
 	var clean []SpeedSample
@@ -325,7 +325,7 @@ func resampleSamplesToColumns(samples []SpeedSample, width int) []float64 {
 	return cols
 }
 
-// RenderWaveform generates a multi-line 2D ASCII/Unicode waveform chart of bandwidth over time.
+// RenderWaveform generates a multi-line 2D Unicode waveform chart of bandwidth over time.
 // If width or height is <= 0, it dynamically sizes the chart to fill the user's terminal window.
 func RenderWaveform(title string, samples []SpeedSample, avgBps float64, width int, height int, colorEnabled bool) string {
 	if len(samples) == 0 {
@@ -381,7 +381,7 @@ func RenderWaveform(title string, samples []SpeedSample, avgBps float64, width i
 	var sb strings.Builder
 
 	if title != "" {
-		sb.WriteString(title + ":\n")
+		sb.WriteString("▸ " + title + ":\n")
 	}
 
 	// Calculate which row is closest to avgBps
@@ -399,13 +399,13 @@ func RenderWaveform(title string, samples []SpeedSample, avgBps float64, width i
 		var yLabel string
 		switch {
 		case r == height-1:
-			yLabel = fmt.Sprintf("%*s | ", yAxisWidth, FormatBitrate(peakBps))
+			yLabel = fmt.Sprintf("%*s │ ", yAxisWidth, FormatBitrate(peakBps))
 		case r == avgRow:
-			yLabel = fmt.Sprintf("%*s | ", yAxisWidth, FormatBitrate(avgBps))
+			yLabel = fmt.Sprintf("%*s │ ", yAxisWidth, FormatBitrate(avgBps))
 		case height >= 8 && r == height/2 && math.Abs(float64(avgRow-height/2)) >= 2:
-			yLabel = fmt.Sprintf("%*s | ", yAxisWidth, FormatBitrate(yMax*0.5))
+			yLabel = fmt.Sprintf("%*s │ ", yAxisWidth, FormatBitrate(yMax*0.5))
 		default:
-			yLabel = fmt.Sprintf("%*s | ", yAxisWidth, "")
+			yLabel = fmt.Sprintf("%*s │ ", yAxisWidth, "")
 		}
 		sb.WriteString(yLabel)
 
@@ -438,7 +438,7 @@ func RenderWaveform(title string, samples []SpeedSample, avgBps float64, width i
 	}
 
 	// Baseline axis
-	sb.WriteString(fmt.Sprintf("%*s +%s\n", yAxisWidth, FormatBitrate(0), strings.Repeat("-", width)))
+	sb.WriteString(fmt.Sprintf("%*s └%s\n", yAxisWidth, FormatBitrate(0), strings.Repeat("─", width)))
 
 	// X-axis time labels distributed across the full width
 	totalElapsedMs := samples[len(samples)-1].ElapsedMs

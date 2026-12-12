@@ -243,7 +243,7 @@ func (r *ProgressRenderer) formatCurrentLine(frame string) string {
 		} else {
 			progressText = doneStr
 		}
-		return fmt.Sprintf("%s [%s] %s %s | %s (stability: %.0f%%)",
+		return fmt.Sprintf("%s [%s] %s %s │ %s (stability: %.0f%%)",
 			frame, alias, label, progressText, bpsStr, u.StepGain)
 
 	case "auto_converged":
@@ -268,7 +268,7 @@ func (r *ProgressRenderer) formatCurrentLine(frame string) string {
 		} else {
 			progressText = doneStr
 		}
-		return fmt.Sprintf("%s [%s] %s %s | %s (converged)",
+		return fmt.Sprintf("%s [%s] %s %s │ %s (converged)",
 			frame, alias, label, progressText, bpsStr)
 
 	case "download", "upload":
@@ -307,7 +307,7 @@ func (r *ProgressRenderer) formatCurrentLine(frame string) string {
 			}
 			leftStr := fmt.Sprintf(" (left: %.1fs)", leftSec)
 
-			return fmt.Sprintf("%s [%s] %s [%s] %3d%%  %s (%s) | %s%s",
+			return fmt.Sprintf("%s [%s] %s [%s] %3d%%  %s (%s) │ %s%s",
 				frame, alias, label, bar, pctInt, timeStr, doneStr, bpsStr, leftStr)
 		}
 
@@ -336,7 +336,7 @@ func (r *ProgressRenderer) formatCurrentLine(frame string) string {
 			etaStr = " (ETA: --)"
 		}
 
-		return fmt.Sprintf("%s [%s] %s [%s] %3d%%  %s / %s | %s%s",
+		return fmt.Sprintf("%s [%s] %s [%s] %3d%%  %s / %s │ %s%s",
 			frame, alias, label, bar, pctInt, doneStr, totalStr, bpsStr, etaStr)
 
 	default:
@@ -371,7 +371,7 @@ func formatDoneSummary(res *SpeedResult) string {
 	if len(parts) == 0 {
 		return "Done"
 	}
-	return "Done: " + strings.Join(parts, " | ")
+	return "Done: " + strings.Join(parts, " │ ")
 }
 
 func renderProgressBar(bytesDone, totalBytes int64, width int) (bar string, pctInt int) {
@@ -393,4 +393,3 @@ func renderProgressBar(bytesDone, totalBytes int64, width int) (bar string, pctI
 	pctInt = int(pct * 100)
 	return bar, pctInt
 }
-

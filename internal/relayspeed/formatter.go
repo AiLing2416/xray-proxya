@@ -14,40 +14,23 @@ func isColorSupported() bool {
 }
 
 // FormatBitrateColored formats a bitrate with ANSI color coding based on speed tiers when color is enabled:
-// >100 Mbps: Bold Cyan/Green
-// 20~100 Mbps: Green
-// <20 Mbps: Yellow
+// >100 Mbps: Bold Cyan (High speed)
+// 20~100 Mbps: Green (Normal)
+// <20 Mbps: Yellow (Slow)
 func FormatBitrateColored(bps float64, colorEnabled bool) string {
 	raw := FormatBitrate(bps)
 	if !colorEnabled || bps <= 0 {
 		return raw
 	}
 	mbps := bps / 1_000_000.0
-	var colorCode string
 	switch {
 	case mbps >= 100.0:
-		colorCode = "\033[1;36m" // Bold Cyan (High speed >100 Mbps)
+		return ui.BoldCyan(raw, true)
 	case mbps >= 20.0:
-		colorCode = "\033[32m"   // Green (Normal 20~100 Mbps)
+		return ui.Green(raw, true)
 	default:
-		colorCode = "\033[33m"   // Yellow (Slow <20 Mbps)
+		return ui.Yellow(raw, true)
 	}
-	return colorCode + raw + "\033[0m"
-}
-
-func formatTableBitrate(bps float64, width int, colorEnabled bool) string {
-	raw := FormatBitrate(bps)
-	if !colorEnabled || bps <= 0 {
-		if len(raw) < width {
-			return raw + strings.Repeat(" ", width-len(raw))
-		}
-		return raw
-	}
-	colored := FormatBitrateColored(bps, true)
-	if len(raw) < width {
-		return colored + strings.Repeat(" ", width-len(raw))
-	}
-	return colored
 }
 
 // RenderTerminal renders speed test results in terminal format (card view for single node, table for multi-node).
@@ -81,12 +64,17 @@ func RenderSingleCardWithChart(r *SpeedResult, showChart bool, colorEnabled bool
 	if r == nil {
 		return ""
 	}
-	if r.Error != "" && r.Download == nil && r.Upload == nil {
-		return fmt.Sprintf("[%s] (Provider: %s)\n  %s Error: %s\n", r.Alias, r.Provider, ui.SymCross, r.Error)
-	}
-
 	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("[%s] (Provider: %s)\n", r.Alias, r.Provider))
+	header := fmt.Sprintf("▸ %s", ui.BoldCyan(r.Alias, colorEnabled))
+	if r.Provider != "" {
+		header += fmt.Sprintf(" │ Provider: %s", r.Provider)
+	}
+	sb.WriteString(header + "\n")
+
+	if r.Error != "" && r.Download == nil && r.Upload == nil {
+		sb.WriteString(fmt.Sprintf("  %s %s\n", ui.Red(ui.SymCross, colorEnabled), r.Error))
+		return sb.String()
+	}
 
 	var idleLat, loadLat time.Duration
 	var lossRate float64
@@ -96,9 +84,9 @@ func RenderSingleCardWithChart(r *SpeedResult, showChart bool, colorEnabled bool
 	if r.Download != nil {
 		streamsSuffix := ""
 		if r.OptimalThreads > 1 {
-			streamsSuffix = fmt.Sprintf(" | Streams: %d", r.OptimalThreads)
+			streamsSuffix = fmt.Sprintf(" │ Streams: %d", r.OptimalThreads)
 		}
-		sb.WriteString(fmt.Sprintf("Download  : %s (Peak: %s | Low 20%%: %s%s)\n",
+		sb.WriteString(fmt.Sprintf("  Download  : %s (Peak: %s │ Low 20%%: %s%s)\n",
 			FormatBitrateColored(r.Download.AvgSpeedBps, colorEnabled),
 			FormatBitrate(r.Download.PeakSpeedBps),
 			FormatBitrate(r.Download.Low20SpeedBps),
@@ -114,9 +102,9 @@ func RenderSingleCardWithChart(r *SpeedResult, showChart bool, colorEnabled bool
 	if r.Upload != nil {
 		streamsSuffix := ""
 		if r.UploadOptimalThreads > 1 {
-			streamsSuffix = fmt.Sprintf(" | Streams: %d", r.UploadOptimalThreads)
+			streamsSuffix = fmt.Sprintf(" │ Streams: %d", r.UploadOptimalThreads)
 		}
-		sb.WriteString(fmt.Sprintf("Upload    : %s (Peak: %s | Low 20%%: %s%s)\n",
+		sb.WriteString(fmt.Sprintf("  Upload    : %s (Peak: %s │ Low 20%%: %s%s)\n",
 			FormatBitrateColored(r.Upload.AvgSpeedBps, colorEnabled),
 			FormatBitrate(r.Upload.PeakSpeedBps),
 			FormatBitrate(r.Upload.Low20SpeedBps),
@@ -140,18 +128,18 @@ func RenderSingleCardWithChart(r *SpeedResult, showChart bool, colorEnabled bool
 	}
 
 	if r.Download != nil && r.Upload != nil {
-		sb.WriteString(fmt.Sprintf("Data      : ↓ %s / ↑ %s (Time: %s)\n",
+		sb.WriteString(fmt.Sprintf("  Data      : ↓ %s / ↑ %s (Time: %s)\n",
 			FormatDecimalBytes(totalBytesDL),
 			FormatDecimalBytes(totalBytesUL),
 			formatDurationSec(totalTime),
 		))
 	} else if r.Download != nil {
-		sb.WriteString(fmt.Sprintf("Data      : ↓ %s (Time: %s)\n",
+		sb.WriteString(fmt.Sprintf("  Data      : ↓ %s (Time: %s)\n",
 			FormatDecimalBytes(totalBytesDL),
 			formatDurationSec(totalTime),
 		))
 	} else if r.Upload != nil {
-		sb.WriteString(fmt.Sprintf("Data      : ↑ %s (Time: %s)\n",
+		sb.WriteString(fmt.Sprintf("  Data      : ↑ %s (Time: %s)\n",
 			FormatDecimalBytes(totalBytesUL),
 			formatDurationSec(totalTime),
 		))
@@ -169,12 +157,12 @@ func RenderSingleCardWithChart(r *SpeedResult, showChart bool, colorEnabled bool
 			diffStr = fmt.Sprintf(" (-%s)", FormatDurationMetric(-diff))
 		}
 	}
-	sb.WriteString(fmt.Sprintf("Latency   : Idle: %s | Load: %s%s | Loss: %.1f%%\n",
+	sb.WriteString(fmt.Sprintf("  Latency   : Idle: %s │ Load: %s%s │ Loss: %.1f%%\n",
 		idleStr, loadStr, diffStr, lossRate*100,
 	))
 
 	if r.Error != "" {
-		sb.WriteString(fmt.Sprintf("Warning   : %s\n", r.Error))
+		sb.WriteString(fmt.Sprintf("  Warning   : %s %s\n", ui.Yellow(ui.SymTriangle, colorEnabled), r.Error))
 	}
 
 	if showChart && r != nil {
@@ -239,19 +227,19 @@ func renderTableInternal(results []*SpeedResult, colorEnabled bool, showChart bo
 		}
 
 		if r.Error != "" && r.Download == nil && r.Upload == nil {
-			failStr := "FAIL: " + truncate(r.Error, 50)
+			failStr := ui.SymCross + " " + truncate(r.Error, 50)
 			if colorEnabled {
-				failStr = ui.Red("FAIL: ", true) + truncate(r.Error, 50)
+				failStr = ui.Red(ui.SymCross+" ", true) + truncate(r.Error, 50)
 			}
 			table.AddSpannedRow(failStr, r.Alias, r.Provider)
 			continue
 		}
 
-		dlStr := "N/A"
-		ulStr := "N/A"
-		idleStr := "N/A"
-		loadStr := "N/A"
-		lossStr := "0.0%"
+		dlStr := "-"
+		ulStr := "-"
+		idleStr := "-"
+		loadStr := "-"
+		lossStr := "-"
 
 		if r.Download != nil {
 			if colorEnabled {
@@ -274,17 +262,17 @@ func renderTableInternal(results []*SpeedResult, colorEnabled bool, showChart bo
 			} else {
 				ulStr = FormatBitrate(r.Upload.AvgSpeedBps)
 			}
-			if idleStr == "N/A" && r.Upload.IdleLatencyAvg > 0 {
+			if idleStr == "-" && r.Upload.IdleLatencyAvg > 0 {
 				idleStr = FormatDurationMetric(r.Upload.IdleLatencyAvg)
 			}
-			if loadStr == "N/A" && r.Upload.LoadLatencyAvg > 0 {
+			if loadStr == "-" && r.Upload.LoadLatencyAvg > 0 {
 				loadStr = FormatDurationMetric(r.Upload.LoadLatencyAvg)
 				lossStr = fmt.Sprintf("%.1f%%", r.Upload.LoadLatencyLossRate*100)
 			}
 		}
 
 		if showChart {
-			trendCol := "N/A"
+			trendCol := "-"
 			if r.Download != nil && len(r.Download.Samples) > 0 {
 				trendCol = RenderSparkline(r.Download.Samples, 12)
 			}
@@ -339,7 +327,7 @@ func FormatDecimalBytes(bytes int64) string {
 
 func FormatDurationMetric(d time.Duration) string {
 	if d <= 0 {
-		return "N/A"
+		return "-"
 	}
 	if d < time.Millisecond {
 		return fmt.Sprintf("%dµs", d.Microseconds())
@@ -358,13 +346,13 @@ func formatDurationSec(d time.Duration) string {
 }
 
 func truncate(s string, maxLen int) string {
-	if len(s) <= maxLen {
+	if ui.VisualWidth(s) <= maxLen {
 		return s
 	}
-	if maxLen <= 3 {
-		return s[:maxLen]
+	if maxLen <= 1 {
+		return ui.TruncateVisual(s, maxLen)
 	}
-	return s[:maxLen-2] + ".."
+	return ui.TruncateVisual(s, maxLen-1) + "…"
 }
 
 func ParseSize(s string) (int64, error) {

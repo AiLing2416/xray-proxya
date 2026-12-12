@@ -40,19 +40,19 @@ func TestRenderTerminalSingleSimple(t *testing.T) {
 	res := sampleResultSimple()
 	out := RenderTerminalStyled([]*InfoResult{res}, false)
 
-	if !strings.Contains(out, "[hk-01]") {
+	if !strings.Contains(out, "▸ hk-01") {
 		t.Fatalf("expected alias header: %s", out)
 	}
-	if !strings.Contains(out, "Exit IP   : IPv4: 103.21.244.15 | IPv6: 2400:cb00::1") {
+	if !strings.Contains(out, "Exit IP   : IPv4: 103.21.244.15 │ IPv6: 2400:cb00::1") {
 		t.Fatalf("missing exit IP: %s", out)
 	}
-	if !strings.Contains(out, "Geo / ASN : Central, Hong Kong [HK] | AS13335 (Cloudflare, Inc.) [DataCenter/Clear]") {
+	if !strings.Contains(out, "Geo / ASN : Central, Hong Kong [HK] │ AS13335 (Cloudflare, Inc.) [DataCenter/Clear]") {
 		t.Fatalf("missing geo/asn: %s", out)
 	}
-	if !strings.Contains(out, "Streaming : Netflix: HK | Disney+: HK | TikTok: HK") {
+	if !strings.Contains(out, "Streaming : Netflix: HK │ Disney+: HK │ TikTok: HK") {
 		t.Fatalf("missing streaming: %s", out)
 	}
-	if !strings.Contains(out, "AI / Web  : Google: HK | OpenAI: Yes | Claude: Yes") {
+	if !strings.Contains(out, "AI / Web  : Google: HK │ OpenAI: Yes │ Claude: Yes") {
 		t.Fatalf("missing ai/web: %s", out)
 	}
 	if strings.Contains(out, "Timezone") {
@@ -140,7 +140,7 @@ func TestJSONOmitTimezoneInSimpleMode(t *testing.T) {
 func TestFormatDoneSummary(t *testing.T) {
 	r := sampleResultSimple()
 	s := FormatDoneSummary(r)
-	if !strings.Contains(s, "Done: HK | Netflix: HK | AI: Yes") {
+	if !strings.Contains(s, "Done: HK │ Netflix: HK │ AI: Yes") {
 		t.Errorf("unexpected summary: %s", s)
 	}
 
@@ -148,5 +148,29 @@ func TestFormatDoneSummary(t *testing.T) {
 	sFail := FormatDoneSummary(rFail)
 	if sFail != "Failed: timeout" {
 		t.Errorf("unexpected fail summary: %s", sFail)
+	}
+}
+
+func TestInfoResultFailed(t *testing.T) {
+	if sampleResultSimple().Failed() {
+		t.Errorf("normal result should not be Failed")
+	}
+
+	dead := &InfoResult{
+		Alias:     "dead",
+		Streaming: StreamingUnlock{Netflix: UnlockItem{Status: StatusError, Detail: "boom"}},
+		General:   GeneralUnlock{Google: UnlockItem{Status: StatusError, Detail: "boom"}},
+	}
+	if !dead.Failed() {
+		t.Errorf("no exit IP and all unlocks in error should be Failed")
+	}
+	if s := FormatDoneSummary(dead); s != "Failed: exit IP unreachable" {
+		t.Errorf("dead summary = %q, want exit-IP-unreachable failure", s)
+	}
+
+	partial := sampleResultSimple()
+	partial.Streaming.Netflix = UnlockItem{Status: StatusError, Detail: "boom"}
+	if partial.Failed() {
+		t.Errorf("exit IP present with one unlock error should not be Failed")
 	}
 }

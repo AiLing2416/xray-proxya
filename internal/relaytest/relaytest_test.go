@@ -26,13 +26,13 @@ func TestRenderTerminalSimpleSinglePass(t *testing.T) {
 	}
 
 	out := RenderTerminalStyled([]*TestResult{res}, false)
-	if !strings.Contains(out, "[hk-01] (Mode: Simple)") {
+	if !strings.Contains(out, "▸ hk-01 │ Mode: Simple") {
 		t.Errorf("missing header in single card:\n%s", out)
 	}
-	if !strings.Contains(out, "Transport : TCP: 28ms | UDP: 32ms") {
+	if !strings.Contains(out, "Transport : TCP: 28ms │ UDP: 32ms") {
 		t.Errorf("missing transport in single card:\n%s", out)
 	}
-	if !strings.Contains(out, "Exit IP   : IPv4: 103.21.244.15 | IPv6: 2400:cb00::1") {
+	if !strings.Contains(out, "Exit IP   : IPv4: 103.21.244.15 │ IPv6: 2400:cb00::1") {
 		t.Errorf("missing exit ip in single card:\n%s", out)
 	}
 	if !strings.Contains(out, "Status    : PASS") {
@@ -58,10 +58,10 @@ func TestRenderTerminalSimplePartialFail(t *testing.T) {
 	}
 
 	out := RenderTerminalStyled([]*TestResult{res}, false)
-	if !strings.Contains(out, "Transport : TCP: 35ms | UDP: FAIL") {
+	if !strings.Contains(out, "Transport : TCP: 35ms │ UDP: FAIL") {
 		t.Errorf("unexpected transport:\n%s", out)
 	}
-	if !strings.Contains(out, "Exit IP   : IPv4: 103.21.244.15 | IPv6: FAIL") {
+	if !strings.Contains(out, "Exit IP   : IPv4: 103.21.244.15 │ IPv6: FAIL") {
 		t.Errorf("unexpected exit ip:\n%s", out)
 	}
 	if !strings.Contains(out, "Status    : WARN") {
@@ -86,10 +86,10 @@ func TestRenderTerminalSimpleTotalFail(t *testing.T) {
 	}
 
 	out := RenderTerminalStyled([]*TestResult{res}, false)
-	if !strings.Contains(out, "[hk-01] (Mode: Simple)") {
+	if !strings.Contains(out, "▸ hk-01 │ Mode: Simple") {
 		t.Errorf("missing alias in card:\n%s", out)
 	}
-	if !strings.Contains(out, "FAIL: dial tcp: i/o timeout") {
+	if !strings.Contains(out, "✖ dial tcp: i/o timeout") {
 		t.Errorf("missing fail error in card:\n%s", out)
 	}
 }
@@ -123,7 +123,7 @@ func TestRenderTerminalFullModeWithWarn(t *testing.T) {
 	}
 
 	out := RenderTerminalStyled([]*TestResult{res}, false)
-	if !strings.Contains(out, "[hk-01] (Mode: Full Diagnostics)") {
+	if !strings.Contains(out, "▸ hk-01 │ Mode: Full Diagnostics") {
 		t.Errorf("missing full mode header:\n%s", out)
 	}
 	if !strings.Contains(out, "Modern Web: WARN (52ms) [Failed: HTTP/3, ECH]") {

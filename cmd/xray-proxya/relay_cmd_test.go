@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"xray-proxya/internal/config"
+
+	"github.com/spf13/cobra"
 )
 
 func TestRelayListInternalHttpPortDisplay(t *testing.T) {
@@ -205,21 +207,44 @@ func TestRelayEmptyJSONOutput(t *testing.T) {
 
 	for _, tc := range []struct {
 		name string
+		cmd  *cobra.Command
 		run  func() error
 	}{
-		{"relay test --json", func() error { return testOutboundCmd.RunE(testOutboundCmd, nil) }},
-		{"relay info --json", func() error { return infoOutboundCmd.RunE(infoOutboundCmd, nil) }},
-		{"relay speed --json", func() error { return speedOutboundCmd.RunE(speedOutboundCmd, nil) }},
+		{"relay test --json", testOutboundCmd, func() error { return testOutboundCmd.RunE(testOutboundCmd, nil) }},
+		{"relay info --json", infoOutboundCmd, func() error { return infoOutboundCmd.RunE(infoOutboundCmd, nil) }},
+		{"relay speed --json", speedOutboundCmd, func() error { return speedOutboundCmd.RunE(speedOutboundCmd, nil) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			out := captureStdout(t, func() {
-				if err := tc.run(); err != nil {
-					t.Fatalf("%s returned error: %v", tc.name, err)
-				}
-			})
-			if strings.TrimSpace(out) != "[]" {
-				t.Errorf("%s output = %q, want %q", tc.name, strings.TrimSpace(out), "[]")
+			var buf bytes.Buffer
+			tc.cmd.SetOut(&buf)
+			tc.cmd.SetErr(&buf)
+			defer tc.cmd.SetOut(os.Stdout)
+			defer tc.cmd.SetErr(os.Stderr)
+			if err := tc.run(); err != nil {
+				t.Fatalf("%s returned error: %v", tc.name, err)
+			}
+			if strings.TrimSpace(buf.String()) != "[]" {
+				t.Errorf("%s output = %q, want %q", tc.name, strings.TrimSpace(buf.String()), "[]")
 			}
 		})
+	}
+}
+
+func TestRelayConcurrencyValidation(t *testing.T) {
+	oldTestConc := relayTestConcurrency
+	oldInfoConc := relayInfoConcurrency
+	defer func() {
+		relayTestConcurrency = oldTestConc
+		relayInfoConcurrency = oldInfoConc
+	}()
+
+	relayTestConcurrency = 0
+	if err := testOutboundCmd.RunE(testOutboundCmd, nil); err == nil || !strings.Contains(err.Error(), "Invalid concurrency") {
+		t.Errorf("relay test concurrency=0 err = %v, want Invalid concurrency", err)
+	}
+
+	relayInfoConcurrency = 17
+	if err := infoOutboundCmd.RunE(infoOutboundCmd, nil); err == nil || !strings.Contains(err.Error(), "Invalid concurrency") {
+		t.Errorf("relay info concurrency=17 err = %v, want Invalid concurrency", err)
 	}
 }
