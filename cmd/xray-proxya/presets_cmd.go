@@ -377,7 +377,7 @@ func runPresetsSet(cmd *cobra.Command, args []string) error {
 		if isRisky, reason := config.InspectRealityDomainRisk(normHost); isRisky {
 			fmt.Printf("▲ WARNING: Target domain %q is flagged as risky:\n    -> %s\n", normHost, reason)
 			if !presetSNIForce {
-				confirmed := promptConfirmFunc(fmt.Sprintf("▲ Do you want to proceed with risky target %s? [y/N]: ", normHost))
+				confirmed := promptConfirmFunc(fmt.Sprintf("▲ Do you want to proceed with risky target %s? [N/y]: ", normHost))
 				if !confirmed {
 					return fmt.Errorf("Target configuration aborted. Use '--sni-force' to bypass this safety check.")
 				}
@@ -459,7 +459,7 @@ func runPresetsSet(cmd *cobra.Command, args []string) error {
 		if isRisky, reason := config.InspectRealityDomainRisk(destHost); isRisky {
 			fmt.Printf("▲ WARNING: Target destination %q is flagged as risky:\n    -> %s\n", destHost, reason)
 			if !presetSNIForce {
-				confirmed := promptConfirmFunc(fmt.Sprintf("▲ Do you want to proceed with risky target %s? [y/N]: ", destHost))
+				confirmed := promptConfirmFunc(fmt.Sprintf("▲ Do you want to proceed with risky target %s? [N/y]: ", destHost))
 				if !confirmed {
 					return fmt.Errorf("Target configuration aborted. Use '--sni-force' to bypass this safety check.")
 				}

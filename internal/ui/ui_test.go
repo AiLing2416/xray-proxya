@@ -222,13 +222,13 @@ func TestConfirm(t *testing.T) {
 		wantOK     bool
 		wantPrompt string
 	}{
-		{"yes_lower", "y\n", "Proceed?", true, "Proceed? [y/N]: "},
-		{"yes_word", "  YES \n", "Proceed? [y/N]: ", true, "Proceed? [y/N]: "},
-		{"yes_eof_no_newline", "y", "Continue?", true, "Continue? [y/N]: "},
-		{"no_lower", "n\n", "Proceed?", false, "Proceed? [y/N]: "},
-		{"empty_newline", "\n", "Proceed?", false, "Proceed? [y/N]: "},
-		{"empty_eof", "", "Proceed?", false, "Proceed? [y/N]: "},
-		{"other_text", "maybe\n", "Proceed? ", false, "Proceed? [y/N]: "},
+		{"yes_lower", "y\n", "Proceed?", true, "Proceed? [N/y]: "},
+		{"yes_word", "  YES \n", "Proceed? [N/y]: ", true, "Proceed? [N/y]: "},
+		{"yes_eof_no_newline", "y", "Continue?", true, "Continue? [N/y]: "},
+		{"no_lower", "n\n", "Proceed?", false, "Proceed? [N/y]: "},
+		{"empty_newline", "\n", "Proceed?", false, "Proceed? [N/y]: "},
+		{"empty_eof", "", "Proceed?", false, "Proceed? [N/y]: "},
+		{"other_text", "maybe\n", "Proceed? ", false, "Proceed? [N/y]: "},
 	}
 
 	for _, tc := range cases {

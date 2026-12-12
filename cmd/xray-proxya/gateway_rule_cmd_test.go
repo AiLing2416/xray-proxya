@@ -485,8 +485,8 @@ func TestGatewayRuleSet_LockoutRisk_InteractiveAndForce(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected interactive 'y' to succeed, got: %v", err)
 	}
-	if !strings.Contains(outBuf.String(), "[y/N]:") {
-		t.Errorf("expected prompt [y/N]: in output, got:\n%s", outBuf.String())
+	if !strings.Contains(outBuf.String(), "[N/y]:") {
+		t.Errorf("expected prompt [N/y]: in output, got:\n%s", outBuf.String())
 	}
 	stg, _ := config.LoadConfigEx(true)
 	if len(stg.Gateway.Rules) != 1 || stg.Gateway.Rules[0].Interface != "eth0" || stg.Gateway.Rules[0].Target != "block" {

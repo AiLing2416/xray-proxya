@@ -8,7 +8,7 @@ import (
 	"strings"
 )
 
-// Confirm prints a confirmation prompt ending with "[y/N]: " (if not already present)
+// Confirm prints a confirmation prompt ending with "[N/y]: " (if not already present)
 // and reads a line from in. It returns true only when the trimmed, case-insensitive
 // response is "y" or "yes". On empty EOF or non-yes input it returns false, nil.
 func Confirm(in io.Reader, out io.Writer, prompt string) (bool, error) {
@@ -20,12 +20,12 @@ func Confirm(in io.Reader, out io.Writer, prompt string) (bool, error) {
 	}
 
 	formatted := prompt
-	if !strings.Contains(formatted, "[y/N]: ") {
+	if !strings.Contains(formatted, "[N/y]: ") {
 		trimmed := strings.TrimRight(formatted, " ")
 		if trimmed == "" {
-			formatted = "[y/N]: "
+			formatted = "[N/y]: "
 		} else {
-			formatted = trimmed + " [y/N]: "
+			formatted = trimmed + " [N/y]: "
 		}
 	}
 	if _, err := fmt.Fprint(out, formatted); err != nil {

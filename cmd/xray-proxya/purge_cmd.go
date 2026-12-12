@@ -125,7 +125,7 @@ Examples:
 		// Interactive confirmation if not --force
 		if !force {
 			fmt.Fprintf(out, "\n▲ The above actions will permanently modify your system.\n")
-			fmt.Fprintf(out, "Are you sure you want to proceed? [y/N]: ")
+			fmt.Fprintf(out, "Are you sure you want to proceed? [N/y]: ")
 
 			reader := bufio.NewReader(cmd.InOrStdin())
 			input, err := reader.ReadString('\n')

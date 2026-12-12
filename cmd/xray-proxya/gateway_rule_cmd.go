@@ -412,7 +412,7 @@ func runGatewayRule(cmd *cobra.Command, args []string) error {
 				fmt.Fprintln(cmd.OutOrStdout(), ui.Warning("WARNING: High-risk block rule detected!"))
 				fmt.Fprintf(cmd.OutOrStdout(), "   %s\n", warningMsg)
 				fmt.Fprintf(cmd.OutOrStdout(), "   Applying this rule may immediately sever your active SSH session and cause permanent management lockout.\n")
-				fmt.Fprintf(cmd.OutOrStdout(), "Are you sure you want to proceed? [y/N]: ")
+				fmt.Fprintf(cmd.OutOrStdout(), "Are you sure you want to proceed? [N/y]: ")
 
 				reader := bufio.NewReader(cmd.InOrStdin())
 				input, err := reader.ReadString('\n')

@@ -706,7 +706,7 @@ func runInteractiveTuneLoop(
 		}
 
 		if appliedOnce {
-			fmt.Fprint(out, "Save this tuning profile persistently for `tune use <name>`? [y/N]: ")
+			fmt.Fprint(out, "Save this tuning profile persistently for `tune use <name>`? [N/y]: ")
 			svLine, svErr := reader.ReadString('\n')
 			if svErr != nil && !errors.Is(svErr, io.EOF) {
 				return svErr
@@ -2108,7 +2108,7 @@ func runInteractiveRelayTuneLoop(
 			if winnerIdx >= 0 && winnerIdx < len(benchReports) {
 				winnerCand := benchReports[winnerIdx].Candidate
 				appliedCandidate = &winnerCand
-				fmt.Fprint(out, "Save winning tuning profile persistently for `tune use <name>`? [y/N]: ")
+				fmt.Fprint(out, "Save winning tuning profile persistently for `tune use <name>`? [N/y]: ")
 				svLine, svErr := reader.ReadString('\n')
 				if svErr != nil && !errors.Is(svErr, io.EOF) {
 					return svErr
@@ -2158,7 +2158,7 @@ func runInteractiveRelayTuneLoop(
 			}
 		}
 
-		fmt.Fprint(out, "Save this tuning profile persistently for `tune use <name>`? [y/N]: ")
+		fmt.Fprint(out, "Save this tuning profile persistently for `tune use <name>`? [N/y]: ")
 		svLine, svErr := reader.ReadString('\n')
 		if svErr != nil && !errors.Is(svErr, io.EOF) {
 			return svErr
