@@ -164,7 +164,7 @@ xray-proxya purge -i config,core,service --dry-run
 - `diff`: Display structured differences between active and staging configurations.
 - `doctor`: Automated environment diagnostics (`check`), SELinux management, backup/rollback, and user linger checks.
 - `endpoint`: Manage connection endpoints and address providers for proxy nodes.
-- `gateway`: Manage declarative transparent gateway configuration (`gateway.conf`), TProxy/TUN dataplanes, TCP/UDP split & QUIC policies (`tcp_relay`, `udp_relay`, `quic`), passive failover (`failover`, `failover_probe_url`), graceful handover (`reload_drain`), DNS (`dns_mode`, `bootstrap_dns`, records), destination-domain routing (`domain`), and runtime status/failover inspection (`status`).
+- `gateway`: Manage declarative transparent gateway configuration (`gateway.conf`), TProxy/TUN dataplanes, TCP/UDP split & QUIC policies (`tcp_relay`, `udp_relay`, `quic`), passive failover (`failover`, `failover_probe_url`), graceful handover (`reload_drain`), DNS (`dns_mode`, `bootstrap_dns`, records), destination-domain routing (`domain`), destination-address routing (`dest`), and runtime status/failover inspection (`status`).
 - `guests`: Manage multi-tenant users, bandwidth quotas, alert triggers, and relay bindings.
 - `logs`: Inspect unified journal or service logs across managed services.
 - `mirror`: Manage the path-authenticated streaming HTTP/HTTPS mirror proxy mounted on active Web skins (Server role).

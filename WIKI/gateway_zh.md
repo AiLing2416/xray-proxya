@@ -322,6 +322,34 @@ xray-proxya gateway domain remove example.com
 xray-proxya gateway domain clear
 ```
 
+### 7.1 目的地址分流 (`dest`)
+按目的 IP/CIDR（可选协议及端口/端口范围）对**所有 LAN 客户端以及网关本机**的流量分流。与匹配客户端*源地址*的 `ip <cidr> -> ...` 不同，`dest` 匹配的是流量要去往的地方；无需嗅探载荷，因此适用于 WireGuard/UDP 等任意协议。规则按声明顺序匹配，优先级高于按设备、区域、默认策略以及按域名嗅探的 `domain` 规则：
+
+```text
+# 语法：dest [tcp:|udp:]<ip|cidr>[:port|:lo-hi] -> <target>
+dest udp:13.192.127.108:51820 -> tky-relay      # 指定 UDP 端口走某个 Relay
+dest tcp:[2406:da14::1]:443   -> tky-relay      # IPv6 带端口时需加方括号
+dest udp:198.51.100.0/24:51820-51830 -> block   # 端口范围
+dest 203.0.113.0/24           -> direct         # 所有协议，绕过 Relay
+```
+
+> [!NOTE]
+> - 协议写在目的地址里；`dest` 规则不支持 `tcp=` / `udp=` / `quic=` 选项（需要时按协议分别写两条规则）。
+> - 私网、环回、链路本地、CGNAT、组播及 IPv4 映射地址会被拒绝（网关本就不会拦截这些目的地址）；53 端口保留给 DNS 处理。
+> - 不写协议时，Relay 规则只拦截 TCP 与 UDP；ICMP 等其他协议仍按客户端原有策略处理。
+> - `dest` 规则在本机出站端点放行（outbound-endpoint bypass）之前判定，因此对网关本机流量同样生效。
+> - `dest` 仅在网关处于代理状态时生效：tproxy 模式由 nft 标记判定，tun 模式由 Xray 路由按目的 IP 判定；网关停用或处于 forward-only 时不拦截流量，`dest` 规则同样不生效。
+> - 目标 Relay 被禁用或不存在时，匹配流量会被丢弃（fail-closed），绝不会直连；代理故障的保护期间同样如此，但 `-> direct` 的规则仍保持直连。
+> - 增删或修改规则会触发网关运行时重载（tproxy 模式刷新 nftables，tun 模式重载 Xray 路由）。暂不支持按规则的 `from=` 作用域。
+
+对应 CLI 命令（写入 STAGING，需 `xray-proxya apply` 生效）：
+```bash
+xray-proxya gateway dest list
+xray-proxya gateway dest set udp:13.192.127.108:51820 --to tky-relay
+xray-proxya gateway dest remove udp:13.192.127.108:51820
+xray-proxya gateway dest clear
+```
+
 ### 8. TCP / UDP 协议分流 (`set tcp_relay` / `udp_relay` 与 `tcp=` / `udp=`)
 网关支持为默认策略及每条源规则分别指定 TCP 与 UDP 流量目标（例如 TCP 走低延迟稳定节点，UDP 走支持 FullCone/QUIC 的节点或直连）：
 

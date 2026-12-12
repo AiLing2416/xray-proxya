@@ -439,6 +439,7 @@ func BuildImpact(activeCfg, stagingCfg *config.UserConfig) Impact {
 		activeCfg.Gateway.WANInterface != stagingCfg.Gateway.WANInterface ||
 		activeCfg.Gateway.NATDisabled != stagingCfg.Gateway.NATDisabled ||
 		!reflect.DeepEqual(activeCfg.Gateway.Rules, stagingCfg.Gateway.Rules) ||
+		!reflect.DeepEqual(activeCfg.Gateway.DestRules, stagingCfg.Gateway.DestRules) ||
 		!reflect.DeepEqual(activeCfg.Gateway.PortForwards, stagingCfg.Gateway.PortForwards) ||
 		activeCfg.Gateway.State != stagingCfg.Gateway.State ||
 		activeCfg.Gateway.TProxyPort != stagingCfg.Gateway.TProxyPort ||

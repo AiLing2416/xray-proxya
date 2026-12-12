@@ -318,6 +318,20 @@ func Generate(gw *config.GatewayConfig) string {
 		}
 	}
 
+	// 6b. Destination-address Routing Rules
+	if len(gw.DestRules) > 0 {
+		b.WriteString("\n# ------------------------------------------------------------------------------\n")
+		b.WriteString("# Destination Routing Rules\n")
+		b.WriteString("# ------------------------------------------------------------------------------\n")
+		for _, dr := range gw.DestRules {
+			target := dr.Target
+			if target == "" {
+				target = "direct"
+			}
+			b.WriteString(fmt.Sprintf("dest %s -> %s\n", dr.Spec(), target))
+		}
+	}
+
 	// 7. Port Forwarding Rules
 	if len(gw.PortForwards) > 0 {
 		b.WriteString("\n# ------------------------------------------------------------------------------\n")
@@ -503,6 +517,14 @@ func GenerateFromAST(ast *ConfigAST) string {
 		b.WriteString("# --- Domain Routing Rules ---\n")
 		for _, dr := range ast.DomainRules {
 			b.WriteString(fmt.Sprintf("domain %s -> %s\n", dr.Domain, dr.Target))
+		}
+		b.WriteString("\n")
+	}
+
+	if len(ast.DestRules) > 0 {
+		b.WriteString("# --- Destination Routing Rules ---\n")
+		for _, dr := range ast.DestRules {
+			b.WriteString(fmt.Sprintf("dest %s -> %s\n", dr.Spec, dr.Target))
 		}
 		b.WriteString("\n")
 	}

@@ -425,6 +425,100 @@ func ClearDomainRules(content string) string {
 	return joinLines(result)
 }
 
+func isDestRuleLine(line string) (string, bool) {
+	trimmed := strings.TrimSpace(line)
+	if strings.HasPrefix(trimmed, "#") || trimmed == "" || isDefLine(trimmed) {
+		return "", false
+	}
+	codePart := trimmed
+	if idx := strings.Index(codePart, "#"); idx >= 0 {
+		codePart = strings.TrimSpace(codePart[:idx])
+	}
+	lowerCode := strings.ToLower(codePart)
+	if !strings.HasPrefix(lowerCode, "dest ") && !strings.HasPrefix(lowerCode, "dest\t") {
+		return "", false
+	}
+	arrowIdx := strings.Index(codePart, "->")
+	if arrowIdx < 0 {
+		arrowIdx = strings.Index(codePart, "=>")
+	}
+	if arrowIdx < 0 {
+		return "", false
+	}
+	leftFields := strings.Fields(strings.TrimSpace(codePart[:arrowIdx]))
+	if len(leftFields) != 2 {
+		return "", false
+	}
+	return leftFields[1], true
+}
+
+func canonicalDestKey(raw string) string {
+	if rule, err := config.ParseGatewayDestSpec(raw); err == nil {
+		return rule.Spec()
+	}
+	return strings.ToLower(strings.TrimSpace(raw))
+}
+
+// UpdateDestRule adds or updates a 'dest <spec> -> <target>' directive in place.
+func UpdateDestRule(content string, rule config.GatewayDestRule) string {
+	if strings.ContainsAny(rule.Target, "\r\n") {
+		return content
+	}
+	normRule, err := config.ValidateGatewayDestRule(rule)
+	if err != nil {
+		return content
+	}
+	targetKey := normRule.Spec()
+	newLine := fmt.Sprintf("dest %s -> %s", targetKey, normRule.Target)
+
+	var result []string
+	placed := false
+	for _, line := range splitLines(content) {
+		rawSpec, ok := isDestRuleLine(line)
+		if !ok || canonicalDestKey(rawSpec) != targetKey {
+			result = append(result, line)
+			continue
+		}
+		if !placed {
+			result = append(result, getLeadingWhitespace(line)+newLine)
+			placed = true
+		}
+	}
+	if !placed {
+		result = appendNonEmptyLine(result, newLine)
+	}
+	return joinLines(result)
+}
+
+// DeleteDestRule removes all active dest directives matching spec by canonical form.
+func DeleteDestRule(content string, spec string) string {
+	targetKey := canonicalDestKey(spec)
+	if targetKey == "" {
+		return content
+	}
+	var result []string
+	for _, line := range splitLines(content) {
+		rawSpec, ok := isDestRuleLine(line)
+		if ok && canonicalDestKey(rawSpec) == targetKey {
+			continue
+		}
+		result = append(result, line)
+	}
+	return joinLines(result)
+}
+
+// ClearDestRules removes all active dest directives, preserving everything else.
+func ClearDestRules(content string) string {
+	var result []string
+	for _, line := range splitLines(content) {
+		if _, ok := isDestRuleLine(line); ok {
+			continue
+		}
+		result = append(result, line)
+	}
+	return joinLines(result)
+}
+
 // UpdateRule adds or updates a routing rule in place based on matching criteria (MAC, IP, Interface).
 func UpdateRule(content string, rule config.GatewayRule) string {
 	if strings.ContainsAny(rule.MAC, "\r\n") || strings.ContainsAny(rule.IP, "\r\n") ||

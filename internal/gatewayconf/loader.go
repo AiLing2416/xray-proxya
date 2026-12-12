@@ -128,7 +128,7 @@ func updateGatewayContent(content string, gw *config.GatewayConfig) string {
 	// gateway.conf directly. The compiled GatewayConfig expands them
 	// (device/group -> mac rules), so writing them back unconditionally
 	// would duplicate lines. Only rewrite them when the caller actually changed them.
-	curRules, curDNS, curDomainRules := compiledDeclaratives(content)
+	curRules, curDNS, curDomainRules, curDestRules := compiledDeclaratives(content)
 	if !reflect.DeepEqual(curRules, gw.Rules) {
 		content = ClearRules(content)
 		for _, r := range gw.Rules {
@@ -145,6 +145,12 @@ func updateGatewayContent(content string, gw *config.GatewayConfig) string {
 		content = ClearDomainRules(content)
 		for _, dr := range gw.DomainRules {
 			content = UpdateDomainRule(content, dr)
+		}
+	}
+	if !reflect.DeepEqual(curDestRules, gw.DestRules) {
+		content = ClearDestRules(content)
+		for _, dr := range gw.DestRules {
+			content = UpdateDestRule(content, dr)
 		}
 	}
 
@@ -224,14 +230,14 @@ func init() {
 // compiledDeclaratives compiles content and returns its effective rules, DNS
 // records, and domain rules. On any error it returns nils, which makes callers
 // treat the content as changed.
-func compiledDeclaratives(content string) ([]config.GatewayRule, map[string][]string, []config.GatewayDomainRule) {
+func compiledDeclaratives(content string) ([]config.GatewayRule, map[string][]string, []config.GatewayDomainRule, []config.GatewayDestRule) {
 	ast, err := Parse(content)
 	if err != nil {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 	gw, err := Compile(ast)
 	if err != nil || gw == nil {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
-	return gw.Rules, gw.DNSRecords, gw.DomainRules
+	return gw.Rules, gw.DNSRecords, gw.DomainRules, gw.DestRules
 }

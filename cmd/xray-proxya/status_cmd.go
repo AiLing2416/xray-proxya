@@ -82,6 +82,9 @@ var statusCmd = &cobra.Command{
 			if len(cfg.Gateway.DomainRules) > 0 {
 				fmt.Printf("  Domain Rules       : %d rule(s)\n", len(cfg.Gateway.DomainRules))
 			}
+			if len(cfg.Gateway.DestRules) > 0 {
+				fmt.Printf("  Dest Rules         : %d rule(s)\n", len(cfg.Gateway.DestRules))
+			}
 			fmt.Printf("  Managed Resources  : %d relays │ %d guest tenants │ %d certificates\n",
 				len(cfg.CustomOutbounds), len(cfg.Guests), len(cfg.Certs))
 		} else {
@@ -371,6 +374,7 @@ func outputStatusJSON(cfg *config.UserConfig, isRoot bool) error {
 		networkState["lan_interface"] = lanIfaceStr
 		networkState["active_relay"] = relayStr
 		networkState["domain_rules_count"] = len(cfg.Gateway.DomainRules)
+		networkState["dest_rules_count"] = len(cfg.Gateway.DestRules)
 	} else {
 		networkState["sub_port"] = cfg.SubPort
 		networkState["guest_sub_port"] = cfg.GuestSubPort

@@ -436,6 +436,37 @@ func DiffUserConfig(active, staging *UserConfig) []string {
 		}
 		gwDiffs = append(gwDiffs, domDiffs...)
 	}
+	if !reflect.DeepEqual(active.Gateway.DestRules, staging.Gateway.DestRules) {
+		gwDiffs = append(gwDiffs, fmt.Sprintf("  ~ Dest Rules: %d rule(s) -> %d rule(s)", len(active.Gateway.DestRules), len(staging.Gateway.DestRules)))
+		activeUsed := make([]bool, len(active.Gateway.DestRules))
+		var destDiffs []string
+		for _, stg := range staging.Gateway.DestRules {
+			matchedIdx := -1
+			for i, act := range active.Gateway.DestRules {
+				if !activeUsed[i] && act.Spec() == stg.Spec() {
+					matchedIdx = i
+					break
+				}
+			}
+			if matchedIdx == -1 {
+				destDiffs = append(destDiffs, fmt.Sprintf("    + Dest: %s", formatGatewayDestRuleDesc(stg)))
+				continue
+			}
+			activeUsed[matchedIdx] = true
+			if act := active.Gateway.DestRules[matchedIdx]; act.Target != stg.Target {
+				destDiffs = append(destDiffs, fmt.Sprintf("    ~ Dest: %s (target: %s -> %s)", stg.Spec(), act.Target, stg.Target))
+			}
+		}
+		for i, act := range active.Gateway.DestRules {
+			if !activeUsed[i] {
+				destDiffs = append(destDiffs, fmt.Sprintf("    - Dest: %s", formatGatewayDestRuleDesc(act)))
+			}
+		}
+		if len(destDiffs) == 0 && len(active.Gateway.DestRules) > 0 {
+			destDiffs = append(destDiffs, "    ~ Dest rule order changed")
+		}
+		gwDiffs = append(gwDiffs, destDiffs...)
+	}
 	if !reflect.DeepEqual(active.Gateway.PortForwards, staging.Gateway.PortForwards) {
 		gwDiffs = append(gwDiffs, fmt.Sprintf("  ~ Port Forwarding: %d rule(s) -> %d rule(s)", len(active.Gateway.PortForwards), len(staging.Gateway.PortForwards)))
 		activeUsed := make([]bool, len(active.Gateway.PortForwards))
@@ -645,6 +676,14 @@ func formatGatewayDomainRuleDesc(r GatewayDomainRule) string {
 		target = "direct"
 	}
 	return fmt.Sprintf("%s -> %s", r.Domain, target)
+}
+
+func formatGatewayDestRuleDesc(r GatewayDestRule) string {
+	target := r.Target
+	if target == "" {
+		target = "direct"
+	}
+	return fmt.Sprintf("%s -> %s", r.Spec(), target)
 }
 
 func gatewayDomainRuleKey(domain string) string {

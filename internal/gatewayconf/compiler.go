@@ -1028,6 +1028,31 @@ func Compile(ast *ConfigAST, opts ...CompileOption) (*config.GatewayConfig, erro
 		gwConfig.DomainRules = domainRules
 	}
 
+	// 9. Process Destination-Address Routing Rules
+	if len(ast.DestRules) > 0 {
+		destRules := make([]config.GatewayDestRule, 0, len(ast.DestRules))
+		seenDest := make(map[string]int, len(ast.DestRules))
+		for _, dr := range ast.DestRules {
+			if len(dr.Options) > 0 {
+				return nil, &CompileError{Line: dr.Line, Msg: "tcp=/udp=/quic= options are not supported on dest rules; put the protocol in the spec (e.g. 'dest udp:203.0.113.5:51820 -> relay')"}
+			}
+			norm, err := config.NewGatewayDestRule(dr.Spec, dr.Target)
+			if err != nil {
+				return nil, &CompileError{Line: dr.Line, Msg: err.Error()}
+			}
+			if err := validateTarget(norm.Target, dr.Line); err != nil {
+				return nil, err
+			}
+			key := norm.Spec()
+			if prevLine, dup := seenDest[key]; dup {
+				return nil, &CompileError{Line: dr.Line, Msg: fmt.Sprintf("duplicate dest rule for %q (previously defined at line %d)", key, prevLine)}
+			}
+			seenDest[key] = dr.Line
+			destRules = append(destRules, norm)
+		}
+		gwConfig.DestRules = destRules
+	}
+
 	if localExplicit != nil {
 		gwConfig.LocalEnabled = *localExplicit
 	}

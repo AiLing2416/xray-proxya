@@ -673,6 +673,7 @@ type GatewayConfig struct {
 	NATDisabled          bool                `json:"nat_disabled,omitempty"`
 	Rules                []GatewayRule       `json:"rules,omitempty"`
 	DomainRules          []GatewayDomainRule `json:"domain_rules,omitempty"`
+	DestRules            []GatewayDestRule   `json:"dest_rules,omitempty"`
 	TProxyPort           int                 `json:"tproxy_port,omitempty"`
 	ReloadDrain          int                 `json:"reload_drain,omitempty"` // TProxy graceful handover drain window in seconds (0 = disabled, 1..86400)
 	BypassDNS            []string            `json:"bypass_dns,omitempty"`
@@ -2205,6 +2206,15 @@ func ValidateGatewayRuleTargets(userCfg *UserConfig) error {
 			return fmt.Errorf("gateway domain rule %q targets relay %q which does not exist or is disabled; delete or update the domain rule first", rule.Domain, target)
 		}
 	}
+	for _, rule := range gw.DestRules {
+		target := NormalizeGatewayTarget(rule.Target)
+		if !IsRelayAliasTarget(target) {
+			continue
+		}
+		if !GatewayRelayActive(userCfg, target) {
+			return fmt.Errorf("gateway dest rule %q targets relay %q which does not exist or is disabled; delete or update the dest rule first", rule.Spec(), target)
+		}
+	}
 	return nil
 }
 
@@ -2273,6 +2283,9 @@ func GatewayTProxyBindingsWithBase(userCfg *UserConfig, basePort int) []GatewayT
 	}
 	for _, rule := range userCfg.Gateway.Rules {
 		addProfile(rule.EffectiveProfile())
+	}
+	for _, rule := range userCfg.Gateway.DestRules {
+		addProfile(DestRuleProfile(rule))
 	}
 	return bindings
 }
@@ -2996,6 +3009,32 @@ func (cfg *UserConfig) BackfillDefaults() []string {
 			if changedRules || len(normRules) != len(cfg.Gateway.Rules) {
 				cfg.Gateway.Rules = normRules
 				changes = append(changes, "normalized gateway.rules")
+			}
+		}
+		if len(cfg.Gateway.DestRules) > 0 {
+			var normDestRules []GatewayDestRule
+			seenDest := make(map[string]bool, len(cfg.Gateway.DestRules))
+			changedDestRules := false
+			for _, r := range cfg.Gateway.DestRules {
+				normRule, err := ValidateGatewayDestRule(r)
+				if err != nil {
+					changedDestRules = true
+					continue
+				}
+				key := normRule.Spec()
+				if seenDest[key] {
+					changedDestRules = true
+					continue
+				}
+				seenDest[key] = true
+				if normRule != r {
+					changedDestRules = true
+				}
+				normDestRules = append(normDestRules, normRule)
+			}
+			if changedDestRules || len(normDestRules) != len(cfg.Gateway.DestRules) {
+				cfg.Gateway.DestRules = normDestRules
+				changes = append(changes, "normalized gateway.dest_rules")
 			}
 		}
 		if len(cfg.Gateway.DomainRules) > 0 {

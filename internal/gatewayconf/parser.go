@@ -84,6 +84,14 @@ func ParseReader(r io.Reader) (*ConfigAST, error) {
 			continue
 		}
 
+		// 6b. Destination-address routing directive (dest <spec> -> <target>)
+		if lowerLine == "dest" || strings.HasPrefix(lowerLine, "dest ") || strings.HasPrefix(lowerLine, "dest\t") {
+			if err := parseDestRule(line, lineNum, ast); err != nil {
+				return nil, err
+			}
+			continue
+		}
+
 		// 7. Otherwise it must be a rule directive (... -> ... or ... => ...)
 		if err := parseRule(line, lineNum, ast); err != nil {
 			return nil, err
@@ -902,6 +910,48 @@ func parseDomainRule(line string, lineNum int, ast *ConfigAST) error {
 
 	ast.DomainRules = append(ast.DomainRules, DomainRuleAST{
 		Domain:  norm.Domain,
+		Target:  norm.Target,
+		Options: options,
+		Line:    lineNum,
+	})
+	return nil
+}
+
+func parseDestRule(line string, lineNum int, ast *ConfigAST) error {
+	arrowIdx := strings.Index(line, "->")
+	arrowLen := 2
+	if arrowIdx < 0 {
+		arrowIdx = strings.Index(line, "=>")
+	}
+	if arrowIdx < 0 {
+		return &ParseError{Line: lineNum, Msg: fmt.Sprintf("missing '->' in dest directive %q (expected 'dest <[tcp:|udp:]ip|cidr[:port]> -> <target>')", line)}
+	}
+	leftTokens := strings.Fields(strings.TrimSpace(line[:arrowIdx]))
+	rightTokens := strings.Fields(strings.TrimSpace(line[arrowIdx+arrowLen:]))
+	if len(leftTokens) != 2 {
+		return &ParseError{Line: lineNum, Msg: fmt.Sprintf("invalid dest directive %q: expected 'dest <[tcp:|udp:]ip|cidr[:port]> -> <target>'", line)}
+	}
+	if len(rightTokens) == 0 {
+		return &ParseError{Line: lineNum, Msg: "missing target after arrow in dest directive"}
+	}
+	var options []RuleOption
+	for _, optToken := range normalizeKeyValueTokens(rightTokens[1:]) {
+		parts := strings.SplitN(optToken, "=", 2)
+		if len(parts) == 2 {
+			k := strings.ToLower(strings.TrimSpace(parts[0]))
+			if k == "tcp" || k == "udp" || k == "quic" {
+				options = append(options, RuleOption{Key: k, Value: strings.TrimSpace(parts[1])})
+				continue
+			}
+		}
+		return &ParseError{Line: lineNum, Msg: fmt.Sprintf("unexpected tokens in dest directive target: %q", strings.Join(rightTokens[1:], " "))}
+	}
+	norm, err := config.NewGatewayDestRule(leftTokens[1], rightTokens[0])
+	if err != nil {
+		return &ParseError{Line: lineNum, Msg: err.Error()}
+	}
+	ast.DestRules = append(ast.DestRules, DestRuleAST{
+		Spec:    norm.Spec(),
 		Target:  norm.Target,
 		Options: options,
 		Line:    lineNum,

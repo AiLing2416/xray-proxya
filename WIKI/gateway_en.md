@@ -322,6 +322,34 @@ xray-proxya gateway domain remove example.com
 xray-proxya gateway domain clear
 ```
 
+### 7.1 Destination-Address Routing (`dest`)
+Route traffic by destination IP/CIDR, optionally narrowed by protocol and port (range), for **every LAN client and the gateway host itself**. Unlike `ip <cidr> -> ...` (which matches the *source* address of a client), `dest` matches where traffic is going. Works for any protocol, including WireGuard/UDP, because it needs no payload sniffing. Rules are matched in declaration order and take precedence over per-client, zone, and default policies, as well as sniffed destination-domain (`domain`) rules:
+
+```text
+# Syntax: dest [tcp:|udp:]<ip|cidr>[:port|:lo-hi] -> <target>
+dest udp:13.192.127.108:51820 -> tky-relay      # one UDP port via a relay
+dest tcp:[2406:da14::1]:443   -> tky-relay      # IPv6 needs brackets with a port
+dest udp:198.51.100.0/24:51820-51830 -> block   # port range
+dest 203.0.113.0/24           -> direct         # all protocols, bypass relays
+```
+
+> [!NOTE]
+> - The protocol belongs in the spec; `tcp=` / `udp=` / `quic=` options are rejected on `dest` rules (write one rule per protocol instead).
+> - Private, loopback, link-local, CGNAT, multicast and IPv4-mapped destinations are rejected: the gateway never intercepts them. Port 53 is reserved for DNS handling.
+> - Without a protocol, relay rules intercept TCP and UDP only; other protocols (such as ICMP) fall through to the normal client policy.
+> - A `dest` rule for an address the relay itself reaches is evaluated before the local outbound-endpoint bypass, so it also applies to gateway-host traffic.
+> - `dest` rules apply only while the gateway is in proxy state: nft marking decides in tproxy mode, Xray routing by destination IP decides in tun mode. A disabled or forward-only gateway intercepts nothing, so `dest` rules are inert then too.
+> - If the target relay is disabled or missing, matching traffic is dropped (fail-closed), never sent direct. The same applies during a proxy-outage fail-closed period, except that `-> direct` rules stay direct.
+> - Adding, removing or retargeting a rule triggers a gateway runtime reload (nftables refresh in tproxy mode, Xray routing reload in tun mode). Rule-level `from=` scoping is not available yet.
+
+Equivalent CLI commands (staged; run `xray-proxya apply` to commit):
+```bash
+xray-proxya gateway dest list
+xray-proxya gateway dest set udp:13.192.127.108:51820 --to tky-relay
+xray-proxya gateway dest remove udp:13.192.127.108:51820
+xray-proxya gateway dest clear
+```
+
 ### 8. TCP / UDP Split Routing (`set tcp_relay` / `udp_relay` and `tcp=` / `udp=`)
 The gateway supports routing TCP and UDP traffic to different targets at both the global default level and per source rule (for example, sending TCP through a low-latency relay while sending UDP through a FullCone/QUIC relay or `direct`):
 

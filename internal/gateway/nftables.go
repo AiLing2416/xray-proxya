@@ -1407,6 +1407,7 @@ func buildNFTMultiWithRuntimeOptions(cfg *config.UserConfig, lanIfaces []string,
 	localPort, localProxyActive := localPlan.TProxyPort, localPlan.UseTProxy
 	blockEntries := blockGuardEntries(cfg)
 	sortedRules := sortedAllClientRules(cfg)
+	destActions := planDestRules(cfg, tproxyPorts)
 	enableTransparent := opts.enableSocketTransparent || cfg.Gateway.EffectiveReloadDrain() > 0 || len(opts.drainingPorts) > 0
 
 	var allPorts []int
@@ -1465,6 +1466,12 @@ func buildNFTMultiWithRuntimeOptions(cfg *config.UserConfig, lanIfaces []string,
 
 		// Handle host-originated loopback traffic redirected by policy table 100
 		// before LAN rules so host local_relay never hits LAN client rules.
+		if cfg.Gateway.LocalEnabled && len(destActions) > 0 {
+			if enableTransparent {
+				b.WriteString("        iifname \"lo\" meta mark " + tunMark + " meta l4proto tcp socket transparent 1 meta mark set " + tunMark + " accept\n")
+			}
+			writeDestLoopbackRules(&b, destActions)
+		}
 		if localProxyActive {
 			if enableTransparent {
 				b.WriteString("        iifname \"lo\" meta mark " + tunMark + " meta l4proto tcp socket transparent 1 meta mark set " + tunMark + " accept\n")
@@ -1640,6 +1647,10 @@ func buildNFTMultiWithRuntimeOptions(cfg *config.UserConfig, lanIfaces []string,
 			// outboundEndpoints and BypassDNS must not bypass LAN TProxy.
 			writeCommonDestinationBypasses(&b, cfg, lanCIDRs, lanIPv6CIDRs, false)
 
+			// Destination-address rules apply to every LAN client and take
+			// precedence over per-client and default policies.
+			writeDestPreroutingRules(&b, destActions)
+
 			// Per-client non-DNS rules ordered by unified specificity
 			for _, rule := range sortedRules {
 				if isBlockRule(rule) {
@@ -1673,6 +1684,14 @@ func buildNFTMultiWithRuntimeOptions(cfg *config.UserConfig, lanIfaces []string,
 		b.WriteString("        type route hook output priority mangle; policy accept;\n")
 		b.WriteString("        meta mark " + xrayMark + " return\n")
 		b.WriteString("        fib daddr type local return\n")
+		if len(destActions) > 0 {
+			// Dest rules must precede the outbound-endpoint bypass so a dest that
+			// equals a relay endpoint address is still honored for local traffic.
+			for _, port := range getSSHPorts() {
+				b.WriteString("        tcp sport " + port + " return\n")
+			}
+			writeDestOutputRules(&b, destActions)
+		}
 		writeCommonDestinationBypasses(&b, cfg, lanCIDRs, lanIPv6CIDRs, true)
 		for _, port := range getSSHPorts() {
 			// Exclude the SSH listener's reply traffic (source port) to prevent
@@ -1791,6 +1810,7 @@ func buildNFTMultiWithRuntimeOptions(cfg *config.UserConfig, lanIfaces []string,
 				b.WriteString("        iifname " + quoteIface(tunName) + " accept\n")
 				b.WriteString("        oifname " + quoteIface(tunName) + " accept\n")
 			}
+			writeDestForwardRules(&b, destActions, wanIface)
 			// Per-client rules ordered by unified specificity: allow explicit direct
 			// rules to WAN/non-LAN and drop non-direct clients so non-TCP/UDP or
 			// bypassed traffic cannot leak out to WAN.
@@ -1917,6 +1937,10 @@ func buildFailClosedNFT(cfg *config.UserConfig, lanIfaces, lanCIDRs, lanIPv6CIDR
 			b.WriteString("        meta l4proto { tcp, udp } th dport 53 drop\n")
 		}
 		writeCommonDestinationBypasses(&b, cfg, lanCIDRs, lanIPv6CIDRs, false)
+		// Destination rules first: a direct dest must return here so it can reach
+		// the forward chain instead of being dropped by the client's relay
+		// fail-closed profile below; relay/block dests drop while proxy is down.
+		writeDestFailClosedPreroutingRules(&b, planDestRules(cfg, config.GatewayTProxyPorts(cfg)))
 		for _, rule := range sortedRules {
 			if isBlockRule(rule) {
 				continue
@@ -1944,6 +1968,7 @@ func buildFailClosedNFT(cfg *config.UserConfig, lanIfaces, lanCIDRs, lanIPv6CIDR
 			}
 			b.WriteString("        ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16 } accept\n")
 			b.WriteString("        ip6 daddr { ::1/128, fc00::/7, fe80::/10 } accept\n")
+			writeDestFailClosedForwardRules(&b, planDestRules(cfg, config.GatewayTProxyPorts(cfg)))
 			for _, rule := range sortedRules {
 				if isBlockRule(rule) {
 					continue
@@ -1959,23 +1984,40 @@ func buildFailClosedNFT(cfg *config.UserConfig, lanIfaces, lanCIDRs, lanIPv6CIDR
 		b.WriteString("    }\n")
 	}
 
-	if cfg != nil && cfg.Gateway.LocalEnabled && !localProfile.IsEmpty() && !localProfile.IsPureDirect() {
+	var failClosedDest []destAction
+	if cfg != nil {
+		failClosedDest = planDestRules(cfg, config.GatewayTProxyPorts(cfg))
+	}
+	localProfileClosed := !localProfile.IsEmpty() && !localProfile.IsPureDirect()
+	if cfg != nil && cfg.Gateway.LocalEnabled && (localProfileClosed || len(failClosedDest) > 0) {
 		b.WriteString("    chain output {\n")
 		b.WriteString("        type route hook output priority mangle; policy accept;\n")
 		b.WriteString("        fib daddr type local return\n")
+		for _, port := range getSSHPorts() {
+			b.WriteString("        tcp sport " + port + " return\n")
+		}
+		for _, a := range failClosedDest {
+			if a.verdict == protoVerdictDirect {
+				b.WriteString("        " + a.match + " return\n")
+			} else {
+				b.WriteString("        " + a.match + " drop\n")
+			}
+		}
 		writeCommonDestinationBypasses(&b, cfg, lanCIDRs, lanIPv6CIDRs, true)
 		for _, port := range getSSHPorts() {
 			b.WriteString("        tcp sport " + port + " return\n")
 		}
-		localTCPDirect := localProfile.TCP == "direct"
-		localUDPDirect := udpFailClosedDirect(localProfile)
-		switch {
-		case !localTCPDirect && !localUDPDirect:
-			b.WriteString("        meta l4proto { tcp, udp } drop\n")
-		case !localTCPDirect:
-			b.WriteString("        meta l4proto tcp drop\n")
-		case !localUDPDirect:
-			b.WriteString("        meta l4proto udp drop\n")
+		if localProfileClosed {
+			localTCPDirect := localProfile.TCP == "direct"
+			localUDPDirect := udpFailClosedDirect(localProfile)
+			switch {
+			case !localTCPDirect && !localUDPDirect:
+				b.WriteString("        meta l4proto { tcp, udp } drop\n")
+			case !localTCPDirect:
+				b.WriteString("        meta l4proto tcp drop\n")
+			case !localUDPDirect:
+				b.WriteString("        meta l4proto udp drop\n")
+			}
 		}
 		b.WriteString("    }\n")
 	}

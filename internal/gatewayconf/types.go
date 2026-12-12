@@ -121,6 +121,15 @@ type DomainRuleAST struct {
 	Line    int          `json:"line"`
 }
 
+// DestRuleAST represents a parsed destination-address routing directive.
+// Syntax: dest [tcp:|udp:]<ip|cidr>[:port[-port]] (->|=>) <target>
+type DestRuleAST struct {
+	Spec    string       `json:"spec"`
+	Target  string       `json:"target"`
+	Options []RuleOption `json:"options,omitempty"`
+	Line    int          `json:"line"`
+}
+
 // ConfigAST represents the root abstract syntax tree of a parsed gateway.conf.
 type ConfigAST struct {
 	Zones       []ZoneDef       `json:"zones,omitempty"`
@@ -130,6 +139,7 @@ type ConfigAST struct {
 	DNSRecords  []DNSAST        `json:"dns_records,omitempty"`
 	Forwards    []ForwardAST    `json:"forwards,omitempty"`
 	DomainRules []DomainRuleAST `json:"domain_rules,omitempty"`
+	DestRules   []DestRuleAST   `json:"dest_rules,omitempty"`
 	Rules       []RuleAST       `json:"rules,omitempty"`
 }
 

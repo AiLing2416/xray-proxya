@@ -680,6 +680,20 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 		}
 	}
 	hasDomainRules := len(validatedDomainRules) > 0
+	var validatedDestRules []config.GatewayDestRule
+	if isGateway && len(userCfg.Gateway.DestRules) > 0 {
+		validatedDestRules = make([]config.GatewayDestRule, 0, len(userCfg.Gateway.DestRules))
+		for _, dr := range userCfg.Gateway.DestRules {
+			norm, err := config.ValidateGatewayDestRule(dr)
+			if err != nil {
+				return nil, fmt.Errorf("invalid gateway dest rule %q: %w", dr.Spec(), err)
+			}
+			if norm.Target != "direct" && norm.Target != "block" && !isEnabledCustomOutbound(userCfg, norm.Target) {
+				return nil, fmt.Errorf("gateway dest rule %q targets relay %q which does not exist or is disabled", norm.Spec(), norm.Target)
+			}
+			validatedDestRules = append(validatedDestRules, norm)
+		}
+	}
 	tproxyBasePort := userCfg.Gateway.EffectiveTProxyPort()
 	if overridePorts != nil && overridePorts["tproxy-base"] > 0 {
 		tproxyBasePort = overridePorts["tproxy-base"]
@@ -1630,6 +1644,56 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 			"type":       "field",
 			"inboundTag": []string{gr.inboundTag},
 		}, baseAct))
+	}
+
+	// Destination-address rules take precedence over domain rules, bypass-country
+	// routing, and per-inbound catch-alls on every gateway inbound. In TProxy mode
+	// the nft layer already marks this traffic to the target relay's inbound, and
+	// these rules pin it there ahead of any sniffed-domain rematch. In pure TUN
+	// mode there is no nft marking, so these Xray rules are what makes dest
+	// routing work at all. Validated dest addresses are public-only (private,
+	// loopback, link-local and multicast ranges are rejected up front and the
+	// loopback SSRF guard above still runs first), so emitting them ahead of the
+	// private-IP guard cannot leak private destinations to a relay.
+	if len(gatewayInboundTags) > 0 {
+		for _, dr := range validatedDestRules {
+			act, _, _ := resolveProtocolAction(config.DestRuleProfile(dr), dr.Target, "")
+			isRelayTarget := dr.Target != "direct" && dr.Target != "block"
+			network := dr.Proto
+			if network == "" && (dr.PortStart > 0 || isRelayTarget) {
+				network = "tcp,udp"
+			}
+			var portExprs []string
+			switch {
+			case dr.PortStart > 0 && dr.PortEnd > dr.PortStart:
+				portExprs = []string{strconv.Itoa(dr.PortStart) + "-" + strconv.Itoa(dr.PortEnd)}
+			case dr.PortStart > 0:
+				portExprs = []string{strconv.Itoa(dr.PortStart)}
+			case isRelayTarget:
+				// No explicit port: match every TCP/UDP port except 53, which
+				// stays with gateway DNS handling (mirrors the TProxy DNS
+				// hijack taking precedence over dest rules).
+				portExprs = []string{"1-52", "54-65535"}
+			default:
+				// direct/block without proto or port matches any protocol,
+				// mirroring the nft layer.
+				portExprs = []string{""}
+			}
+			for _, portExpr := range portExprs {
+				rule := map[string]interface{}{
+					"type":       "field",
+					"inboundTag": copyInboundTags(),
+					"ip":         []string{dr.Addr},
+				}
+				if network != "" {
+					rule["network"] = network
+				}
+				if portExpr != "" {
+					rule["port"] = portExpr
+				}
+				rules = append(rules, applyAction(rule, act))
+			}
+		}
 	}
 
 	if useDomainPhases {

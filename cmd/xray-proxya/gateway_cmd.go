@@ -103,6 +103,7 @@ type GatewayConfigJSON struct {
 	NATDisabled        bool                       `json:"nat_disabled,omitempty"`
 	Rules              []config.GatewayRule       `json:"rules,omitempty"`
 	DomainRules        []config.GatewayDomainRule `json:"domain_rules,omitempty"`
+	DestRules          []config.GatewayDestRule   `json:"dest_rules,omitempty"`
 	State              string                     `json:"state"`
 	DNSMode            string                     `json:"dns_mode,omitempty"`
 	DNSListen          string                     `json:"dns_listen,omitempty"`
@@ -156,6 +157,7 @@ func toGatewayConfigJSON(cfg *config.UserConfig) *GatewayConfigJSON {
 		NATDisabled:        cfg.Gateway.NATDisabled,
 		Rules:              cfg.Gateway.Rules,
 		DomainRules:        cfg.Gateway.DomainRules,
+		DestRules:          cfg.Gateway.DestRules,
 		State:              state,
 		DNSMode:            cfg.Gateway.EffectiveDNSMode(),
 		DNSListen:          cfg.Gateway.DNSListen,
@@ -291,6 +293,9 @@ func runGatewayStatus(cmd *cobra.Command, args []string) error {
 		if len(activeCfg.Gateway.DomainRules) > 0 {
 			fmt.Printf("  Domain Rules: %d rule(s)\n", len(activeCfg.Gateway.DomainRules))
 		}
+		if len(activeCfg.Gateway.DestRules) > 0 {
+			fmt.Printf("  Dest Rules:  %d rule(s)\n", len(activeCfg.Gateway.DestRules))
+		}
 		fmt.Printf("  State:       %s\n", getEffectiveGatewayState(activeCfg))
 		fmt.Printf("  DNS Mode:    %s\n", activeCfg.Gateway.EffectiveDNSMode())
 		if activeCfg.Gateway.DNSListen != "" {
@@ -343,6 +348,9 @@ func runGatewayStatus(cmd *cobra.Command, args []string) error {
 		}
 		if len(stagingCfg.Gateway.DomainRules) > 0 {
 			fmt.Printf("  Domain Rules: %d rule(s)\n", len(stagingCfg.Gateway.DomainRules))
+		}
+		if len(stagingCfg.Gateway.DestRules) > 0 {
+			fmt.Printf("  Dest Rules:  %d rule(s)\n", len(stagingCfg.Gateway.DestRules))
 		}
 		fmt.Printf("  State:       %s\n", getEffectiveGatewayState(stagingCfg))
 		fmt.Printf("  DNS Mode:    %s\n", stagingCfg.Gateway.EffectiveDNSMode())
@@ -1128,6 +1136,9 @@ var gatewayCheckCmd = &cobra.Command{
 				return
 			}
 			fmt.Println(ui.Success(fmt.Sprintf("%s declarative configuration syntax is valid.", label)))
+			if len(ast.DestRules) > 0 {
+				fmt.Printf("  Dest Rules: %d rule(s)\n", len(ast.DestRules))
+			}
 		}
 
 		if config.GatewayConfExists() {
