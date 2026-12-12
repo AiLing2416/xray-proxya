@@ -185,6 +185,7 @@ func BuildPlan(opts Options) (*Plan, error) {
 	if targets[TypeCompletion] {
 		completionFiles := []string{
 			filepath.Join(homeDir, ".local", "share", "bash-completion", "completions", "xray-proxya"),
+			filepath.Join(homeDir, ".local", "share", "xray-proxya", "bash-completion", "bash_completion"),
 			filepath.Join(homeDir, ".local", "share", "zsh", "site-functions", "_xray-proxya"),
 			filepath.Join(homeDir, ".config", "fish", "completions", "xray-proxya.fish"),
 		}

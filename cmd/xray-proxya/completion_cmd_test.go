@@ -2,7 +2,11 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -542,3 +546,242 @@ done
 	}
 }
 
+func TestShellFromPasswdFileOpenWrt(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "passwd")
+	content := "root:x:0:0:root:/root:/bin/ash\naling:x:1000:1000::/home/ailing:/bin/bash\n\nmalformed-line\n"
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if got := shellFromPasswdFile(path, 0); got != "ash" {
+		t.Errorf("shellFromPasswdFile(0) = %q, want ash", got)
+	}
+	if got := shellFromPasswdFile(path, 1000); got != "bash" {
+		t.Errorf("shellFromPasswdFile(1000) = %q, want bash", got)
+	}
+	if got := shellFromPasswdFile(path, 9999); got != "" {
+		t.Errorf("shellFromPasswdFile(9999) = %q, want empty", got)
+	}
+	if got := shellFromPasswdFile(filepath.Join(t.TempDir(), "missing"), 0); got != "" {
+		t.Errorf("shellFromPasswdFile(missing) = %q, want empty", got)
+	}
+}
+
+func TestBashLayoutFrameworkAndProfileBlock(t *testing.T) {
+	home := t.TempDir()
+	layout, err := completionLayoutFor("bash", home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantFramework := filepath.Join(home, ".local", "share", "xray-proxya", "bash-completion", "bash_completion")
+	if layout.frameworkFile != wantFramework {
+		t.Fatalf("frameworkFile = %q, want %q", layout.frameworkFile, wantFramework)
+	}
+	block := completionProfileBlock(layout)
+	if !strings.Contains(block, layout.frameworkFile) {
+		t.Errorf("profile block missing per-user framework candidate:\n%s", block)
+	}
+	localBin := filepath.Join(home, ".local", "bin")
+	if !strings.Contains(block, fmt.Sprintf("export PATH=%q:$PATH", localBin+":")) && !strings.Contains(block, localBin) {
+		t.Errorf("profile block missing PATH guard for %s:\n%s", localBin, block)
+	}
+	if !strings.Contains(block, "/usr/share/bash-completion/bash_completion") {
+		t.Errorf("profile block missing system framework candidate:\n%s", block)
+	}
+	if !strings.Contains(block, `_get_comp_words_by_ref() { _comp_get_words "$@" }`) {
+		t.Errorf("profile block missing _comp_get_words compat alias:\n%s", block)
+	}
+}
+
+func TestEnsureBashCompletionFramework(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not found")
+	}
+	origFetch := bashCompletionFetchFunc
+	origConfirm := completionConfirmFunc
+	origTTY := completionIsTTYFunc
+	origExists := completionFileExistsFunc
+	t.Cleanup(func() {
+		bashCompletionFetchFunc = origFetch
+		completionConfirmFunc = origConfirm
+		completionIsTTYFunc = origTTY
+		completionFileExistsFunc = origExists
+	})
+
+	newCmd := func() *cobra.Command {
+		c := &cobra.Command{}
+		out := &bytes.Buffer{}
+		c.SetOut(out)
+		c.SetErr(out)
+		c.SetIn(strings.NewReader(""))
+		return c
+	}
+
+	setup := func(t *testing.T, frameworkExists bool) (completionLayout, *bool) {
+		t.Helper()
+		called := false
+		bashCompletionFetchFunc = func(ctx context.Context) ([]byte, error) {
+			called = true
+			return []byte("fake framework"), nil
+		}
+		completionFileExistsFunc = func(p string) bool { return false }
+		if frameworkExists {
+			completionFileExistsFunc = func(p string) bool {
+				_, err := os.Stat(p)
+				return err == nil
+			}
+		}
+		layout, err := completionLayoutFor("bash", t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return layout, &called
+	}
+
+	t.Run("missing non-interactive without flag fails", func(t *testing.T) {
+		layout, called := setup(t, false)
+		completionIsTTYFunc = func() bool { return false }
+		err := ensureBashCompletionFramework(newCmd(), layout, false)
+		if err == nil || !strings.Contains(err.Error(), "--fetch-bash-completion") {
+			t.Fatalf("err = %v, want --fetch-bash-completion hint", err)
+		}
+		if *called {
+			t.Error("downloader called unexpectedly")
+		}
+	})
+
+	t.Run("missing interactive decline cancels", func(t *testing.T) {
+		layout, called := setup(t, false)
+		completionIsTTYFunc = func() bool { return true }
+		completionConfirmFunc = func(in io.Reader, out io.Writer, prompt string) (bool, error) {
+			if !strings.Contains(prompt, "download") {
+				t.Errorf("confirm prompt missing download wording: %q", prompt)
+			}
+			return false, nil
+		}
+		err := ensureBashCompletionFramework(newCmd(), layout, false)
+		if err == nil || !strings.Contains(err.Error(), "cancelled") {
+			t.Fatalf("err = %v, want cancelled", err)
+		}
+		if *called {
+			t.Error("downloader called after decline")
+		}
+	})
+
+	t.Run("missing interactive accept downloads", func(t *testing.T) {
+		layout, called := setup(t, false)
+		completionIsTTYFunc = func() bool { return true }
+		completionConfirmFunc = func(in io.Reader, out io.Writer, prompt string) (bool, error) { return true, nil }
+		if err := ensureBashCompletionFramework(newCmd(), layout, false); err != nil {
+			t.Fatalf("ensure: %v", err)
+		}
+		if !*called {
+			t.Error("downloader not called after accept")
+		}
+		data, err := os.ReadFile(layout.frameworkFile)
+		if err != nil || string(data) != "fake framework" {
+			t.Errorf("framework file = %q, err=%v", data, err)
+		}
+	})
+
+	t.Run("missing with fetch flag downloads without prompt", func(t *testing.T) {
+		layout, called := setup(t, false)
+		completionIsTTYFunc = func() bool { return false }
+		completionConfirmFunc = func(in io.Reader, out io.Writer, prompt string) (bool, error) {
+			t.Error("confirm called despite fetch flag")
+			return false, nil
+		}
+		if err := ensureBashCompletionFramework(newCmd(), layout, true); err != nil {
+			t.Fatalf("ensure: %v", err)
+		}
+		if !*called {
+			t.Error("downloader not called with fetch flag")
+		}
+	})
+
+	t.Run("existing framework skips download", func(t *testing.T) {
+		layout, called := setup(t, true)
+		if err := os.MkdirAll(filepath.Dir(layout.frameworkFile), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(layout.frameworkFile, []byte("already here"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		completionIsTTYFunc = func() bool { return false }
+		if err := ensureBashCompletionFramework(newCmd(), layout, false); err != nil {
+			t.Fatalf("ensure: %v", err)
+		}
+		if *called {
+			t.Error("downloader called despite existing framework")
+		}
+	})
+}
+
+func TestUninstallBashRemovesOnlyPinnedFramework(t *testing.T) {
+	origPinned := pinnedBashCompletionSHA256
+	content := []byte("fake pinned framework")
+	sum := sha256.Sum256(content)
+	pinnedBashCompletionSHA256 = hex.EncodeToString(sum[:])
+	t.Cleanup(func() { pinnedBashCompletionSHA256 = origPinned })
+
+	home := t.TempDir()
+	layout, err := completionLayoutFor("bash", home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := installCompletion(layout); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(layout.frameworkFile), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(layout.frameworkFile, content, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := uninstallCompletion(layout); err != nil {
+		t.Fatalf("uninstall: %v", err)
+	}
+	if _, err := os.Stat(layout.frameworkFile); !os.IsNotExist(err) {
+		t.Errorf("pinned framework still present after uninstall, stat err = %v", err)
+	}
+	// A customized framework file must be preserved.
+	if err := os.WriteFile(layout.frameworkFile, []byte("customized by user"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := installCompletion(layout); err != nil {
+		t.Fatal(err)
+	}
+	if err := uninstallCompletion(layout); err != nil {
+		t.Fatalf("second uninstall: %v", err)
+	}
+	if _, err := os.Stat(layout.frameworkFile); err != nil {
+		t.Errorf("customized framework removed unexpectedly: %v", err)
+	}
+}
+
+func TestInstallBashAppendsExistingBinaryRegistrations(t *testing.T) {
+	home := t.TempDir()
+	layout, err := completionLayoutFor("bash", home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	localBin := filepath.Join(home, ".local", "bin", "xray-proxya")
+	if err := os.MkdirAll(filepath.Dir(localBin), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(localBin, []byte("fake binary"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := installCompletion(layout); err != nil {
+		t.Fatal(err)
+	}
+	script, err := os.ReadFile(layout.file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(script), fmt.Sprintf("%q", localBin)) {
+		t.Errorf("generated script missing absolute-path registration for %s:\n%s", localBin, script)
+	}
+	if !strings.Contains(string(script), "__start_xray-proxya") {
+		t.Error("generated script missing cobra start function")
+	}
+}
