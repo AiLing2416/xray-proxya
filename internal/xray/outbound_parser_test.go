@@ -29,13 +29,12 @@ func TestParseVLESSWithMLKEMEncryption(t *testing.T) {
 	users := node["users"].([]interface{})
 	user := users[0].(map[string]interface{})
 
-	if user["encryption"] != "none" {
-		t.Fatalf("user encryption must be 'none', got %v", user["encryption"])
+	if user["encryption"] != "mlkem768x25519plus.native.0rtt.SOME_KEY" {
+		t.Fatalf("expected user.encryption to be mlkem768x25519plus.native.0rtt.SOME_KEY, got %v", user["encryption"])
 	}
 
-	decryption, ok := settings["decryption"].(string)
-	if !ok || decryption != "mlkem768x25519plus.native.0rtt.SOME_KEY" {
-		t.Fatalf("expected settings.decryption to be mlkem768x25519plus.native.0rtt.SOME_KEY, got %v", settings["decryption"])
+	if _, hasDec := settings["decryption"]; hasDec {
+		t.Fatalf("settings.decryption must not be set on VLESS outbound, got %v", settings["decryption"])
 	}
 }
 

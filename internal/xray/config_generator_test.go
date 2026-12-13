@@ -2763,3 +2763,66 @@ func TestGenerateXrayJSON_BootstrapDNSAndInternalHosts(t *testing.T) {
 		}
 	})
 }
+
+func TestGenerateXrayJSONMigratesLegacyVLESSDecryptionToUserEncryption(t *testing.T) {
+	encKey := "mlkem768x25519plus.native.0rtt.LEGACY_KEY"
+	makeLegacyVLESS := func() map[string]interface{} {
+		return map[string]interface{}{
+			"protocol": "vless",
+			"settings": map[string]interface{}{
+				"decryption": encKey,
+				"vnext": []interface{}{
+					map[string]interface{}{
+						"address": "203.0.113.207",
+						"port":    34035,
+						"users": []interface{}{
+							map[string]interface{}{
+								"id":         "c8abfd6a-bba7-4db9-b43e-82c2beb76049",
+								"encryption": "none",
+							},
+						},
+					},
+				},
+			},
+			"streamSettings": map[string]interface{}{
+				"network":  "xhttp",
+				"security": "none",
+			},
+		}
+	}
+
+	cfg := &config.UserConfig{
+		Role: config.RoleServer,
+		CustomOutbounds: []config.CustomOutbound{
+			{Alias: "relay-kem", Enabled: true, Config: makeLegacyVLESS()},
+		},
+		Guests: []config.GuestConfig{
+			{Alias: "guest-kem", Enabled: true, OutboundConf: makeLegacyVLESS()},
+		},
+	}
+
+	parsed := generateAndDecodeXrayConfig(t, cfg, "")
+	outbounds := parsed["outbounds"].([]interface{})
+	checked := map[string]bool{}
+	for _, raw := range outbounds {
+		ob := raw.(map[string]interface{})
+		tag, _ := ob["tag"].(string)
+		if tag != "outbound-relay-kem" && tag != "guest-outbound-guest-kem" {
+			continue
+		}
+		checked[tag] = true
+		settings := ob["settings"].(map[string]interface{})
+		if _, hasDec := settings["decryption"]; hasDec {
+			t.Fatalf("%s still has settings.decryption: %v", tag, settings["decryption"])
+		}
+		vnext := settings["vnext"].([]interface{})
+		users := vnext[0].(map[string]interface{})["users"].([]interface{})
+		user := users[0].(map[string]interface{})
+		if got := user["encryption"]; got != encKey {
+			t.Fatalf("%s users[0].encryption = %v, want %q", tag, got, encKey)
+		}
+	}
+	if !checked["outbound-relay-kem"] || !checked["guest-outbound-guest-kem"] {
+		t.Fatalf("expected both outbound-relay-kem and guest-outbound-guest-kem in generated config, got %v", checked)
+	}
+}

@@ -16,9 +16,13 @@ func (n *NodeSpec) ToOutbound() map[string]interface{} {
 
 	switch n.Protocol {
 	case ProtoVLESS:
+		encryption := "none"
+		if n.Password != "" {
+			encryption = n.Password
+		}
 		userObj := map[string]interface{}{
 			"id":         n.UUID,
-			"encryption": "none",
+			"encryption": encryption,
 		}
 		if n.Flow != "" {
 			flow := n.Flow
@@ -36,9 +40,6 @@ func (n *NodeSpec) ToOutbound() map[string]interface{} {
 					"users":   []interface{}{userObj},
 				},
 			},
-		}
-		if n.Password != "" && n.Password != "none" {
-			vlessSettings["decryption"] = n.Password
 		}
 
 		transport := n.Transport

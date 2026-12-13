@@ -29,10 +29,17 @@ func FromOutbound(outbound map[string]interface{}) *NodeSpec {
 			if users := getMapSlice(vnext[0], "users"); len(users) > 0 {
 				spec.UUID = stringValue(users[0]["id"])
 				spec.Flow = stringValue(users[0]["flow"])
+				if proto == ProtoVLESS {
+					if enc := stringValue(users[0]["encryption"]); enc != "" {
+						spec.Password = enc
+					}
+				}
 			}
 		}
-		if dec, ok := settings["decryption"].(string); ok {
-			spec.Password = dec
+		if proto == ProtoVLESS && (spec.Password == "" || spec.Password == "none") {
+			if dec := stringValue(settings["decryption"]); dec != "" && dec != "none" {
+				spec.Password = dec
+			}
 		}
 
 	case ProtoShadowsocks:

@@ -457,5 +457,59 @@ func TestParseAndBuildVLESSRealityMLDSA65(t *testing.T) {
 	}
 }
 
+func TestVLESSMLKEM768RoundTripAndLegacyFallback(t *testing.T) {
+	encKey := "mlkem768x25519plus.native.0rtt.TEST_CLIENT_ENC_KEY"
+	link := "vless://c8abfd6a-bba7-4db9-b43e-82c2beb76049@203.0.113.207:34035?security=none&encryption=" + encKey + "&type=xhttp&path=%2Fkem#KEM768"
+
+	spec, err := Parse(link)
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+	if spec.Password != encKey {
+		t.Fatalf("spec.Password = %q, want %q", spec.Password, encKey)
+	}
+
+	out := spec.ToOutbound()
+	settings := out["settings"].(map[string]interface{})
+	if _, hasDec := settings["decryption"]; hasDec {
+		t.Fatalf("ToOutbound must not set settings.decryption on VLESS outbound, got %v", settings["decryption"])
+	}
+	vnext := settings["vnext"].([]interface{})
+	users := vnext[0].(map[string]interface{})["users"].([]interface{})
+	user := users[0].(map[string]interface{})
+	if got := user["encryption"]; got != encKey {
+		t.Fatalf("users[0].encryption = %v, want %q", got, encKey)
+	}
+
+	extracted := FromOutbound(out)
+	if extracted.Password != encKey {
+		t.Fatalf("FromOutbound Password = %q, want %q", extracted.Password, encKey)
+	}
+
+	// Legacy fallback: settings.decryption populated while users[0].encryption is "none"
+	legacyOut := map[string]interface{}{
+		"protocol": "vless",
+		"settings": map[string]interface{}{
+			"decryption": encKey,
+			"vnext": []interface{}{
+				map[string]interface{}{
+					"address": "203.0.113.207",
+					"port":    34035,
+					"users": []interface{}{
+						map[string]interface{}{
+							"id":         "c8abfd6a-bba7-4db9-b43e-82c2beb76049",
+							"encryption": "none",
+						},
+					},
+				},
+			},
+		},
+	}
+	legacyExtracted := FromOutbound(legacyOut)
+	if legacyExtracted.Password != encKey {
+		t.Fatalf("FromOutbound legacy fallback Password = %q, want %q", legacyExtracted.Password, encKey)
+	}
+}
+
 
 

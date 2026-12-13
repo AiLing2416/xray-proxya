@@ -1272,6 +1272,7 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 		out := deepCopyMap(co.Config)
 		out["tag"] = "outbound-" + co.Alias
 		ensureUDP443Support(out)
+		normalizeVLESSOutboundEncryption(out)
 		ss, _ := out["streamSettings"].(map[string]interface{})
 		if ss == nil {
 			ss = make(map[string]interface{})
@@ -1300,6 +1301,7 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 		out := deepCopyMap(guest.OutboundConf)
 		out["tag"] = guestOutboundTag(guest.Alias)
 		ensureUDP443Support(out)
+		normalizeVLESSOutboundEncryption(out)
 		ss, _ := out["streamSettings"].(map[string]interface{})
 		if ss == nil {
 			ss = make(map[string]interface{})
@@ -1957,6 +1959,35 @@ func ensureUDP443Support(outbound map[string]interface{}) {
 			}
 		}
 	}
+}
+
+func normalizeVLESSOutboundEncryption(outbound map[string]interface{}) {
+	proto, _ := outbound["protocol"].(string)
+	if proto != "vless" {
+		return
+	}
+	settings, ok := outbound["settings"].(map[string]interface{})
+	if !ok {
+		return
+	}
+	dec, _ := settings["decryption"].(string)
+	dec = strings.TrimSpace(dec)
+	if dec != "" && dec != "none" {
+		if vnext, ok := settings["vnext"].([]interface{}); ok && len(vnext) > 0 {
+			if node, ok := vnext[0].(map[string]interface{}); ok {
+				if users, ok := node["users"].([]interface{}); ok && len(users) > 0 {
+					if user, ok := users[0].(map[string]interface{}); ok {
+						enc, _ := user["encryption"].(string)
+						enc = strings.TrimSpace(enc)
+						if enc == "" || enc == "none" {
+							user["encryption"] = dec
+						}
+					}
+				}
+			}
+		}
+	}
+	delete(settings, "decryption")
 }
 
 func guestUserEmail(alias string) string {
