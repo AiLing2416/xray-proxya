@@ -3,6 +3,7 @@ package gatewayfailover
 import (
 	"context"
 	"fmt"
+	"math/rand"
 	"os"
 	"sync"
 	"time"
@@ -10,37 +11,54 @@ import (
 
 // Options configures a passive failover Controller.
 type Options struct {
-	Mode             string
-	ProbeURL         string
-	Specs            []Spec
-	Prober           Prober
-	BalancerAPI      BalancerAPI
-	Stats            StatsQuerier
-	Clock            Clock
-	StatePath        string
-	PID              int
-	FailureThreshold int
-	FailureWindow    time.Duration
-	ProbeTimeout     time.Duration
-	BackoffIntervals []time.Duration
-	Logger           func(string)
+	Mode                   string
+	ProbeURL               string
+	Specs                  []Spec
+	Prober                 Prober
+	BalancerAPI            BalancerAPI
+	Stats                  StatsQuerier
+	Clock                  Clock
+	Rand                   *rand.Rand
+	StatePath              string
+	PID                    int
+	FailureThreshold       int
+	FailureWindow          time.Duration
+	ProbeTimeout           time.Duration
+	BackoffIntervals       []time.Duration
+	BackoffJitterFraction  float64 // default 0.15 (±15%); <0 disables jitter
+	SwitchJitterMin        time.Duration // default 1s; <0 disables jitter
+	SwitchJitterMax        time.Duration // default 5s; <0 disables jitter
+	CooldownDuration       time.Duration // default 1h; <0 sets 0
+	CooldownJitterFraction float64       // default 0.10 (±10%); <0 disables jitter
+	Logger                 func(string)
 }
 
 type balancerRuntime struct {
-	spec             Spec
-	state            State
-	failures         []time.Time
-	lastReason       string
-	since            time.Time
-	reason           string
-	currentTarget    string
-	currentOutbound  string
-	nextProbeAt      time.Time
-	backoffIdx       int
-	recoveryAttempts int
-	probing          bool
-	lastStatsTotal   int64
-	hasStatsBaseline bool
+	spec                Spec
+	state               State
+	prevState           State
+	failures            []time.Time
+	lastReason          string
+	since               time.Time
+	reason              string
+	currentTarget       string
+	currentOutbound     string
+	confirmingTarget    string
+	roundInitialized    bool
+	roundQueue          []string
+	pendingSwitchAt     time.Time
+	pendingSwitchTarget string
+	pendingSwitchOut    string
+	pendingSwitchTerm   bool
+	pendingSwitchReason string
+	switching           bool
+	nextProbeAt         time.Time
+	cooldownUntil       time.Time
+	backoffIdx          int
+	recoveryAttempts    int
+	probing             bool
+	lastStatsTotal      int64
+	hasStatsBaseline    bool
 }
 
 type confirmProbeDoneMsg struct {
@@ -48,14 +66,25 @@ type confirmProbeDoneMsg struct {
 	err   error
 }
 
-type fallbackAppliedItem struct {
-	balancerTag string
-	err         error
-	reason      string
+type switchTarget struct {
+	balancerTag    string
+	targetAlias    string
+	targetOutbound string
+	isTerminal     bool
+	reason         string
 }
 
-type fallbackAppliedMsg struct {
-	items      []fallbackAppliedItem
+type switchAppliedItem struct {
+	balancerTag    string
+	targetAlias    string
+	targetOutbound string
+	isTerminal     bool
+	err            error
+	reason         string
+}
+
+type switchAppliedMsg struct {
+	items      []switchAppliedItem
 	statsTotal int64
 	statsOK    bool
 }
@@ -73,39 +102,53 @@ type recoveryDoneMsg struct {
 	statsOK    bool
 }
 
+type cooldownClearItem struct {
+	balancerTag string
+	clearErr    error
+}
+
+type cooldownClearedMsg struct {
+	items []cooldownClearItem
+}
+
 type waitIdleReq struct {
 	done chan struct{}
 }
 
-// Controller manages passive failure detection, confirmation probing, hot-switching via
-// Xray RoutingService, and active-traffic-gated exponential backoff recovery for gateway balancers.
+// Controller manages passive failure detection, confirmation probing, multi-candidate hot-switching via
+// Xray RoutingService, active-traffic-gated exponential backoff recovery, and exhausted 1h cooldown.
 type Controller struct {
-	mode             string
-	probeURL         string
-	specs            []Spec
-	prober           Prober
-	api              BalancerAPI
-	stats            StatsQuerier
-	clock            Clock
-	statePath        string
-	pid              int
-	failureThreshold int
-	failureWindow    time.Duration
-	probeTimeout     time.Duration
-	backoff          []time.Duration
-	logger           func(string)
+	mode               string
+	probeURL           string
+	specs              []Spec
+	prober             Prober
+	api                BalancerAPI
+	stats              StatsQuerier
+	clock              Clock
+	rng                *rand.Rand
+	statePath          string
+	pid                int
+	failureThreshold   int
+	failureWindow      time.Duration
+	probeTimeout       time.Duration
+	backoff            []time.Duration
+	backoffJitterFrac  float64
+	switchJitterMin    time.Duration
+	switchJitterMax    time.Duration
+	cooldownDuration   time.Duration
+	cooldownJitterFrac float64
+	logger             func(string)
 
 	parser *LogParser
 
 	mu        sync.RWMutex
 	snapshot  Snapshot
 	balancers map[string]*balancerRuntime // balancerTag -> runtime
-	byOutTag  map[string][]*balancerRuntime
 
 	logCh          chan string
 	msgCh          chan interface{}
 	waitIdleCh     chan waitIdleReq
-	inflightProbes map[string]bool // overrideAlias currently running confirmation probe
+	inflightProbes map[string]bool // target alias currently running confirmation probe
 	activeWorkers  int
 	idleWaiters    []chan struct{}
 
@@ -131,6 +174,10 @@ func NewController(opts Options) *Controller {
 	if clk == nil {
 		clk = realClock{}
 	}
+	rng := opts.Rand
+	if rng == nil {
+		rng = rand.New(rand.NewSource(time.Now().UnixNano()))
+	}
 	threshold := opts.FailureThreshold
 	if threshold <= 0 {
 		threshold = DefaultFailureThreshold
@@ -147,46 +194,80 @@ func NewController(opts Options) *Controller {
 	if len(backoff) == 0 {
 		backoff = append([]time.Duration(nil), DefaultBackoffIntervals...)
 	}
+	backoffJitterFrac := opts.BackoffJitterFraction
+	if backoffJitterFrac < 0 {
+		backoffJitterFrac = 0
+	} else if backoffJitterFrac == 0 {
+		backoffJitterFrac = DefaultBackoffJitterFraction
+	}
+	switchMin, switchMax := opts.SwitchJitterMin, opts.SwitchJitterMax
+	if switchMin < 0 || switchMax < 0 {
+		switchMin, switchMax = 0, 0
+	} else if switchMin == 0 && switchMax == 0 {
+		switchMin, switchMax = DefaultSwitchJitterMin, DefaultSwitchJitterMax
+	} else if switchMax < switchMin {
+		switchMax = switchMin
+	}
+	cooldownDur := opts.CooldownDuration
+	if cooldownDur < 0 {
+		cooldownDur = 0
+	} else if cooldownDur == 0 {
+		cooldownDur = DefaultCooldownDuration
+	}
+	cooldownJitterFrac := opts.CooldownJitterFraction
+	if cooldownJitterFrac < 0 {
+		cooldownJitterFrac = 0
+	} else if cooldownJitterFrac == 0 {
+		cooldownJitterFrac = DefaultCooldownJitterFraction
+	}
 	pid := opts.PID
 	if pid == 0 {
 		pid = os.Getpid()
 	}
 
-	specsCopy := append([]Spec(nil), opts.Specs...)
+	specsCopy := make([]Spec, 0, len(opts.Specs))
+	for _, sp := range opts.Specs {
+		specsCopy = append(specsCopy, normalizeSpec(sp))
+	}
 	c := &Controller{
-		mode:             mode,
-		probeURL:         probeURL,
-		specs:            specsCopy,
-		prober:           opts.Prober,
-		api:              opts.BalancerAPI,
-		stats:            opts.Stats,
-		clock:            clk,
-		statePath:        opts.StatePath,
-		pid:              pid,
-		failureThreshold: threshold,
-		failureWindow:    window,
-		probeTimeout:     probeTimeout,
-		backoff:          backoff,
-		logger:           opts.Logger,
-		parser:           NewLogParser(specsCopy),
-		balancers:        make(map[string]*balancerRuntime, len(specsCopy)),
-		byOutTag:         make(map[string][]*balancerRuntime),
-		logCh:            make(chan string, 2048),
-		msgCh:            make(chan interface{}, 128),
-		waitIdleCh:       make(chan waitIdleReq, 16),
-		inflightProbes:   make(map[string]bool),
-		loopDone:         make(chan struct{}),
+		mode:               mode,
+		probeURL:           probeURL,
+		specs:              specsCopy,
+		prober:             opts.Prober,
+		api:                opts.BalancerAPI,
+		stats:              opts.Stats,
+		clock:              clk,
+		rng:                rng,
+		statePath:          opts.StatePath,
+		pid:                pid,
+		failureThreshold:   threshold,
+		failureWindow:      window,
+		probeTimeout:       probeTimeout,
+		backoff:            backoff,
+		backoffJitterFrac:  backoffJitterFrac,
+		switchJitterMin:    switchMin,
+		switchJitterMax:    switchMax,
+		cooldownDuration:   cooldownDur,
+		cooldownJitterFrac: cooldownJitterFrac,
+		logger:             opts.Logger,
+		parser:             NewLogParser(specsCopy),
+		balancers:          make(map[string]*balancerRuntime, len(specsCopy)),
+		logCh:              make(chan string, 2048),
+		msgCh:              make(chan interface{}, 128),
+		waitIdleCh:         make(chan waitIdleReq, 16),
+		inflightProbes:     make(map[string]bool),
+		loopDone:           make(chan struct{}),
 	}
 
 	for _, sp := range specsCopy {
 		rt := &balancerRuntime{
 			spec:            sp,
 			state:           StateActive,
-			currentTarget:   sp.OverrideAlias,
-			currentOutbound: sp.OverrideOutbound,
+			prevState:       StateActive,
+			currentTarget:   sp.PrimaryAlias,
+			currentOutbound: sp.PrimaryOutbound,
 		}
 		c.balancers[sp.BalancerTag] = rt
-		c.byOutTag[sp.OverrideOutbound] = append(c.byOutTag[sp.OverrideOutbound], rt)
 	}
 	c.snapshot = c.buildSnapshotLocked(false)
 	return c
@@ -276,13 +357,24 @@ func (c *Controller) runLoop(ctx context.Context) {
 
 	rearmTimer := func() {
 		var earliest time.Time
+		consider := func(t time.Time) {
+			if t.IsZero() {
+				return
+			}
+			if earliest.IsZero() || t.Before(earliest) {
+				earliest = t
+			}
+		}
 		for _, sp := range c.specs {
 			rt := c.balancers[sp.BalancerTag]
-			if rt.state != StateFallback || rt.probing || rt.nextProbeAt.IsZero() {
-				continue
+			if !rt.pendingSwitchAt.IsZero() && !rt.switching {
+				consider(rt.pendingSwitchAt)
 			}
-			if earliest.IsZero() || rt.nextProbeAt.Before(earliest) {
-				earliest = rt.nextProbeAt
+			if rt.state == StateFallback && !rt.probing && !rt.switching && rt.pendingSwitchAt.IsZero() {
+				consider(rt.nextProbeAt)
+			}
+			if rt.state == StateCooldown && !rt.probing && !rt.switching {
+				consider(rt.cooldownUntil)
 			}
 		}
 		if earliest.IsZero() {
@@ -331,6 +423,8 @@ func (c *Controller) runLoop(ctx context.Context) {
 
 		case <-timerCh:
 			stopTimer()
+			c.handlePendingSwitches(ctx)
+			c.handleCooldownExpiry(ctx)
 			c.handleRecoveryTick(ctx)
 			rearmTimer()
 
@@ -367,17 +461,16 @@ func (c *Controller) handleLogLine(ctx context.Context, line string) {
 		return
 	}
 
-	affected := c.byOutTag[ev.OutboundTag]
-	if len(affected) == 0 {
-		return
-	}
-
 	cutoff := now.Add(-c.failureWindow)
 	changed := false
 	aliasesToConfirm := make(map[string]bool)
 
-	for _, rt := range affected {
-		if rt.state != StateActive {
+	for _, sp := range c.specs {
+		rt := c.balancers[sp.BalancerTag]
+		if rt.currentOutbound != ev.OutboundTag {
+			continue
+		}
+		if (rt.state != StateActive && rt.state != StateFallback) || rt.probing || rt.switching || !rt.pendingSwitchAt.IsZero() {
 			continue
 		}
 		// Prune expired failure timestamps outside sliding window.
@@ -393,10 +486,12 @@ func (c *Controller) handleLogLine(ctx context.Context, line string) {
 
 		if len(rt.failures) >= c.failureThreshold {
 			rt.failures = nil
+			rt.prevState = rt.state
 			rt.state = StateConfirming
+			rt.confirmingTarget = rt.currentTarget
 			rt.probing = true
 			changed = true
-			aliasesToConfirm[rt.spec.OverrideAlias] = true
+			aliasesToConfirm[rt.confirmingTarget] = true
 		}
 	}
 
@@ -441,10 +536,12 @@ func (c *Controller) handleAsyncMsg(ctx context.Context, raw interface{}) {
 	case confirmProbeDoneMsg:
 		delete(c.inflightProbes, msg.alias)
 		c.onConfirmProbeDone(ctx, msg)
-	case fallbackAppliedMsg:
-		c.onFallbackApplied(msg)
+	case switchAppliedMsg:
+		c.onSwitchApplied(msg)
 	case recoveryDoneMsg:
 		c.onRecoveryDone(msg)
+	case cooldownClearedMsg:
+		c.onCooldownCleared(msg)
 	}
 }
 
@@ -452,7 +549,7 @@ func (c *Controller) onConfirmProbeDone(ctx context.Context, msg confirmProbeDon
 	var confirming []*balancerRuntime
 	for _, sp := range c.specs {
 		rt := c.balancers[sp.BalancerTag]
-		if rt.spec.OverrideAlias == msg.alias && rt.state == StateConfirming {
+		if rt.state == StateConfirming && rt.confirmingTarget == msg.alias {
 			confirming = append(confirming, rt)
 		}
 	}
@@ -461,62 +558,156 @@ func (c *Controller) onConfirmProbeDone(ctx context.Context, msg confirmProbeDon
 	}
 
 	if msg.err == nil {
-		// False-positive guard: override outbound passed active confirmation probe.
+		// False-positive guard: current outbound passed active confirmation probe.
 		for _, rt := range confirming {
-			rt.state = StateActive
+			if rt.prevState == StateFallback {
+				rt.state = StateFallback
+			} else {
+				rt.state = StateActive
+			}
 			rt.probing = false
 			rt.failures = nil
 			rt.lastReason = ""
+			rt.confirmingTarget = ""
 		}
 		c.persistSnapshot(true)
-		c.logf("ℹ Failover: confirmation probe passed for %s; staying active", msg.alias)
+		c.logf("ℹ Failover: confirmation probe passed for %s; staying on %s", msg.alias, msg.alias)
 		return
 	}
 
-	// Confirmation failed: hot-switch affected balancers to their FallbackOutbound without restarting Xray.
-	type switchTarget struct {
-		balancerTag      string
-		fallbackOutbound string
-		reason           string
-	}
-	targets := make([]switchTarget, 0, len(confirming))
+	now := c.clock.Now()
+	var immediate []switchTarget
+	changed := false
+
 	for _, rt := range confirming {
 		reason := rt.lastReason
 		if reason == "" {
 			reason = msg.err.Error()
 		}
-		targets = append(targets, switchTarget{
-			balancerTag:      rt.spec.BalancerTag,
-			fallbackOutbound: rt.spec.FallbackOutbound,
-			reason:           reason,
-		})
+		rt.probing = false
+		rt.confirmingTarget = ""
+
+		if !rt.roundInitialized {
+			rt.roundQueue = c.buildRoundQueue(rt.spec)
+			rt.roundInitialized = true
+		}
+
+		var nextAlias, nextOutbound string
+		var isTerminal bool
+		if len(rt.roundQueue) > 0 {
+			nextAlias = rt.roundQueue[0]
+			rt.roundQueue = rt.roundQueue[1:]
+			_, nextOutbound = resolveTargetPair(nextAlias)
+		} else {
+			nextAlias = rt.spec.TerminalTarget
+			nextOutbound = rt.spec.TerminalOutbound
+			isTerminal = true
+		}
+
+		jitter := c.switchJitter()
+		if jitter <= 0 {
+			rt.switching = true
+			immediate = append(immediate, switchTarget{
+				balancerTag:    rt.spec.BalancerTag,
+				targetAlias:    nextAlias,
+				targetOutbound: nextOutbound,
+				isTerminal:     isTerminal,
+				reason:         reason,
+			})
+		} else {
+			rt.pendingSwitchAt = now.Add(jitter)
+			rt.pendingSwitchTarget = nextAlias
+			rt.pendingSwitchOut = nextOutbound
+			rt.pendingSwitchTerm = isTerminal
+			rt.pendingSwitchReason = reason
+		}
+		changed = true
 	}
 
+	if changed {
+		c.persistSnapshot(true)
+	}
+	if len(immediate) > 0 {
+		c.spawnSwitchWorker(ctx, immediate)
+	}
+}
+
+func (c *Controller) buildRoundQueue(sp Spec) []string {
+	if len(sp.Candidates) == 0 {
+		return nil
+	}
+	q := append([]string(nil), sp.Candidates...)
+	if sp.Strategy == StrategyRandom && len(q) > 1 {
+		for i := len(q) - 1; i > 0; i-- {
+			j := c.rng.Intn(i + 1)
+			q[i], q[j] = q[j], q[i]
+		}
+	}
+	return q
+}
+
+func (c *Controller) handlePendingSwitches(ctx context.Context) {
+	now := c.clock.Now()
+	var due []switchTarget
+	for _, sp := range c.specs {
+		rt := c.balancers[sp.BalancerTag]
+		if rt.pendingSwitchAt.IsZero() || rt.switching {
+			continue
+		}
+		if !rt.pendingSwitchAt.After(now) {
+			rt.pendingSwitchAt = time.Time{}
+			rt.switching = true
+			due = append(due, switchTarget{
+				balancerTag:    rt.spec.BalancerTag,
+				targetAlias:    rt.pendingSwitchTarget,
+				targetOutbound: rt.pendingSwitchOut,
+				isTerminal:     rt.pendingSwitchTerm,
+				reason:         rt.pendingSwitchReason,
+			})
+			rt.pendingSwitchTarget = ""
+			rt.pendingSwitchOut = ""
+			rt.pendingSwitchTerm = false
+			rt.pendingSwitchReason = ""
+		}
+	}
+	if len(due) > 0 {
+		c.spawnSwitchWorker(ctx, due)
+	}
+}
+
+func (c *Controller) spawnSwitchWorker(ctx context.Context, targets []switchTarget) {
 	c.activeWorkers++
 	c.workerWG.Add(1)
 	go func() {
 		defer c.workerWG.Done()
 
-		items := make([]fallbackAppliedItem, 0, len(targets))
+		needStats := false
+		items := make([]switchAppliedItem, 0, len(targets))
 		for _, t := range targets {
+			if !t.isTerminal {
+				needStats = true
+			}
 			apiCtx, cancel := context.WithTimeout(ctx, c.probeTimeout)
 			var err error
 			if c.api == nil {
 				err = fmt.Errorf("no balancer API configured")
 			} else {
-				err = c.api.OverrideTarget(apiCtx, t.balancerTag, t.fallbackOutbound)
+				err = c.api.OverrideTarget(apiCtx, t.balancerTag, t.targetOutbound)
 			}
 			cancel()
-			items = append(items, fallbackAppliedItem{
-				balancerTag: t.balancerTag,
-				err:         err,
-				reason:      t.reason,
+			items = append(items, switchAppliedItem{
+				balancerTag:    t.balancerTag,
+				targetAlias:    t.targetAlias,
+				targetOutbound: t.targetOutbound,
+				isTerminal:     t.isTerminal,
+				err:            err,
+				reason:         t.reason,
 			})
 		}
 
 		var statsTotal int64
 		var statsOK bool
-		if c.stats != nil {
+		if needStats && c.stats != nil {
 			statsCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 			if total, err := c.stats.QueryTotalTraffic(statsCtx); err == nil {
 				statsTotal = total
@@ -525,7 +716,7 @@ func (c *Controller) onConfirmProbeDone(ctx context.Context, msg confirmProbeDon
 			cancel()
 		}
 
-		c.postMsg(ctx, fallbackAppliedMsg{
+		c.postMsg(ctx, switchAppliedMsg{
 			items:      items,
 			statsTotal: statsTotal,
 			statsOK:    statsOK,
@@ -533,7 +724,7 @@ func (c *Controller) onConfirmProbeDone(ctx context.Context, msg confirmProbeDon
 	}()
 }
 
-func (c *Controller) onFallbackApplied(msg fallbackAppliedMsg) {
+func (c *Controller) onSwitchApplied(msg switchAppliedMsg) {
 	now := c.clock.Now()
 	changed := false
 	for _, item := range msg.items {
@@ -541,27 +732,140 @@ func (c *Controller) onFallbackApplied(msg fallbackAppliedMsg) {
 		if rt == nil {
 			continue
 		}
+		rt.switching = false
 		rt.probing = false
 		if item.err != nil {
-			rt.state = StateActive
+			if rt.prevState == StateFallback {
+				rt.state = StateFallback
+				if !item.isTerminal && item.targetAlias != "" {
+					rt.roundQueue = append([]string{item.targetAlias}, rt.roundQueue...)
+				}
+			} else {
+				rt.state = StateActive
+				rt.roundInitialized = false
+				rt.roundQueue = nil
+			}
 			rt.failures = nil
 			changed = true
 			c.logf("▲ Failover: failed to hot-switch balancer %s: %v", rt.spec.BalancerTag, item.err)
 			continue
 		}
+
+		if item.isTerminal {
+			cooldownDur := c.jitteredCooldown()
+			rt.state = StateCooldown
+			if rt.since.IsZero() {
+				rt.since = now
+			}
+			rt.reason = item.reason
+			rt.currentTarget = item.targetAlias
+			rt.currentOutbound = item.targetOutbound
+			rt.cooldownUntil = now.Add(cooldownDur)
+			rt.nextProbeAt = time.Time{}
+			rt.failures = nil
+			changed = true
+			c.logf("▲ Failover: balancer %s exhausted → %s (cooldown until %s, %s)",
+				rt.spec.BalancerTag, item.targetAlias, rt.cooldownUntil.UTC().Format(time.RFC3339), rt.reason)
+			continue
+		}
+
+		prevTarget := rt.currentTarget
 		rt.state = StateFallback
-		rt.since = now
+		if rt.since.IsZero() {
+			rt.since = now
+		}
 		rt.reason = item.reason
-		rt.currentTarget = rt.spec.FallbackTarget
-		rt.currentOutbound = rt.spec.FallbackOutbound
-		rt.backoffIdx = 0
-		rt.recoveryAttempts = 0
-		rt.nextProbeAt = now.Add(c.backoffInterval(0))
+		rt.currentTarget = item.targetAlias
+		rt.currentOutbound = item.targetOutbound
+		rt.cooldownUntil = time.Time{}
+		rt.failures = nil
+		if rt.prevState == StateActive || rt.nextProbeAt.IsZero() || !rt.nextProbeAt.After(now) {
+			rt.backoffIdx = 0
+			rt.recoveryAttempts = 0
+			rt.nextProbeAt = now.Add(c.jitteredBackoff(0))
+		}
 		rt.lastStatsTotal = msg.statsTotal
 		rt.hasStatsBaseline = msg.statsOK
 		changed = true
 		c.logf("▲ Failover: balancer %s switched %s → %s (%s)",
-			rt.spec.BalancerTag, rt.spec.OverrideAlias, rt.spec.FallbackTarget, rt.reason)
+			rt.spec.BalancerTag, prevTarget, item.targetAlias, rt.reason)
+	}
+	if changed {
+		c.persistSnapshot(true)
+	}
+}
+
+func (c *Controller) handleCooldownExpiry(ctx context.Context) {
+	now := c.clock.Now()
+	var due []string
+	for _, sp := range c.specs {
+		rt := c.balancers[sp.BalancerTag]
+		if rt.state != StateCooldown || rt.probing || rt.switching || rt.cooldownUntil.IsZero() {
+			continue
+		}
+		if !rt.cooldownUntil.After(now) {
+			rt.probing = true
+			due = append(due, rt.spec.BalancerTag)
+		}
+	}
+	if len(due) == 0 {
+		return
+	}
+	c.persistSnapshot(true)
+
+	c.activeWorkers++
+	c.workerWG.Add(1)
+	go func() {
+		defer c.workerWG.Done()
+		items := make([]cooldownClearItem, 0, len(due))
+		for _, tag := range due {
+			apiCtx, cancel := context.WithTimeout(ctx, c.probeTimeout)
+			var clearErr error
+			if c.api == nil {
+				clearErr = fmt.Errorf("no balancer API configured")
+			} else {
+				clearErr = c.api.ClearOverride(apiCtx, tag)
+			}
+			cancel()
+			items = append(items, cooldownClearItem{
+				balancerTag: tag,
+				clearErr:    clearErr,
+			})
+		}
+		c.postMsg(ctx, cooldownClearedMsg{items: items})
+	}()
+}
+
+func (c *Controller) onCooldownCleared(msg cooldownClearedMsg) {
+	now := c.clock.Now()
+	changed := false
+	for _, item := range msg.items {
+		rt := c.balancers[item.balancerTag]
+		if rt == nil || rt.state != StateCooldown {
+			continue
+		}
+		rt.probing = false
+		changed = true
+		if item.clearErr != nil {
+			rt.cooldownUntil = now.Add(c.backoffInterval(0))
+			c.logf("▲ Failover: failed to clear override after cooldown on balancer %s: %v", rt.spec.BalancerTag, item.clearErr)
+			continue
+		}
+		rt.state = StateActive
+		rt.prevState = StateActive
+		rt.since = time.Time{}
+		rt.reason = ""
+		rt.lastReason = ""
+		rt.failures = nil
+		rt.roundInitialized = false
+		rt.roundQueue = nil
+		rt.currentTarget = rt.spec.PrimaryAlias
+		rt.currentOutbound = rt.spec.PrimaryOutbound
+		rt.cooldownUntil = time.Time{}
+		rt.nextProbeAt = time.Time{}
+		rt.backoffIdx = 0
+		rt.recoveryAttempts = 0
+		c.logf("✔ Failover: balancer %s cooldown expired → %s", rt.spec.BalancerTag, rt.spec.PrimaryAlias)
 	}
 	if changed {
 		c.persistSnapshot(true)
@@ -572,21 +876,21 @@ func (c *Controller) handleRecoveryTick(ctx context.Context) {
 	now := c.clock.Now()
 	type dueEntry struct {
 		balancerTag      string
-		overrideAlias    string
+		primaryAlias     string
 		lastStatsTotal   int64
 		hasStatsBaseline bool
 	}
 	var due []dueEntry
 	for _, sp := range c.specs {
 		rt := c.balancers[sp.BalancerTag]
-		if rt.state != StateFallback || rt.probing || rt.nextProbeAt.IsZero() {
+		if rt.state != StateFallback || rt.probing || rt.switching || !rt.pendingSwitchAt.IsZero() || rt.nextProbeAt.IsZero() {
 			continue
 		}
 		if !rt.nextProbeAt.After(now) {
 			rt.probing = true
 			due = append(due, dueEntry{
 				balancerTag:      rt.spec.BalancerTag,
-				overrideAlias:    rt.spec.OverrideAlias,
+				primaryAlias:     rt.spec.PrimaryAlias,
 				lastStatsTotal:   rt.lastStatsTotal,
 				hasStatsBaseline: rt.hasStatsBaseline,
 			})
@@ -613,7 +917,7 @@ func (c *Controller) handleRecoveryTick(ctx context.Context) {
 			cancel()
 		}
 
-		// Determine which aliases need an active probe (respecting active-traffic gate).
+		// Determine which primary aliases need an active probe (respecting active-traffic gate).
 		probeNeeded := make(map[string]bool)
 		idleByTag := make(map[string]bool, len(due))
 		for _, d := range due {
@@ -621,10 +925,10 @@ func (c *Controller) handleRecoveryTick(ctx context.Context) {
 				idleByTag[d.balancerTag] = true
 				continue
 			}
-			probeNeeded[d.overrideAlias] = true
+			probeNeeded[d.primaryAlias] = true
 		}
 
-		// Run at most 1 recovery probe per override alias.
+		// Run at most 1 recovery probe per primary alias.
 		probeErrByAlias := make(map[string]error, len(probeNeeded))
 		for alias := range probeNeeded {
 			probeCtx, cancel := context.WithTimeout(ctx, c.probeTimeout)
@@ -647,7 +951,7 @@ func (c *Controller) handleRecoveryTick(ctx context.Context) {
 				})
 				continue
 			}
-			pErr := probeErrByAlias[d.overrideAlias]
+			pErr := probeErrByAlias[d.primaryAlias]
 			var clearErr error
 			if pErr == nil {
 				apiCtx, cancel := context.WithTimeout(ctx, c.probeTimeout)
@@ -691,33 +995,37 @@ func (c *Controller) onRecoveryDone(msg recoveryDoneMsg) {
 		}
 
 		if item.skippedIdle {
-			// Active-traffic gate: gateway was idle; skip probe and check again after current backoff.
-			rt.nextProbeAt = now.Add(c.backoffInterval(rt.backoffIdx))
+			// Active-traffic gate: gateway was idle; skip probe and check again after current jittered backoff.
+			rt.nextProbeAt = now.Add(c.jitteredBackoff(rt.backoffIdx))
 			continue
 		}
 
 		if item.probeErr == nil && item.clearErr == nil {
-			// Recovered! Return to Normal (active) and stop all background probing.
+			// Recovered! Return to Normal (active), reset round state, and stop all background probing.
 			rt.state = StateActive
+			rt.prevState = StateActive
 			rt.since = time.Time{}
 			rt.reason = ""
 			rt.lastReason = ""
 			rt.failures = nil
-			rt.currentTarget = rt.spec.OverrideAlias
-			rt.currentOutbound = rt.spec.OverrideOutbound
+			rt.roundInitialized = false
+			rt.roundQueue = nil
+			rt.currentTarget = rt.spec.PrimaryAlias
+			rt.currentOutbound = rt.spec.PrimaryOutbound
 			rt.nextProbeAt = time.Time{}
+			rt.cooldownUntil = time.Time{}
 			rt.backoffIdx = 0
 			rt.recoveryAttempts = 0
-			c.logf("✔ Failover: balancer %s recovered → %s", rt.spec.BalancerTag, rt.spec.OverrideAlias)
+			c.logf("✔ Failover: balancer %s recovered → %s", rt.spec.BalancerTag, rt.spec.PrimaryAlias)
 			continue
 		}
 
-		// Recovery failed (or ClearOverride failed): stay in Fallback with exponential backoff.
+		// Recovery failed (or ClearOverride failed): stay in Fallback with jittered exponential backoff.
 		rt.recoveryAttempts++
 		if rt.backoffIdx < len(c.backoff)-1 {
 			rt.backoffIdx++
 		}
-		rt.nextProbeAt = now.Add(c.backoffInterval(rt.backoffIdx))
+		rt.nextProbeAt = now.Add(c.jitteredBackoff(rt.backoffIdx))
 		if item.clearErr != nil {
 			c.logf("▲ Failover: failed to clear override on balancer %s: %v", rt.spec.BalancerTag, item.clearErr)
 		}
@@ -739,6 +1047,38 @@ func (c *Controller) backoffInterval(idx int) time.Duration {
 		idx = len(c.backoff) - 1
 	}
 	return c.backoff[idx]
+}
+
+func (c *Controller) applySymmetricJitter(base time.Duration, frac float64) time.Duration {
+	if base <= 0 || frac <= 0 {
+		return base
+	}
+	// factor in [1-frac, 1+frac]
+	factor := 1.0 + (c.rng.Float64()*2.0-1.0)*frac
+	d := time.Duration(float64(base) * factor)
+	if d < 0 {
+		return 0
+	}
+	return d
+}
+
+func (c *Controller) jitteredBackoff(idx int) time.Duration {
+	return c.applySymmetricJitter(c.backoffInterval(idx), c.backoffJitterFrac)
+}
+
+func (c *Controller) jitteredCooldown() time.Duration {
+	return c.applySymmetricJitter(c.cooldownDuration, c.cooldownJitterFrac)
+}
+
+func (c *Controller) switchJitter() time.Duration {
+	if c.switchJitterMax <= 0 {
+		return 0
+	}
+	if c.switchJitterMax <= c.switchJitterMin {
+		return c.switchJitterMin
+	}
+	span := c.switchJitterMax - c.switchJitterMin
+	return c.switchJitterMin + time.Duration(c.rng.Float64()*float64(span))
 }
 
 func (c *Controller) postMsg(ctx context.Context, msg interface{}) {
@@ -764,6 +1104,12 @@ func (c *Controller) buildSnapshotLocked(running bool) Snapshot {
 		rt := c.balancers[sp.BalancerTag]
 		statuses = append(statuses, BalancerStatus{
 			BalancerTag:      sp.BalancerTag,
+			PrimaryAlias:     sp.PrimaryAlias,
+			PrimaryOutbound:  sp.PrimaryOutbound,
+			Strategy:         sp.Strategy,
+			Candidates:       append([]string(nil), sp.Candidates...),
+			TerminalTarget:   sp.TerminalTarget,
+			TerminalOutbound: sp.TerminalOutbound,
 			OverrideAlias:    sp.OverrideAlias,
 			OverrideOutbound: sp.OverrideOutbound,
 			FallbackTarget:   sp.FallbackTarget,
@@ -775,6 +1121,7 @@ func (c *Controller) buildSnapshotLocked(running bool) Snapshot {
 			Since:            rt.since,
 			Reason:           rt.reason,
 			NextProbeAt:      rt.nextProbeAt,
+			CooldownUntil:    rt.cooldownUntil,
 			RecoveryAttempts: rt.recoveryAttempts,
 			Probing:          rt.probing,
 		})
