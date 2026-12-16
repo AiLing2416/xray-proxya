@@ -470,7 +470,7 @@ func (c *Controller) handleLogLine(ctx context.Context, line string) {
 		if rt.currentOutbound != ev.OutboundTag {
 			continue
 		}
-		if (rt.state != StateActive && rt.state != StateFallback) || rt.switching || !rt.pendingSwitchAt.IsZero() {
+		if (rt.state != StateActive && rt.state != StateFallback) || rt.probing || rt.switching || !rt.pendingSwitchAt.IsZero() {
 			continue
 		}
 		// Prune expired failure timestamps outside sliding window.
@@ -737,6 +737,9 @@ func (c *Controller) onSwitchApplied(msg switchAppliedMsg) {
 		if item.err != nil {
 			if rt.prevState == StateFallback {
 				rt.state = StateFallback
+				if !item.isTerminal && item.targetAlias != "" {
+					rt.roundQueue = append([]string{item.targetAlias}, rt.roundQueue...)
+				}
 			} else {
 				rt.state = StateActive
 				rt.roundInitialized = false

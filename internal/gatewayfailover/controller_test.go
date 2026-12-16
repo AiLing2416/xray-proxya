@@ -1133,3 +1133,60 @@ func TestControllerFailClosedBlockedVsDirectTerminal(t *testing.T) {
 		t.Fatalf("expected fail-open terminal direct, got %q", got)
 	}
 }
+
+func TestControllerTransientOverrideErrorPreservesCandidate(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC))
+	prober := &fakeProber{}
+	prober.SetDefault(errors.New("down"))
+	api := newFakeBalancerAPI()
+
+	ctrl := NewController(Options{
+		Specs: []Spec{{
+			BalancerTag:    "bal-retry-cand",
+			PrimaryAlias:   "p",
+			Strategy:       StrategyOrder,
+			Candidates:     []string{"c1", "c2"},
+			TerminalTarget: "block",
+		}},
+		Prober:          prober,
+		BalancerAPI:     api,
+		Clock:           clk,
+		SwitchJitterMin: -1,
+		SwitchJitterMax: -1,
+	})
+	ctrl.Start(context.Background())
+	defer ctrl.Stop()
+
+	// Primary -> c1
+	for i := 1; i <= 3; i++ {
+		emitXrayDialFailure(ctrl, i, "outbound-p", "connection refused")
+	}
+	waitIdle(t, ctrl)
+	if got := api.CurrentOverride("bal-retry-cand"); got != "outbound-c1" {
+		t.Fatalf("expected outbound-c1, got %q", got)
+	}
+
+	// Next OverrideTarget (c1 -> c2) fails transiently: must stay on c1 and NOT lose c2!
+	api.mu.Lock()
+	api.failNext = errors.New("transient grpc error")
+	api.mu.Unlock()
+	for i := 10; i <= 12; i++ {
+		emitXrayDialFailure(ctrl, i, "outbound-c1", "connection refused")
+	}
+	waitIdle(t, ctrl)
+	if got := api.CurrentOverride("bal-retry-cand"); got != "outbound-c1" {
+		t.Fatalf("expected to remain on outbound-c1 after OverrideTarget error, got %q", got)
+	}
+	if st := ctrl.Snapshot().Balancers[0].State; st != StateFallback {
+		t.Fatalf("expected StateFallback, got %s", st)
+	}
+
+	// Subsequent failure on c1 must still try c2 (not skip straight to blocked).
+	for i := 20; i <= 22; i++ {
+		emitXrayDialFailure(ctrl, i, "outbound-c1", "connection refused")
+	}
+	waitIdle(t, ctrl)
+	if got := api.CurrentOverride("bal-retry-cand"); got != "outbound-c2" {
+		t.Fatalf("expected c2 to be preserved and tried next, got %q", got)
+	}
+}
