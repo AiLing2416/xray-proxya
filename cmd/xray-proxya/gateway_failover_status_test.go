@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"strings"
@@ -75,11 +76,13 @@ func TestGatewayStatusFailoverJSONAndHuman(t *testing.T) {
 	_ = gatewayStatusCmd.Flags().Set("json", "true")
 	defer func() { _ = gatewayStatusCmd.Flags().Set("json", "false") }()
 
-	jsonOut := captureStdout(t, func() {
-		if err := gatewayStatusCmd.RunE(gatewayStatusCmd, nil); err != nil {
-			t.Fatalf("gateway status --json failed: %v", err)
-		}
-	})
+	var jsonBuf bytes.Buffer
+	gatewayStatusCmd.SetOut(&jsonBuf)
+	defer gatewayStatusCmd.SetOut(nil)
+	if err := gatewayStatusCmd.RunE(gatewayStatusCmd, nil); err != nil {
+		t.Fatalf("gateway status --json failed: %v", err)
+	}
+	jsonOut := jsonBuf.String()
 
 	var parsed GatewayStatusJSON
 	if err := json.Unmarshal([]byte(jsonOut), &parsed); err != nil {
@@ -96,32 +99,32 @@ func TestGatewayStatusFailoverJSONAndHuman(t *testing.T) {
 		t.Fatalf("unexpected balancer status JSON: %+v", b)
 	}
 
-	// 2. Verify human-readable output (cli-style compliant: Unicode →, ▸, ▲, no ASCII -> in failover block)
+	// 2. Verify human-readable output (rule-centric view with live failover mapping, no TProxy port, no Failover Balancers dump)
 	_ = gatewayStatusCmd.Flags().Set("json", "false")
-	humanOut := captureStdout(t, func() {
-		if err := gatewayStatusCmd.RunE(gatewayStatusCmd, nil); err != nil {
-			t.Fatalf("gateway status human failed: %v", err)
-		}
-	})
+	var humanBuf bytes.Buffer
+	gatewayStatusCmd.SetOut(&humanBuf)
+	if err := gatewayStatusCmd.RunE(gatewayStatusCmd, nil); err != nil {
+		t.Fatalf("gateway status human failed: %v", err)
+	}
+	humanOut := humanBuf.String()
 
-	idx := strings.Index(humanOut, "▸ Failover Balancers")
-	if idx < 0 {
-		t.Fatalf("expected Failover Balancers section in output:\n%s", humanOut)
+	if strings.Contains(humanOut, "Failover Balancers") || strings.Contains(humanOut, "TProxy Port") {
+		t.Fatalf("legacy sections must not appear in redesigned output:\n%s", humanOut)
 	}
-	failoverSection := humanOut[idx:]
 	for _, want := range []string{
-		"balancer-hy2-udp-fallback-vless-main",
+		"▸ Gateway Overview",
+		"1 fallback",
+		"▸ Routing Rules",
+		"vless-main (udp: hy2-udp)",
+		"→ vless-main (udp)",
 		"▲ fallback",
-		"→ vless-main",
-		"since 2026-12-10 12:30:00Z",
-		"connection refused",
 	} {
-		if !strings.Contains(failoverSection, want) {
-			t.Errorf("expected %q in failover section:\n%s", want, failoverSection)
+		if !strings.Contains(humanOut, want) {
+			t.Errorf("expected %q in redesigned output:\n%s", want, humanOut)
 		}
 	}
-	if strings.Contains(failoverSection, "->") || strings.Contains(failoverSection, "\x1b[") {
-		t.Errorf("failover section must not contain ASCII '->' or raw ANSI escapes in non-TTY:\n%s", failoverSection)
+	if strings.Contains(humanOut, "->") || strings.Contains(humanOut, "\x1b[") {
+		t.Errorf("output must not contain ASCII '->' or raw ANSI escapes in non-TTY:\n%s", humanOut)
 	}
 
 	// 3. Verify active state rendering when recovered
@@ -132,12 +135,13 @@ func TestGatewayStatusFailoverJSONAndHuman(t *testing.T) {
 	if err := gatewayfailover.WriteSnapshot(gatewayfailover.DefaultStatePath(), liveSnap); err != nil {
 		t.Fatalf("WriteSnapshot active failed: %v", err)
 	}
-	activeOut := captureStdout(t, func() {
-		if err := gatewayStatusCmd.RunE(gatewayStatusCmd, nil); err != nil {
-			t.Fatalf("gateway status active human failed: %v", err)
-		}
-	})
-	if !strings.Contains(activeOut, "● active") || !strings.Contains(activeOut, "hy2-udp") {
-		t.Errorf("expected active balancer output, got:\n%s", activeOut)
+	var activeBuf bytes.Buffer
+	gatewayStatusCmd.SetOut(&activeBuf)
+	if err := gatewayStatusCmd.RunE(gatewayStatusCmd, nil); err != nil {
+		t.Fatalf("gateway status active human failed: %v", err)
+	}
+	activeOut := activeBuf.String()
+	if !strings.Contains(activeOut, "● all healthy") || !strings.Contains(activeOut, "● active") || !strings.Contains(activeOut, "vless-main (udp: hy2-udp)") {
+		t.Errorf("expected active rule output, got:\n%s", activeOut)
 	}
 }

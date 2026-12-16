@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"encoding/json"
-	"io"
 	"os"
 	"strings"
 	"testing"
@@ -323,20 +322,16 @@ func TestGatewayStatusIncludesDomainRules(t *testing.T) {
 	}
 
 	// Capture gateway status --json
-	oldStdout := os.Stdout
-	r, w, _ := os.Pipe()
-	os.Stdout = w
+	var buf bytes.Buffer
+	gatewayStatusCmd.SetOut(&buf)
+	defer gatewayStatusCmd.SetOut(nil)
 	gatewayStatusJSON = true
 	err := gatewayStatusCmd.RunE(gatewayStatusCmd, nil)
-	_ = w.Close()
-	os.Stdout = oldStdout
 	gatewayStatusJSON = false
 	if err != nil {
 		t.Fatalf("gateway status --json failed: %v", err)
 	}
 
-	var buf bytes.Buffer
-	_, _ = io.Copy(&buf, r)
 	var st GatewayStatusJSON
 	if err := json.Unmarshal(buf.Bytes(), &st); err != nil {
 		t.Fatalf("gateway status JSON unmarshal failed: %v\nraw:\n%s", err, buf.String())

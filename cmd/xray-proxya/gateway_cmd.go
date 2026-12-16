@@ -18,7 +18,6 @@ import (
 	proxyaSELinux "xray-proxya/internal/selinux"
 	"xray-proxya/internal/tune"
 	"xray-proxya/internal/ui"
-	"xray-proxya/internal/xray"
 	"xray-proxya/pkg/utils"
 
 	"github.com/spf13/cobra"
@@ -29,6 +28,7 @@ var (
 	gatewayEnableNow  bool
 	gatewayDisableNow bool
 	gatewayStatusJSON bool
+	gatewayStatusAll  bool
 
 	gatewayStateProxy       bool
 	gatewayStateForwardOnly bool
@@ -193,12 +193,14 @@ func getEffectiveGatewayState(cfg *config.UserConfig) string {
 var gatewayStatusCmd = &cobra.Command{
 	Use:   "status",
 	Short: "Show current gateway configuration and system state",
-	Long: `Show active and staging gateway.conf settings (mode, relay, local/LAN, NAT,
-rules, DNS, bypasses) together with runtime state: TProxy port, nftables,
-policy routing, TUN adapter, and passive failover balancers with their probe
-URL and current target.`,
-	Example: `  # Show gateway configuration and runtime state
+	Long: `Show active gateway overview (runtime state, topology, DNS, failover, staging,
+health) together with a rule-centric view of routing, domain, and destination
+rules mapped to their live failover state.`,
+	Example: `  # Show gateway overview and routing rules
   xray-proxya gateway status
+
+  # Show all rules without collapsing long lists
+  xray-proxya gateway status --all
 
   # Machine-readable output
   xray-proxya gateway status --json`,
@@ -228,13 +230,6 @@ func runGatewayStatus(cmd *cobra.Command, args []string) error {
 		problems = []string{}
 	}
 
-	hasRoute := false
-	if out, err := exec.Command("ip", "route", "show", "table", "100").Output(); err == nil {
-		if strings.Contains(string(out), "local default dev lo") || strings.Contains(string(out), "default") {
-			hasRoute = true
-		}
-	}
-	tproxyActive := nftActive && (hasRoute || len(problems) == 0)
 	tunPresent := tunPresentReal
 	tunUp := tunUpReal
 	ipForward := tune.IsIPv4ForwardingEnabled()
@@ -260,266 +255,32 @@ func runGatewayStatus(cmd *cobra.Command, args []string) error {
 		if err != nil {
 			return fmt.Errorf("failed to encode JSON: %w", err)
 		}
-		fmt.Println(string(data))
+		fmt.Fprintln(cmd.OutOrStdout(), string(data))
 		return nil
 	}
 
-	fmt.Println("\n🛰️ GATEWAY CONFIGURATION")
-	fmt.Println("--------------------------------------------------")
-	if activeCfg != nil {
-		fmt.Println("ACTIVE:")
-		fmt.Printf("  Mode:        %s\n", activeCfg.Gateway.EffectiveMode())
-		fmt.Printf("  Local Proxy: %s\n", formatGatewayBoolState(activeCfg.Gateway.LocalEnabled))
-		fmt.Printf("  LAN Gateway: %s\n", formatGatewayBoolState(activeCfg.Gateway.LANEnabled))
-		fmt.Printf("  Relay:       %s\n", activeCfg.Gateway.RelayAlias)
-		lanStr := activeCfg.Gateway.LANInterface
-		if len(activeCfg.Gateway.EffectiveLANInterfaces()) > 0 {
-			lanStr = strings.Join(activeCfg.Gateway.EffectiveLANInterfaces(), ", ")
-		}
-		fmt.Printf("  LAN Iface:   %s\n", lanStr)
-		wanStr := activeCfg.Gateway.WANInterface
-		if wanStr == "" {
-			wanStr = "(auto)"
-		}
-		fmt.Printf("  WAN Iface:   %s\n", wanStr)
-		natStr := "ENABLED"
-		if activeCfg.Gateway.NATDisabled {
-			natStr = "DISABLED"
-		}
-		fmt.Printf("  NAT:         %s\n", natStr)
-		if len(activeCfg.Gateway.Rules) > 0 {
-			fmt.Printf("  Rules:       %d rule(s)\n", len(activeCfg.Gateway.Rules))
-		}
-		if len(activeCfg.Gateway.DomainRules) > 0 {
-			fmt.Printf("  Domain Rules: %d rule(s)\n", len(activeCfg.Gateway.DomainRules))
-		}
-		if len(activeCfg.Gateway.DestRules) > 0 {
-			fmt.Printf("  Dest Rules:  %d rule(s)\n", len(activeCfg.Gateway.DestRules))
-		}
-		fmt.Printf("  State:       %s\n", getEffectiveGatewayState(activeCfg))
-		fmt.Printf("  DNS Mode:    %s\n", activeCfg.Gateway.EffectiveDNSMode())
-		if activeCfg.Gateway.DNSListen != "" {
-			fmt.Printf("  DNS Listen:  %s\n", activeCfg.Gateway.DNSListen)
-		}
-		if len(activeCfg.Gateway.DNSServers) > 0 {
-			fmt.Printf("  DNS Upstream:%s\n", strings.Join(activeCfg.Gateway.DNSServers, ", "))
-		}
-		if len(activeCfg.Gateway.DNSRecords) > 0 {
-			fmt.Printf("  DNS Records: %d domain(s)\n", len(activeCfg.Gateway.DNSRecords))
-		}
-		if len(activeCfg.Gateway.BypassDNS) > 0 {
-			fmt.Printf("  Bypass DNS:  %s\n", strings.Join(activeCfg.Gateway.BypassDNS, ", "))
-		}
-		if len(activeCfg.Gateway.BypassCountries) > 0 {
-			fmt.Printf("  Bypass Geo:  %s\n", strings.Join(activeCfg.Gateway.BypassCountries, ", "))
-		}
-		if activeCfg.Gateway.FailoverMode != "" || len(xray.GatewayBalancerSpecs(activeCfg)) > 0 {
-			fmt.Printf("  Failover:    %s\n", activeCfg.Gateway.EffectiveFailoverMode())
-		}
-		if activeCfg.Gateway.FailoverProbeURL != "" {
-			fmt.Printf("  Probe URL:   %s\n", activeCfg.Gateway.FailoverProbeURL)
-		}
-	} else {
-		fmt.Println("ACTIVE:      (not initialized)")
+	displayCfg := activeCfg
+	useStaging := false
+	if displayCfg == nil {
+		displayCfg = stagingCfg
+		useStaging = true
 	}
-	if stagingCfg != nil {
-		fmt.Println("STAGING:")
-		fmt.Printf("  Mode:        %s\n", stagingCfg.Gateway.EffectiveMode())
-		fmt.Printf("  Local Proxy: %s\n", formatGatewayBoolState(stagingCfg.Gateway.LocalEnabled))
-		fmt.Printf("  LAN Gateway: %s\n", formatGatewayBoolState(stagingCfg.Gateway.LANEnabled))
-		fmt.Printf("  Relay:       %s\n", stagingCfg.Gateway.RelayAlias)
-		lanStr := stagingCfg.Gateway.LANInterface
-		if len(stagingCfg.Gateway.EffectiveLANInterfaces()) > 0 {
-			lanStr = strings.Join(stagingCfg.Gateway.EffectiveLANInterfaces(), ", ")
-		}
-		fmt.Printf("  LAN Iface:   %s\n", lanStr)
-		wanStr := stagingCfg.Gateway.WANInterface
-		if wanStr == "" {
-			wanStr = "(auto)"
-		}
-		fmt.Printf("  WAN Iface:   %s\n", wanStr)
-		natStr := "ENABLED"
-		if stagingCfg.Gateway.NATDisabled {
-			natStr = "DISABLED"
-		}
-		fmt.Printf("  NAT:         %s\n", natStr)
-		if len(stagingCfg.Gateway.Rules) > 0 {
-			fmt.Printf("  Rules:       %d rule(s)\n", len(stagingCfg.Gateway.Rules))
-		}
-		if len(stagingCfg.Gateway.DomainRules) > 0 {
-			fmt.Printf("  Domain Rules: %d rule(s)\n", len(stagingCfg.Gateway.DomainRules))
-		}
-		if len(stagingCfg.Gateway.DestRules) > 0 {
-			fmt.Printf("  Dest Rules:  %d rule(s)\n", len(stagingCfg.Gateway.DestRules))
-		}
-		fmt.Printf("  State:       %s\n", getEffectiveGatewayState(stagingCfg))
-		fmt.Printf("  DNS Mode:    %s\n", stagingCfg.Gateway.EffectiveDNSMode())
-		if stagingCfg.Gateway.DNSListen != "" {
-			fmt.Printf("  DNS Listen:  %s\n", stagingCfg.Gateway.DNSListen)
-		}
-		if len(stagingCfg.Gateway.DNSServers) > 0 {
-			fmt.Printf("  DNS Upstream:%s\n", strings.Join(stagingCfg.Gateway.DNSServers, ", "))
-		}
-		if len(stagingCfg.Gateway.DNSRecords) > 0 {
-			fmt.Printf("  DNS Records: %d domain(s)\n", len(stagingCfg.Gateway.DNSRecords))
-		}
-		if len(stagingCfg.Gateway.BypassDNS) > 0 {
-			fmt.Printf("  Bypass DNS:  %s\n", strings.Join(stagingCfg.Gateway.BypassDNS, ", "))
-		}
-		if len(stagingCfg.Gateway.BypassCountries) > 0 {
-			fmt.Printf("  Bypass Geo:  %s\n", strings.Join(stagingCfg.Gateway.BypassCountries, ", "))
-		}
-		if stagingCfg.Gateway.FailoverMode != "" || len(xray.GatewayBalancerSpecs(stagingCfg)) > 0 {
-			fmt.Printf("  Failover:    %s\n", stagingCfg.Gateway.EffectiveFailoverMode())
-		}
-		if stagingCfg.Gateway.FailoverProbeURL != "" {
-			fmt.Printf("  Probe URL:   %s\n", stagingCfg.Gateway.FailoverProbeURL)
-		}
-	}
+	hasStagingDiff := config.GatewayConfStaged() || config.StagingExists() || (activeCfg == nil && stagingCfg != nil)
 
-	fmt.Println("\n🛰️ RUNTIME STATE")
-	fmt.Println("--------------------------------------------------")
-	tproxyPort := config.DefaultTProxyPort
-	if activeCfg != nil {
-		tproxyPort = activeCfg.Gateway.EffectiveTProxyPort()
-	} else if stagingCfg != nil {
-		tproxyPort = stagingCfg.Gateway.EffectiveTProxyPort()
-	}
-
-	tproxyStatus := "INACTIVE"
-	if tproxyActive {
-		tproxyStatus = fmt.Sprintf(":%d (ACTIVE)", tproxyPort)
-	}
-	fmt.Printf("TProxy Port:   %s\n", tproxyStatus)
-
-	nftStatus := "INACTIVE"
-	if nftActive {
-		nftStatus = "ACTIVE (table inet xray_proxya)"
-	}
-	fmt.Printf("nftables:      %s\n", nftStatus)
-
-	routeStatus := "INACTIVE"
-	if tproxyActive {
-		routeStatus = "ACTIVE (lo table 100)"
-	}
-	fmt.Printf("TProxy Routing: %s\n", routeStatus)
-
-	tunStatus := "DISABLED"
-	tunEnabled := false
-	if activeCfg != nil && activeCfg.Gateway.EffectiveTUNEnabled() {
-		tunEnabled = true
-	} else if stagingCfg != nil && stagingCfg.Gateway.EffectiveTUNEnabled() {
-		tunEnabled = true
-	}
-	if tunEnabled || tunPresentReal {
-		tunStatus = "NOT FOUND"
-		if tunPresentReal {
-			if tunUpReal {
-				tunStatus = "UP (172.16.255.1)"
-			} else {
-				tunStatus = "DOWN"
-			}
-		}
-	}
-	fmt.Printf("TUN Adapter:   proxya-tun (%s)\n", tunStatus)
-
-	forwardStatus := "DISABLED"
-	if ipForward {
-		forwardStatus = "ENABLED"
-	}
-	fmt.Printf("IPv4 Forward:  %s\n", forwardStatus)
-
-	if len(problems) == 0 {
-		fmt.Println("Verification:  OK (Ready)")
-	} else {
-		fmt.Println("Verification:  Issues Found:")
-		for _, p := range problems {
-			fmt.Printf("  - %s\n", p)
-		}
-	}
-	if failoverSnap != nil {
-		renderGatewayFailoverStatus(failoverSnap)
-	}
-	fmt.Println()
+	renderGatewayStatusHuman(cmd.OutOrStdout(), gatewayStatusRenderOpts{
+		Cfg:            displayCfg,
+		UseStaging:     useStaging,
+		HasStagingDiff: hasStagingDiff,
+		NFTActive:      nftActive,
+		IPForward:      ipForward,
+		TunPresent:     tunPresent,
+		TunUp:          tunUp,
+		Problems:       problems,
+		Failover:       failoverSnap,
+		ShowAll:        gatewayStatusAll,
+		Color:          ui.IsColorEnabled(),
+	})
 	return nil
-}
-
-func renderGatewayFailoverStatus(snap *gatewayfailover.Snapshot) {
-	if snap == nil {
-		return
-	}
-	color := ui.IsColorEnabled()
-	modeLabel := snap.Mode
-	if modeLabel == "" {
-		modeLabel = config.FailoverModePassive
-	}
-	if modeLabel == config.FailoverModeOff {
-		fmt.Printf("\n%s %s (%s)\n", ui.Cyan("▸", color), ui.Bold("Failover Balancers", color), ui.Gray("off", color))
-	} else {
-		fmt.Printf("\n%s %s (%s)\n", ui.Cyan("▸", color), ui.Bold("Failover Balancers", color), ui.Cyan(modeLabel, color))
-	}
-	if len(snap.Balancers) == 0 {
-		fmt.Printf("  %s\n", ui.Gray("-", color))
-		return
-	}
-
-	tbl := ui.NewTable("Balancer", "Proto", "State", "Target", "Detail")
-	for _, b := range snap.Balancers {
-		proto := b.Protocol
-		if proto == "" {
-			proto = ui.Gray("-", color)
-		}
-		var stateStr, targetStr, detailStr string
-		switch b.State {
-		case gatewayfailover.StateActive:
-			stateStr = ui.Green(ui.SymBullet+" active", color)
-			targetStr = b.CurrentTarget
-			if targetStr == "" {
-				targetStr = b.OverrideAlias
-			}
-			detailStr = ui.Gray("-", color)
-		case gatewayfailover.StateConfirming:
-			stateStr = ui.Yellow(ui.SymTriangle+" confirming", color)
-			targetStr = b.OverrideAlias
-			detailStr = "probing override"
-		case gatewayfailover.StateFallback:
-			stateStr = ui.Yellow(ui.SymTriangle+" fallback", color)
-			target := b.CurrentTarget
-			if target == "" {
-				target = b.FallbackTarget
-			}
-			if b.FallbackOutbound == "blocked" {
-				targetStr = fmt.Sprintf("→ %s", ui.Red(target, color))
-			} else {
-				targetStr = fmt.Sprintf("→ %s", ui.Yellow(target, color))
-			}
-			var parts []string
-			if !b.Since.IsZero() {
-				parts = append(parts, "since "+b.Since.UTC().Format("2006-01-02 15:04:05Z"))
-			}
-			if b.Reason != "" {
-				parts = append(parts, b.Reason)
-			}
-			if b.Probing {
-				parts = append(parts, "probing recovery")
-			}
-			if len(parts) == 0 {
-				detailStr = ui.Gray("-", color)
-			} else {
-				detailStr = strings.Join(parts, ", ")
-			}
-		default:
-			stateStr = ui.Gray(ui.SymHollow+" inactive", color)
-			targetStr = b.OverrideAlias
-			if modeLabel == config.FailoverModeOff {
-				detailStr = ui.Gray("disabled (set failover off)", color)
-			} else {
-				detailStr = ui.Gray("service not running", color)
-			}
-		}
-		tbl.AddRow(b.BalancerTag, proto, stateStr, targetStr, detailStr)
-	}
-	fmt.Println(tbl.Render())
 }
 
 var gatewayStateCmd = &cobra.Command{
@@ -1617,6 +1378,7 @@ func init() {
 	gatewayEnableCmd.Flags().BoolVar(&gatewayEnableNow, "now", false, "Immediately commit changes and bring gateway runtime up")
 	gatewayDisableCmd.Flags().BoolVar(&gatewayDisableNow, "now", false, "Immediately commit changes and bring gateway runtime down")
 	gatewayStatusCmd.Flags().BoolVar(&gatewayStatusJSON, "json", false, "Output in JSON format")
+	gatewayStatusCmd.Flags().BoolVar(&gatewayStatusAll, "all", false, "Show all routing, domain, and dest rules without collapsing")
 
 	gatewaySetCmd.Flags().Bool("tun", false, "Enable standalone TUN adapter (proxya-tun) in staging")
 	gatewaySetCmd.Flags().Bool("no-tun", false, "Disable standalone TUN adapter in staging")

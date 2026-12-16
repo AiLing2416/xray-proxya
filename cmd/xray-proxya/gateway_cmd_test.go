@@ -335,11 +335,13 @@ set bypass_dns 223.5.5.5
 		gatewayStatusCmd.Flags().Set("json", "false")
 	}()
 
-	out := captureStdout(t, func() {
-		if err := gatewayStatusCmd.RunE(gatewayStatusCmd, nil); err != nil {
-			t.Fatalf("gatewayStatusCmd.RunE failed: %v", err)
-		}
-	})
+	var jsonBuf bytes.Buffer
+	gatewayStatusCmd.SetOut(&jsonBuf)
+	defer gatewayStatusCmd.SetOut(nil)
+	if err := gatewayStatusCmd.RunE(gatewayStatusCmd, nil); err != nil {
+		t.Fatalf("gatewayStatusCmd.RunE failed: %v", err)
+	}
+	out := jsonBuf.String()
 
 	var parsed GatewayStatusJSON
 	if err := json.Unmarshal([]byte(out), &parsed); err != nil {
@@ -368,25 +370,22 @@ set bypass_dns 223.5.5.5
 		t.Error("expected runtime.problems to not be nil (must be empty array or filled)")
 	}
 
-	// Also verify non-JSON output does not crash and displays Bypass DNS/Geo for ACTIVE
+	// Also verify non-JSON output renders the redesigned sections cleanly
 	gatewayStatusCmd.Flags().Set("json", "false")
-	humanOut := captureStdout(t, func() {
-		if err := gatewayStatusCmd.RunE(gatewayStatusCmd, nil); err != nil {
-			t.Fatalf("gatewayStatusCmd.RunE human readable failed: %v", err)
-		}
-	})
-	if !strings.Contains(humanOut, "GATEWAY CONFIGURATION") || !strings.Contains(humanOut, "RUNTIME STATE") {
-		t.Errorf("expected human readable headers in output, got: %s", humanOut)
+	var humanBuf bytes.Buffer
+	gatewayStatusCmd.SetOut(&humanBuf)
+	if err := gatewayStatusCmd.RunE(gatewayStatusCmd, nil); err != nil {
+		t.Fatalf("gatewayStatusCmd.RunE human readable failed: %v", err)
 	}
-	activeSection := humanOut
-	if idx := strings.Index(humanOut, "STAGING:"); idx != -1 {
-		activeSection = humanOut[:idx]
+	humanOut := humanBuf.String()
+	if !strings.Contains(humanOut, "▸ Gateway Overview") || !strings.Contains(humanOut, "▸ Routing Rules") {
+		t.Errorf("expected Gateway Overview and Routing Rules sections in output, got:\n%s", humanOut)
 	}
-	if !strings.Contains(activeSection, "Bypass DNS:  223.5.5.5") {
-		t.Errorf("expected Bypass DNS in ACTIVE section, got:\n%s", activeSection)
+	if strings.Contains(humanOut, "TProxy Port") || strings.Contains(humanOut, "Failover Balancers") || strings.Contains(humanOut, "🛰️") {
+		t.Errorf("legacy status artifacts must not appear in redesigned output:\n%s", humanOut)
 	}
-	if !strings.Contains(activeSection, "Bypass Geo:  CN") {
-		t.Errorf("expected Bypass Geo in ACTIVE section, got:\n%s", activeSection)
+	if !strings.Contains(humanOut, "isolate: eth2") {
+		t.Errorf("expected isolated interface in Topology line, got:\n%s", humanOut)
 	}
 }
 

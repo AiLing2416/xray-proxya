@@ -53,23 +53,30 @@ func addProtocolTokens(dst map[string]bool, proto string) {
 	}
 }
 
-func (r *gatewayBalancerRegistry) ensureFromChain(primary string, chain config.FallbackChain, proto string) (string, bool) {
-	primary = config.NormalizeGatewayTarget(primary)
-	if !isEnabledCustomOutbound(r.userCfg, primary) {
-		return "", false
+func computeBalancerSpecKey(userCfg *config.UserConfig, primary string, chain config.FallbackChain) (
+	normPrimary string,
+	strategy string,
+	enabledCands []string,
+	orderedPrefixLen int,
+	termTarget string,
+	termOutbound string,
+	specKey string,
+	ok bool,
+) {
+	normPrimary = config.NormalizeGatewayTarget(primary)
+	if !isEnabledCustomOutbound(userCfg, normPrimary) {
+		return "", "", nil, 0, "", "", "", false
 	}
 
 	after := chain
-	if len(after.Candidates) > 0 && after.Candidates[0] == primary {
+	if len(after.Candidates) > 0 && after.Candidates[0] == normPrimary {
 		after = after.AfterPrimary()
 	}
 
-	var enabledCands []string
-	orderedPrefixLen := 0
-	seen := map[string]bool{primary: true}
+	seen := map[string]bool{normPrimary: true}
 	for i, c := range after.Candidates {
 		c = config.NormalizeGatewayTarget(c)
-		if c == "" || seen[c] || !isEnabledCustomOutbound(r.userCfg, c) {
+		if c == "" || seen[c] || !isEnabledCustomOutbound(userCfg, c) {
 			continue
 		}
 		seen[c] = true
@@ -79,14 +86,14 @@ func (r *gatewayBalancerRegistry) ensureFromChain(primary string, chain config.F
 		}
 	}
 
-	strategy := strings.ToLower(strings.TrimSpace(after.Strategy))
+	strategy = strings.ToLower(strings.TrimSpace(after.Strategy))
 	if strategy != config.FallbackStrategyRandom {
 		strategy = config.FallbackStrategyOrder
 		orderedPrefixLen = len(enabledCands)
 	}
 
-	termTarget := "block"
-	termOutbound := "blocked"
+	termTarget = "block"
+	termOutbound = "blocked"
 	if strings.EqualFold(strings.TrimSpace(after.Terminal), "direct") {
 		termTarget = "direct"
 		termOutbound = "direct"
@@ -94,8 +101,16 @@ func (r *gatewayBalancerRegistry) ensureFromChain(primary string, chain config.F
 
 	orderedPrefix := enabledCands[:orderedPrefixLen]
 	pool := enabledCands[orderedPrefixLen:]
-	specKey := fmt.Sprintf("%s|%s|%s|%s|%s",
-		primary, strategy, strings.Join(orderedPrefix, ","), strings.Join(pool, ","), termOutbound)
+	specKey = fmt.Sprintf("%s|%s|%s|%s|%s",
+		normPrimary, strategy, strings.Join(orderedPrefix, ","), strings.Join(pool, ","), termOutbound)
+	return normPrimary, strategy, enabledCands, orderedPrefixLen, termTarget, termOutbound, specKey, true
+}
+
+func (r *gatewayBalancerRegistry) ensureFromChain(primary string, chain config.FallbackChain, proto string) (string, bool) {
+	normPrimary, strategy, enabledCands, orderedPrefixLen, termTarget, termOutbound, specKey, ok := computeBalancerSpecKey(r.userCfg, primary, chain)
+	if !ok {
+		return "", false
+	}
 
 	if idx, ok := r.balancerByKey[specKey]; ok {
 		addProtocolTokens(r.protocols[idx], proto)
@@ -105,12 +120,12 @@ func (r *gatewayBalancerRegistry) ensureFromChain(primary string, chain config.F
 	var baseTag string
 	switch {
 	case len(enabledCands) == 0:
-		baseTag = "balancer-" + sanitizeTagComponent(primary) + "-fallback-" + sanitizeTagComponent(termOutbound)
+		baseTag = "balancer-" + sanitizeTagComponent(normPrimary) + "-fallback-" + sanitizeTagComponent(termOutbound)
 	case len(enabledCands) == 1 && strategy == config.FallbackStrategyOrder && termOutbound == "blocked":
-		baseTag = "balancer-" + sanitizeTagComponent(primary) + "-fallback-" + sanitizeTagComponent(enabledCands[0])
+		baseTag = "balancer-" + sanitizeTagComponent(normPrimary) + "-fallback-" + sanitizeTagComponent(enabledCands[0])
 	default:
 		sum := sha256.Sum256([]byte(specKey))
-		baseTag = "balancer-" + sanitizeTagComponent(primary) + "-fallback-" + sanitizeTagComponent(enabledCands[0]) + "-" + hex.EncodeToString(sum[:3])
+		baseTag = "balancer-" + sanitizeTagComponent(normPrimary) + "-fallback-" + sanitizeTagComponent(enabledCands[0]) + "-" + hex.EncodeToString(sum[:3])
 	}
 
 	tag := baseTag
@@ -134,15 +149,15 @@ func (r *gatewayBalancerRegistry) ensureFromChain(primary string, chain config.F
 
 	r.specs = append(r.specs, GatewayBalancerSpec{
 		BalancerTag:      tag,
-		PrimaryAlias:     primary,
-		PrimaryOutbound:  "outbound-" + primary,
+		PrimaryAlias:     normPrimary,
+		PrimaryOutbound:  "outbound-" + normPrimary,
 		Strategy:         strategy,
 		Candidates:       enabledCands,
 		OrderedPrefixLen: orderedPrefixLen,
 		TerminalTarget:   termTarget,
 		TerminalOutbound: termOutbound,
-		OverrideAlias:    primary,
-		OverrideOutbound: "outbound-" + primary,
+		OverrideAlias:    normPrimary,
+		OverrideOutbound: "outbound-" + normPrimary,
 		FallbackTarget:   fbTarget,
 		FallbackOutbound: fbOutbound,
 	})
@@ -239,6 +254,33 @@ func collectActiveGatewayRouteSpecs(userCfg *config.UserConfig, disableGatewayTu
 // balancers emitted by GenerateXrayJSON for userCfg, in deterministic
 // order with identical balancer tags and fail-closed fallback resolution.
 func GatewayBalancerSpecs(userCfg *config.UserConfig) []GatewayBalancerSpec {
+	reg := buildGatewayBalancerRegistry(userCfg)
+	if reg == nil {
+		return nil
+	}
+	return reg.Specs()
+}
+
+// GatewayBalancerTagLookup returns a function that resolves the deterministic
+// balancer tag assigned by GatewayBalancerSpecs for (primary, chain) in userCfg.
+func GatewayBalancerTagLookup(userCfg *config.UserConfig) func(primary string, chain config.FallbackChain) string {
+	reg := buildGatewayBalancerRegistry(userCfg)
+	if reg == nil {
+		return func(string, config.FallbackChain) string { return "" }
+	}
+	return func(primary string, chain config.FallbackChain) string {
+		_, _, _, _, _, _, specKey, ok := computeBalancerSpecKey(userCfg, primary, chain)
+		if !ok {
+			return ""
+		}
+		if idx, exists := reg.balancerByKey[specKey]; exists {
+			return reg.specs[idx].BalancerTag
+		}
+		return ""
+	}
+}
+
+func buildGatewayBalancerRegistry(userCfg *config.UserConfig) *gatewayBalancerRegistry {
 	if userCfg == nil || userCfg.Role != config.RoleGateway {
 		return nil
 	}
@@ -327,7 +369,7 @@ func GatewayBalancerSpecs(userCfg *config.UserConfig) []GatewayBalancerSpec {
 		}
 	}
 
-	return reg.Specs()
+	return reg
 }
 
 func resolveSelectedDNSAlias(userCfg *config.UserConfig) string {
