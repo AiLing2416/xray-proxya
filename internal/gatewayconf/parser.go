@@ -630,6 +630,16 @@ func parseRule(line string, lineNum int, ast *ConfigAST) error {
 				v = config.NormalizeGatewayTarget(v)
 			} else if kLower == "quic" {
 				v = config.NormalizeRuleQUICPolicy(v)
+			} else if kLower == "fallback" {
+				norm, err := config.NormalizeGatewayFallback(v)
+				if err != nil || norm == "" {
+					if err != nil {
+						return &ParseError{Line: lineNum, Msg: fmt.Sprintf("invalid fallback= option %q: %v", optToken, err)}
+					}
+					return &ParseError{Line: lineNum, Msg: "option \"fallback\" requires a value, e.g. 'fallback=r1,r2' or 'fallback=block'"}
+				}
+				v = norm
+				k = "fallback"
 			}
 			options = append(options, RuleOption{Key: k, Value: v})
 			switch kLower {
@@ -656,6 +666,9 @@ func parseRule(line string, lineNum int, ast *ConfigAST) error {
 			}
 			if strings.EqualFold(optToken, "quic") {
 				return &ParseError{Line: lineNum, Msg: "option \"quic\" requires a value, e.g. 'quic=block' or 'quic=udp'"}
+			}
+			if strings.EqualFold(optToken, "fallback") {
+				return &ParseError{Line: lineNum, Msg: "option \"fallback\" requires a value, e.g. 'fallback=r1,r2' or 'fallback=block'"}
 			}
 			options = append(options, RuleOption{Key: optToken, Value: "true"})
 		}
@@ -895,6 +908,17 @@ func parseDomainRule(line string, lineNum int, ast *ConfigAST) error {
 					options = append(options, RuleOption{Key: k, Value: config.NormalizeRuleQUICPolicy(v)})
 					continue
 				}
+				if k == "fallback" {
+					norm, err := config.NormalizeGatewayFallback(v)
+					if err != nil || norm == "" {
+						if err != nil {
+							return &ParseError{Line: lineNum, Msg: fmt.Sprintf("invalid fallback= option %q: %v", optToken, err)}
+						}
+						return &ParseError{Line: lineNum, Msg: "option \"fallback\" requires a value, e.g. 'fallback=r1,r2' or 'fallback=block'"}
+					}
+					options = append(options, RuleOption{Key: "fallback", Value: norm})
+					continue
+				}
 			}
 			return &ParseError{Line: lineNum, Msg: fmt.Sprintf("unexpected tokens in domain directive target: %q", strings.Join(rightTokens[1:], " "))}
 		}
@@ -941,6 +965,17 @@ func parseDestRule(line string, lineNum int, ast *ConfigAST) error {
 			k := strings.ToLower(strings.TrimSpace(parts[0]))
 			if k == "tcp" || k == "udp" || k == "quic" {
 				options = append(options, RuleOption{Key: k, Value: strings.TrimSpace(parts[1])})
+				continue
+			}
+			if k == "fallback" {
+				norm, err := config.NormalizeGatewayFallback(parts[1])
+				if err != nil || norm == "" {
+					if err != nil {
+						return &ParseError{Line: lineNum, Msg: fmt.Sprintf("invalid fallback= option %q: %v", optToken, err)}
+					}
+					return &ParseError{Line: lineNum, Msg: "option \"fallback\" requires a value, e.g. 'fallback=r1,r2' or 'fallback=block'"}
+				}
+				options = append(options, RuleOption{Key: "fallback", Value: norm})
 				continue
 			}
 		}

@@ -18,6 +18,7 @@ type GatewayDestRule struct {
 	PortStart int    `json:"port_start,omitempty"` // 0 means any port
 	PortEnd   int    `json:"port_end,omitempty"`   // equals PortStart for a single port
 	Target    string `json:"target"`               // "direct", "block", or relay alias
+	Fallback  string `json:"fallback,omitempty"`   // optional explicit fallback policy ([random:|order:]<target1>[,<target2>...])
 }
 
 // Prefix returns the parsed destination prefix (zero value on malformed input).
@@ -216,6 +217,11 @@ func ValidateGatewayDestRule(rule GatewayDestRule) (GatewayDestRule, error) {
 		}
 	}
 	parsed.Target = NormalizeGatewayTarget(target)
+	fbNorm, err := NormalizeGatewayFallback(rule.Fallback)
+	if err != nil {
+		return rule, err
+	}
+	parsed.Fallback = fbNorm
 	return parsed, nil
 }
 

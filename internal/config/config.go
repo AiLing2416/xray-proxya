@@ -603,13 +603,15 @@ type GatewayRule struct {
 	TCPTarget  string `json:"tcp_target,omitempty"`  // optional TCP override ("direct", "block", or relay alias)
 	UDPTarget  string `json:"udp_target,omitempty"`  // optional UDP override ("direct", "block", or relay alias)
 	QUICPolicy string `json:"quic_policy,omitempty"` // optional rule-level QUIC policy ("udp", "tcp", "block", "direct", or relay alias)
+	Fallback   string `json:"fallback,omitempty"`    // optional explicit fallback policy ([random:|order:]<target1>[,<target2>...])
 }
 
 // GatewayDomainRule maps a destination domain pattern (matched via Xray sniffing
 // with routeOnly: true) to a routing target ("direct", "block", or relay alias).
 type GatewayDomainRule struct {
-	Domain string `json:"domain"` // canonical pattern: "example.com" (suffix), "full:a.example.com", "keyword:foo", "regexp:..."
-	Target string `json:"target"` // "direct", "block", or relay alias
+	Domain   string `json:"domain"`             // canonical pattern: "example.com" (suffix), "full:a.example.com", "keyword:foo", "regexp:..."
+	Target   string `json:"target"`             // "direct", "block", or relay alias
+	Fallback string `json:"fallback,omitempty"` // optional explicit fallback policy ([random:|order:]<target1>[,<target2>...])
 }
 
 const (
@@ -654,6 +656,7 @@ type GatewayConfig struct {
 	TUNEnabled           bool                `json:"tun_enabled,omitempty"` // standalone pure TUN adapter (proxya-tun) without nftables rules
 	FailOpen             bool                `json:"fail_open,omitempty"`   // allow traffic fallback if gateway startup/sync fails (default false = fail-closed)
 	RelayAlias           string              `json:"relay_alias"`
+	RelayFallback        string              `json:"relay_fallback,omitempty"`            // global default fallback policy (set relay_fallback ...)
 	TCPRelay             string              `json:"tcp_relay,omitempty"`               // global TCP override (set tcp_relay <target>)
 	UDPRelay             string              `json:"udp_relay,omitempty"`               // global UDP override (set udp_relay <target>)
 	QUICPolicy           string              `json:"quic_policy,omitempty"`             // global QUIC policy on split paths ("udp", "tcp", "block")
@@ -663,10 +666,12 @@ type GatewayConfig struct {
 	LocalTCPRelay           string            `json:"local_tcp_relay,omitempty"`           // dedicated TCP override for local host traffic (local -> ... tcp=<target>)
 	LocalUDPRelay           string            `json:"local_udp_relay,omitempty"`           // dedicated UDP override for local host traffic (local -> ... udp=<target>)
 	LocalQUICPolicy         string            `json:"local_quic_policy,omitempty"`         // dedicated QUIC override for local host traffic (local -> ... quic=<value>)
+	LocalFallback           string            `json:"local_fallback,omitempty"`            // dedicated explicit fallback policy for local host traffic
 	ZoneDefaultRelays       map[string]string `json:"zone_default_relays,omitempty"`       // per-interface default primary target from zone rules
 	ZoneDefaultTCPRelays    map[string]string `json:"zone_default_tcp_relays,omitempty"`   // per-interface TCP override from zone rules
 	ZoneDefaultUDPRelays    map[string]string `json:"zone_default_udp_relays,omitempty"`   // per-interface UDP override from zone rules
 	ZoneDefaultQUICPolicies map[string]string `json:"zone_default_quic_policies,omitempty"` // per-interface QUIC override from zone rules
+	ZoneDefaultFallbacks    map[string]string `json:"zone_default_fallbacks,omitempty"`     // per-interface explicit fallback policy from zone rules
 	LANInterface         string              `json:"lan_interface"`
 	LANInterfaces        []string            `json:"lan_interfaces,omitempty"`
 	WANInterface         string              `json:"wan_interface,omitempty"`
@@ -1353,12 +1358,13 @@ func (g GatewayConfig) EffectiveDefaultProfile() GatewayRouteProfile {
 	return ResolveGatewayRouteProfile(g.RelayAlias, g.TCPRelay, g.UDPRelay)
 }
 
-// HasExplicitLocalProfile reports whether any explicit local routing target, protocol override, or QUIC policy is set.
+// HasExplicitLocalProfile reports whether any explicit local routing target, protocol override, QUIC policy, or fallback is set.
 func (g GatewayConfig) HasExplicitLocalProfile() bool {
 	return strings.TrimSpace(g.LocalRelay) != "" ||
 		strings.TrimSpace(g.LocalTCPRelay) != "" ||
 		strings.TrimSpace(g.LocalUDPRelay) != "" ||
-		strings.TrimSpace(g.LocalQUICPolicy) != ""
+		strings.TrimSpace(g.LocalQUICPolicy) != "" ||
+		strings.TrimSpace(g.LocalFallback) != ""
 }
 
 // EffectiveLocalProfile returns the resolved routing profile for local host traffic.
@@ -1391,6 +1397,9 @@ func (g GatewayConfig) HasExplicitZoneDefault(iface string) bool {
 		return true
 	}
 	if strings.TrimSpace(g.ZoneDefaultQUICPolicies[iface]) != "" {
+		return true
+	}
+	if strings.TrimSpace(g.ZoneDefaultFallbacks[iface]) != "" {
 		return true
 	}
 	return false
@@ -1449,6 +1458,9 @@ func (g GatewayConfig) sortedZoneDefaultInterfaces() []string {
 		ifaceSet[iface] = true
 	}
 	for iface := range g.ZoneDefaultQUICPolicies {
+		ifaceSet[iface] = true
+	}
+	for iface := range g.ZoneDefaultFallbacks {
 		ifaceSet[iface] = true
 	}
 	if len(ifaceSet) == 0 {
@@ -1712,6 +1724,11 @@ func ValidateGatewayRule(rule GatewayRule) (GatewayRule, error) {
 		return rule, err
 	}
 	norm.QUICPolicy = quicNorm
+	fbNorm, err := NormalizeGatewayFallback(rule.Fallback)
+	if err != nil {
+		return rule, err
+	}
+	norm.Fallback = fbNorm
 	return norm, nil
 }
 
@@ -1856,9 +1873,14 @@ func ValidateGatewayDomainRule(rule GatewayDomainRule) (GatewayDomainRule, error
 	} else if strings.EqualFold(target, "block") {
 		target = "block"
 	}
+	fbNorm, err := NormalizeGatewayFallback(rule.Fallback)
+	if err != nil {
+		return rule, err
+	}
 	return GatewayDomainRule{
-		Domain: domain,
-		Target: target,
+		Domain:   domain,
+		Target:   target,
+		Fallback: fbNorm,
 	}, nil
 }
 
@@ -2114,6 +2136,17 @@ func ValidateGatewayRuleTargets(userCfg *UserConfig) error {
 			return fmt.Errorf("gateway default relay %q does not exist or is disabled; update relay or delete/enable the outbound first", relay)
 		}
 	}
+	if strings.TrimSpace(gw.RelayFallback) != "" {
+		fb, err := ParseGatewayFallback(gw.RelayFallback)
+		if err != nil {
+			return fmt.Errorf("gateway relay_fallback: %w", err)
+		}
+		for _, c := range fb.Candidates {
+			if !GatewayRelayActive(userCfg, c) {
+				return fmt.Errorf("gateway relay_fallback candidate %q does not exist or is disabled; update relay_fallback or enable the outbound first", c)
+			}
+		}
+	}
 	if tcpRelay := NormalizeGatewayTarget(gw.TCPRelay); IsRelayAliasTarget(tcpRelay) {
 		if !GatewayRelayActive(userCfg, tcpRelay) {
 			return fmt.Errorf("gateway default tcp_relay %q does not exist or is disabled; update tcp_relay or enable the outbound first", tcpRelay)
@@ -2148,6 +2181,17 @@ func ValidateGatewayRuleTargets(userCfg *UserConfig) error {
 			return fmt.Errorf("gateway local quic relay %q does not exist or is disabled; update local rule or enable the outbound first", localQUIC)
 		}
 	}
+	if strings.TrimSpace(gw.LocalFallback) != "" {
+		fb, err := ParseGatewayFallback(gw.LocalFallback)
+		if err != nil {
+			return fmt.Errorf("gateway local fallback: %w", err)
+		}
+		for _, c := range fb.Candidates {
+			if !GatewayRelayActive(userCfg, c) {
+				return fmt.Errorf("gateway local fallback candidate %q does not exist or is disabled; update local rule or enable the outbound first", c)
+			}
+		}
+	}
 	if gw.LocalEnabled && gw.EffectiveLocalProfile().TCP == "block" {
 		return fmt.Errorf("gateway local rule cannot resolve TCP target to 'block'")
 	}
@@ -2176,6 +2220,17 @@ func ValidateGatewayRuleTargets(userCfg *UserConfig) error {
 				return fmt.Errorf("gateway zone %q quic relay %q does not exist or is disabled; update zone rule or enable the outbound first", iface, zq)
 			}
 		}
+		if rawZF := strings.TrimSpace(gw.ZoneDefaultFallbacks[iface]); rawZF != "" {
+			fb, err := ParseGatewayFallback(rawZF)
+			if err != nil {
+				return fmt.Errorf("gateway zone %q fallback: %w", iface, err)
+			}
+			for _, c := range fb.Candidates {
+				if !GatewayRelayActive(userCfg, c) {
+					return fmt.Errorf("gateway zone %q fallback candidate %q does not exist or is disabled; update zone rule or enable the outbound first", iface, c)
+				}
+			}
+		}
 	}
 	for _, rule := range gw.Rules {
 		for _, target := range []string{rule.Target, rule.TCPTarget, rule.UDPTarget} {
@@ -2196,23 +2251,50 @@ func ValidateGatewayRuleTargets(userCfg *UserConfig) error {
 				return fmt.Errorf("gateway rule (MAC=%q, IP=%q, Interface=%q) quic targets relay %q which does not exist or is disabled; delete or update the rule first", rule.MAC, rule.IP, rule.Interface, rq)
 			}
 		}
+		if strings.TrimSpace(rule.Fallback) != "" {
+			fb, err := ParseGatewayFallback(rule.Fallback)
+			if err != nil {
+				return fmt.Errorf("gateway rule (MAC=%q, IP=%q, Interface=%q) fallback: %w", rule.MAC, rule.IP, rule.Interface, err)
+			}
+			for _, c := range fb.Candidates {
+				if !GatewayRelayActive(userCfg, c) {
+					return fmt.Errorf("gateway rule (MAC=%q, IP=%q, Interface=%q) fallback candidate %q does not exist or is disabled; delete or update the rule first", rule.MAC, rule.IP, rule.Interface, c)
+				}
+			}
+		}
 	}
 	for _, rule := range gw.DomainRules {
 		target := NormalizeGatewayTarget(rule.Target)
-		if !IsRelayAliasTarget(target) {
-			continue
-		}
-		if !GatewayRelayActive(userCfg, target) {
+		if IsRelayAliasTarget(target) && !GatewayRelayActive(userCfg, target) {
 			return fmt.Errorf("gateway domain rule %q targets relay %q which does not exist or is disabled; delete or update the domain rule first", rule.Domain, target)
+		}
+		if strings.TrimSpace(rule.Fallback) != "" {
+			fb, err := ParseGatewayFallback(rule.Fallback)
+			if err != nil {
+				return fmt.Errorf("gateway domain rule %q fallback: %w", rule.Domain, err)
+			}
+			for _, c := range fb.Candidates {
+				if !GatewayRelayActive(userCfg, c) {
+					return fmt.Errorf("gateway domain rule %q fallback candidate %q does not exist or is disabled; delete or update the domain rule first", rule.Domain, c)
+				}
+			}
 		}
 	}
 	for _, rule := range gw.DestRules {
 		target := NormalizeGatewayTarget(rule.Target)
-		if !IsRelayAliasTarget(target) {
-			continue
-		}
-		if !GatewayRelayActive(userCfg, target) {
+		if IsRelayAliasTarget(target) && !GatewayRelayActive(userCfg, target) {
 			return fmt.Errorf("gateway dest rule %q targets relay %q which does not exist or is disabled; delete or update the dest rule first", rule.Spec(), target)
+		}
+		if strings.TrimSpace(rule.Fallback) != "" {
+			fb, err := ParseGatewayFallback(rule.Fallback)
+			if err != nil {
+				return fmt.Errorf("gateway dest rule %q fallback: %w", rule.Spec(), err)
+			}
+			for _, c := range fb.Candidates {
+				if !GatewayRelayActive(userCfg, c) {
+					return fmt.Errorf("gateway dest rule %q fallback candidate %q does not exist or is disabled; delete or update the dest rule first", rule.Spec(), c)
+				}
+			}
 		}
 	}
 	return nil
@@ -3867,6 +3949,12 @@ func defaultGatewayConfLoader(staging bool, userCfg *UserConfig) (*GatewayConfig
 				}
 			case "relay", "relay_alias":
 				gw.RelayAlias = NormalizeGatewayTarget(v)
+			case "relay_fallback":
+				if norm, err := NormalizeGatewayFallback(v); err == nil {
+					gw.RelayFallback = norm
+				} else {
+					gw.RelayFallback = strings.TrimSpace(v)
+				}
 			case "tcp_relay", "tcp_relay_alias":
 				gw.TCPRelay = NormalizeGatewayTarget(v)
 			case "udp_relay", "udp_relay_alias":

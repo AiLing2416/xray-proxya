@@ -253,6 +253,17 @@ func DiffUserConfig(active, staging *UserConfig) []string {
 		}
 		gwDiffs = append(gwDiffs, fmt.Sprintf("  ~ Relay: %s -> %s", actR, stgR))
 	}
+	if active.Gateway.RelayFallback != staging.Gateway.RelayFallback {
+		actRF := active.Gateway.RelayFallback
+		if actRF == "" {
+			actRF = "(default)"
+		}
+		stgRF := staging.Gateway.RelayFallback
+		if stgRF == "" {
+			stgRF = "(default)"
+		}
+		gwDiffs = append(gwDiffs, fmt.Sprintf("  ~ Relay Fallback: %s -> %s", actRF, stgRF))
+	}
 	if active.Gateway.TCPRelay != staging.Gateway.TCPRelay {
 		actT := active.Gateway.TCPRelay
 		if actT == "" {
@@ -290,9 +301,10 @@ func DiffUserConfig(active, staging *UserConfig) []string {
 	if active.Gateway.LocalRelay != staging.Gateway.LocalRelay ||
 		active.Gateway.LocalTCPRelay != staging.Gateway.LocalTCPRelay ||
 		active.Gateway.LocalUDPRelay != staging.Gateway.LocalUDPRelay ||
-		active.Gateway.LocalQUICPolicy != staging.Gateway.LocalQUICPolicy {
-		actL := formatTargetSpec(active.Gateway.LocalRelay, active.Gateway.LocalTCPRelay, active.Gateway.LocalUDPRelay, active.Gateway.LocalQUICPolicy, "(default)")
-		stgL := formatTargetSpec(staging.Gateway.LocalRelay, staging.Gateway.LocalTCPRelay, staging.Gateway.LocalUDPRelay, staging.Gateway.LocalQUICPolicy, "(default)")
+		active.Gateway.LocalQUICPolicy != staging.Gateway.LocalQUICPolicy ||
+		active.Gateway.LocalFallback != staging.Gateway.LocalFallback {
+		actL := formatTargetSpecWithFallback(active.Gateway.LocalRelay, active.Gateway.LocalTCPRelay, active.Gateway.LocalUDPRelay, active.Gateway.LocalQUICPolicy, active.Gateway.LocalFallback, "(default)")
+		stgL := formatTargetSpecWithFallback(staging.Gateway.LocalRelay, staging.Gateway.LocalTCPRelay, staging.Gateway.LocalUDPRelay, staging.Gateway.LocalQUICPolicy, staging.Gateway.LocalFallback, "(default)")
 		gwDiffs = append(gwDiffs, fmt.Sprintf("  ~ Local Target: %s -> %s", actL, stgL))
 	}
 	if active.Gateway.LANEnabled != staging.Gateway.LANEnabled {
@@ -301,7 +313,8 @@ func DiffUserConfig(active, staging *UserConfig) []string {
 	if !reflect.DeepEqual(active.Gateway.ZoneDefaultRelays, staging.Gateway.ZoneDefaultRelays) ||
 		!reflect.DeepEqual(active.Gateway.ZoneDefaultTCPRelays, staging.Gateway.ZoneDefaultTCPRelays) ||
 		!reflect.DeepEqual(active.Gateway.ZoneDefaultUDPRelays, staging.Gateway.ZoneDefaultUDPRelays) ||
-		!reflect.DeepEqual(active.Gateway.ZoneDefaultQUICPolicies, staging.Gateway.ZoneDefaultQUICPolicies) {
+		!reflect.DeepEqual(active.Gateway.ZoneDefaultQUICPolicies, staging.Gateway.ZoneDefaultQUICPolicies) ||
+		!reflect.DeepEqual(active.Gateway.ZoneDefaultFallbacks, staging.Gateway.ZoneDefaultFallbacks) {
 		ifaceSet := make(map[string]bool)
 		for _, iface := range active.Gateway.sortedZoneDefaultInterfaces() {
 			ifaceSet[iface] = true
@@ -315,8 +328,8 @@ func DiffUserConfig(active, staging *UserConfig) []string {
 		}
 		sort.Strings(ifaces)
 		for _, iface := range ifaces {
-			actZ := formatTargetSpec(active.Gateway.ZoneDefaultRelays[iface], active.Gateway.ZoneDefaultTCPRelays[iface], active.Gateway.ZoneDefaultUDPRelays[iface], active.Gateway.ZoneDefaultQUICPolicies[iface], "(default)")
-			stgZ := formatTargetSpec(staging.Gateway.ZoneDefaultRelays[iface], staging.Gateway.ZoneDefaultTCPRelays[iface], staging.Gateway.ZoneDefaultUDPRelays[iface], staging.Gateway.ZoneDefaultQUICPolicies[iface], "(default)")
+			actZ := formatTargetSpecWithFallback(active.Gateway.ZoneDefaultRelays[iface], active.Gateway.ZoneDefaultTCPRelays[iface], active.Gateway.ZoneDefaultUDPRelays[iface], active.Gateway.ZoneDefaultQUICPolicies[iface], active.Gateway.ZoneDefaultFallbacks[iface], "(default)")
+			stgZ := formatTargetSpecWithFallback(staging.Gateway.ZoneDefaultRelays[iface], staging.Gateway.ZoneDefaultTCPRelays[iface], staging.Gateway.ZoneDefaultUDPRelays[iface], staging.Gateway.ZoneDefaultQUICPolicies[iface], staging.Gateway.ZoneDefaultFallbacks[iface], "(default)")
 			if actZ != stgZ {
 				gwDiffs = append(gwDiffs, fmt.Sprintf("  ~ Zone %s Target: %s -> %s", iface, actZ, stgZ))
 			}
@@ -638,11 +651,16 @@ func formatRuleSelector(r GatewayRule) string {
 }
 
 func formatTargetSpec(primary, tcpTarget, udpTarget, quicPolicy, emptyDefault string) string {
+	return formatTargetSpecWithFallback(primary, tcpTarget, udpTarget, quicPolicy, "", emptyDefault)
+}
+
+func formatTargetSpecWithFallback(primary, tcpTarget, udpTarget, quicPolicy, fallback, emptyDefault string) string {
 	p := strings.TrimSpace(primary)
 	t := strings.TrimSpace(tcpTarget)
 	u := strings.TrimSpace(udpTarget)
 	q := strings.TrimSpace(quicPolicy)
-	if p == "" && t == "" && u == "" && q == "" {
+	fb := strings.TrimSpace(fallback)
+	if p == "" && t == "" && u == "" && q == "" && fb == "" {
 		return emptyDefault
 	}
 	if p == "" {
@@ -659,11 +677,14 @@ func formatTargetSpec(primary, tcpTarget, udpTarget, quicPolicy, emptyDefault st
 	if q != "" {
 		parts = append(parts, "quic="+q)
 	}
+	if fb != "" {
+		parts = append(parts, "fallback="+fb)
+	}
 	return strings.Join(parts, " ")
 }
 
 func formatGatewayRuleTarget(r GatewayRule) string {
-	return formatTargetSpec(r.Target, r.TCPTarget, r.UDPTarget, r.QUICPolicy, "direct")
+	return formatTargetSpecWithFallback(r.Target, r.TCPTarget, r.UDPTarget, r.QUICPolicy, r.Fallback, "direct")
 }
 
 func formatGatewayRuleDesc(r GatewayRule) string {
@@ -675,6 +696,9 @@ func formatGatewayDomainRuleDesc(r GatewayDomainRule) string {
 	if target == "" {
 		target = "direct"
 	}
+	if fb := strings.TrimSpace(r.Fallback); fb != "" {
+		return fmt.Sprintf("%s -> %s fallback=%s", r.Domain, target, fb)
+	}
 	return fmt.Sprintf("%s -> %s", r.Domain, target)
 }
 
@@ -682,6 +706,9 @@ func formatGatewayDestRuleDesc(r GatewayDestRule) string {
 	target := r.Target
 	if target == "" {
 		target = "direct"
+	}
+	if fb := strings.TrimSpace(r.Fallback); fb != "" {
+		return fmt.Sprintf("%s -> %s fallback=%s", r.Spec(), target, fb)
 	}
 	return fmt.Sprintf("%s -> %s", r.Spec(), target)
 }

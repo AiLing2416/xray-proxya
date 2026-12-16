@@ -394,6 +394,25 @@ func Compile(ast *ConfigAST, opts ...CompileOption) (*config.GatewayConfig, erro
 				setRelayExplicit = true
 			}
 			gwConfig.RelayAlias = vNorm
+		case "relay_fallback":
+			vTrim := strings.TrimSpace(v)
+			if len(vTrim) >= 2 && ((vTrim[0] == '"' && vTrim[len(vTrim)-1] == '"') || (vTrim[0] == '\'' && vTrim[len(vTrim)-1] == '\'')) {
+				vTrim = strings.TrimSpace(vTrim[1 : len(vTrim)-1])
+			}
+			if vTrim == "" || strings.EqualFold(vTrim, "off") || strings.EqualFold(vTrim, "none") || strings.EqualFold(vTrim, "disabled") {
+				gwConfig.RelayFallback = ""
+			} else {
+				fb, err := config.ParseGatewayFallback(vTrim)
+				if err != nil {
+					return nil, &CompileError{Line: s.Line, Msg: fmt.Sprintf("invalid relay_fallback %q: %v", v, err)}
+				}
+				for _, c := range fb.Candidates {
+					if err := validateTarget(c, s.Line); err != nil {
+						return nil, err
+					}
+				}
+				gwConfig.RelayFallback = fb.String()
+			}
 		case "tcp_relay", "tcp_relay_alias":
 			vNorm := config.NormalizeGatewayTarget(v)
 			if err := validateTarget(vNorm, s.Line); err != nil {
@@ -505,61 +524,77 @@ func Compile(ast *ConfigAST, opts ...CompileOption) (*config.GatewayConfig, erro
 		return nil
 	}
 
-	extractRuleOverrides := func(r RuleAST) (string, string, string, error) {
-		var tcpTarget, udpTarget, quicPolicy string
-		seenTCP, seenUDP, seenQUIC := false, false, false
+	extractRuleOverrides := func(r RuleAST) (string, string, string, string, error) {
+		var tcpTarget, udpTarget, quicPolicy, fallback string
+		seenTCP, seenUDP, seenQUIC, seenFallback := false, false, false, false
 		for _, opt := range r.Options {
 			k := strings.ToLower(strings.TrimSpace(opt.Key))
 			switch k {
 			case "tcp":
 				if seenTCP {
-					return "", "", "", &CompileError{Line: r.Line, Msg: "duplicate tcp= option on rule"}
+					return "", "", "", "", &CompileError{Line: r.Line, Msg: "duplicate tcp= option on rule"}
 				}
 				seenTCP = true
 				val := config.NormalizeGatewayTarget(opt.Value)
 				if val == "" {
-					return "", "", "", &CompileError{Line: r.Line, Msg: "tcp= option cannot be empty"}
+					return "", "", "", "", &CompileError{Line: r.Line, Msg: "tcp= option cannot be empty"}
 				}
 				if err := validateTarget(val, r.Line); err != nil {
-					return "", "", "", err
+					return "", "", "", "", err
 				}
 				tcpTarget = val
 			case "udp":
 				if seenUDP {
-					return "", "", "", &CompileError{Line: r.Line, Msg: "duplicate udp= option on rule"}
+					return "", "", "", "", &CompileError{Line: r.Line, Msg: "duplicate udp= option on rule"}
 				}
 				seenUDP = true
 				val := config.NormalizeGatewayTarget(opt.Value)
 				if val == "" {
-					return "", "", "", &CompileError{Line: r.Line, Msg: "udp= option cannot be empty"}
+					return "", "", "", "", &CompileError{Line: r.Line, Msg: "udp= option cannot be empty"}
 				}
 				if err := validateTarget(val, r.Line); err != nil {
-					return "", "", "", err
+					return "", "", "", "", err
 				}
 				udpTarget = val
 			case "quic":
 				if seenQUIC {
-					return "", "", "", &CompileError{Line: r.Line, Msg: "duplicate quic= option on rule"}
+					return "", "", "", "", &CompileError{Line: r.Line, Msg: "duplicate quic= option on rule"}
 				}
 				seenQUIC = true
 				val := config.NormalizeRuleQUICPolicy(opt.Value)
 				if err := validateQUICOption(val, r.Line); err != nil {
-					return "", "", "", err
+					return "", "", "", "", err
 				}
 				quicPolicy = val
+			case "fallback":
+				if seenFallback {
+					return "", "", "", "", &CompileError{Line: r.Line, Msg: "duplicate fallback= option on rule"}
+				}
+				seenFallback = true
+				fb, err := config.ParseGatewayFallback(opt.Value)
+				if err != nil {
+					return "", "", "", "", &CompileError{Line: r.Line, Msg: fmt.Sprintf("invalid fallback= option %q: %v", opt.Value, err)}
+				}
+				for _, c := range fb.Candidates {
+					if err := validateTarget(c, r.Line); err != nil {
+						return "", "", "", "", err
+					}
+				}
+				fallback = fb.String()
 			}
 		}
-		return tcpTarget, udpTarget, quicPolicy, nil
+		return tcpTarget, udpTarget, quicPolicy, fallback, nil
 	}
 
 	type parsedRuleOverrides struct {
-		tcp  string
-		udp  string
-		quic string
+		tcp      string
+		udp      string
+		quic     string
+		fallback string
 	}
 	ruleOverrides := make([]parsedRuleOverrides, len(ast.Rules))
 
-	// Pass 1: Validate targets/isolate/tcp/udp/quic options, resolve local rule, zone defaults, and RelayAlias.
+	// Pass 1: Validate targets/isolate/tcp/udp/quic/fallback options, resolve local rule, zone defaults, and RelayAlias.
 	hasProxyZone := false
 	lanZoneDirect := false
 	for idx, r := range ast.Rules {
@@ -567,11 +602,11 @@ func Compile(ast *ConfigAST, opts ...CompileOption) (*config.GatewayConfig, erro
 		if err := validateTarget(rTarget, r.Line); err != nil {
 			return nil, err
 		}
-		rTCP, rUDP, rQUIC, err := extractRuleOverrides(r)
+		rTCP, rUDP, rQUIC, rFallback, err := extractRuleOverrides(r)
 		if err != nil {
 			return nil, err
 		}
-		ruleOverrides[idx] = parsedRuleOverrides{tcp: rTCP, udp: rUDP, quic: rQUIC}
+		ruleOverrides[idx] = parsedRuleOverrides{tcp: rTCP, udp: rUDP, quic: rQUIC, fallback: rFallback}
 
 		isIsolate := false
 		if isoVal, ok := r.Option("isolate"); ok {
@@ -620,12 +655,14 @@ func Compile(ast *ConfigAST, opts ...CompileOption) (*config.GatewayConfig, erro
 				gwConfig.LocalTCPRelay = ""
 				gwConfig.LocalUDPRelay = ""
 				gwConfig.LocalQUICPolicy = ""
+				gwConfig.LocalFallback = ""
 			} else {
 				gwConfig.LocalEnabled = true
 				gwConfig.LocalRelay = rTarget
 				gwConfig.LocalTCPRelay = rTCP
 				gwConfig.LocalUDPRelay = rUDP
 				gwConfig.LocalQUICPolicy = rQUIC
+				gwConfig.LocalFallback = rFallback
 			}
 		case SubjectZone:
 			zoneName := strings.ToLower(r.SubjectValue)
@@ -671,8 +708,16 @@ func Compile(ast *ConfigAST, opts ...CompileOption) (*config.GatewayConfig, erro
 					} else {
 						delete(gwConfig.ZoneDefaultQUICPolicies, iface)
 					}
+					if rFallback != "" {
+						if gwConfig.ZoneDefaultFallbacks == nil {
+							gwConfig.ZoneDefaultFallbacks = make(map[string]string)
+						}
+						gwConfig.ZoneDefaultFallbacks[iface] = rFallback
+					} else {
+						delete(gwConfig.ZoneDefaultFallbacks, iface)
+					}
 				}
-				if zoneName == "lan" && !setRelayExplicit && gwConfig.RelayAlias == "" && gwConfig.TCPRelay == "" && gwConfig.UDPRelay == "" && rTCP == "" && rUDP == "" && rQUIC == "" && config.IsRelayAliasTarget(rTarget) {
+				if zoneName == "lan" && !setRelayExplicit && gwConfig.RelayAlias == "" && gwConfig.TCPRelay == "" && gwConfig.UDPRelay == "" && rTCP == "" && rUDP == "" && rQUIC == "" && rFallback == "" && config.IsRelayAliasTarget(rTarget) {
 					gwConfig.RelayAlias = rTarget
 				}
 			} else if zoneName == "lan" && zp.IsPureDirect() {
@@ -682,6 +727,7 @@ func Compile(ast *ConfigAST, opts ...CompileOption) (*config.GatewayConfig, erro
 					delete(gwConfig.ZoneDefaultTCPRelays, iface)
 					delete(gwConfig.ZoneDefaultUDPRelays, iface)
 					delete(gwConfig.ZoneDefaultQUICPolicies, iface)
+					delete(gwConfig.ZoneDefaultFallbacks, iface)
 				}
 			} else {
 				for _, iface := range z.Interfaces {
@@ -689,6 +735,7 @@ func Compile(ast *ConfigAST, opts ...CompileOption) (*config.GatewayConfig, erro
 					delete(gwConfig.ZoneDefaultTCPRelays, iface)
 					delete(gwConfig.ZoneDefaultUDPRelays, iface)
 					delete(gwConfig.ZoneDefaultQUICPolicies, iface)
+					delete(gwConfig.ZoneDefaultFallbacks, iface)
 				}
 			}
 		}
@@ -704,6 +751,9 @@ func Compile(ast *ConfigAST, opts ...CompileOption) (*config.GatewayConfig, erro
 	}
 	if len(gwConfig.ZoneDefaultQUICPolicies) == 0 {
 		gwConfig.ZoneDefaultQUICPolicies = nil
+	}
+	if len(gwConfig.ZoneDefaultFallbacks) == 0 {
+		gwConfig.ZoneDefaultFallbacks = nil
 	}
 	if lanZoneDirect && !hasProxyZone && lanExplicit == nil {
 		gwConfig.LANEnabled = false
@@ -728,6 +778,7 @@ func Compile(ast *ConfigAST, opts ...CompileOption) (*config.GatewayConfig, erro
 		rTCP := ruleOverrides[idx].tcp
 		rUDP := ruleOverrides[idx].udp
 		rQUIC := ruleOverrides[idx].quic
+		rFallback := ruleOverrides[idx].fallback
 		switch r.Kind {
 		case SubjectRule:
 			if err := addRule(config.GatewayRule{
@@ -738,6 +789,7 @@ func Compile(ast *ConfigAST, opts ...CompileOption) (*config.GatewayConfig, erro
 				TCPTarget:  rTCP,
 				UDPTarget:  rUDP,
 				QUICPolicy: rQUIC,
+				Fallback:   rFallback,
 			}, r.Line, true); err != nil {
 				return nil, err
 			}
@@ -750,7 +802,7 @@ func Compile(ast *ConfigAST, opts ...CompileOption) (*config.GatewayConfig, erro
 			z := zoneMap[zoneName]
 			zp := config.ResolveGatewayRouteProfileWithQUIC(rTarget, rTCP, rUDP, rQUIC)
 			isLanPureDirect := zoneName == "lan" && zp.IsPureDirect()
-			if zp.IsPureDirect() || zp.IsPureBlock() || defaultProfile.IsEmpty() || zp != defaultProfile {
+			if zp.IsPureDirect() || zp.IsPureBlock() || defaultProfile.IsEmpty() || zp != defaultProfile || rFallback != "" {
 				for _, iface := range z.Interfaces {
 					if err := addRule(config.GatewayRule{
 						Interface:  iface,
@@ -758,6 +810,7 @@ func Compile(ast *ConfigAST, opts ...CompileOption) (*config.GatewayConfig, erro
 						TCPTarget:  rTCP,
 						UDPTarget:  rUDP,
 						QUICPolicy: rQUIC,
+						Fallback:   rFallback,
 					}, r.Line, !isLanPureDirect); err != nil {
 						return nil, err
 					}
@@ -774,17 +827,17 @@ func Compile(ast *ConfigAST, opts ...CompileOption) (*config.GatewayConfig, erro
 				ruleIface, _ = r.Option("iface")
 			}
 			if ruleIface != "" {
-				if err := addRule(config.GatewayRule{MAC: d.MAC, Interface: ruleIface, Target: rTarget, TCPTarget: rTCP, UDPTarget: rUDP, QUICPolicy: rQUIC}, r.Line, true); err != nil {
+				if err := addRule(config.GatewayRule{MAC: d.MAC, Interface: ruleIface, Target: rTarget, TCPTarget: rTCP, UDPTarget: rUDP, QUICPolicy: rQUIC, Fallback: rFallback}, r.Line, true); err != nil {
 					return nil, err
 				}
 			} else if d.Zone != "" && zoneMap[strings.ToLower(d.Zone)] != nil && len(zoneMap[strings.ToLower(d.Zone)].Interfaces) > 0 {
 				for _, iface := range zoneMap[strings.ToLower(d.Zone)].Interfaces {
-					if err := addRule(config.GatewayRule{MAC: d.MAC, Interface: iface, Target: rTarget, TCPTarget: rTCP, UDPTarget: rUDP, QUICPolicy: rQUIC}, r.Line, true); err != nil {
+					if err := addRule(config.GatewayRule{MAC: d.MAC, Interface: iface, Target: rTarget, TCPTarget: rTCP, UDPTarget: rUDP, QUICPolicy: rQUIC, Fallback: rFallback}, r.Line, true); err != nil {
 						return nil, err
 					}
 				}
 			} else {
-				if err := addRule(config.GatewayRule{MAC: d.MAC, Interface: "", Target: rTarget, TCPTarget: rTCP, UDPTarget: rUDP, QUICPolicy: rQUIC}, r.Line, true); err != nil {
+				if err := addRule(config.GatewayRule{MAC: d.MAC, Interface: "", Target: rTarget, TCPTarget: rTCP, UDPTarget: rUDP, QUICPolicy: rQUIC, Fallback: rFallback}, r.Line, true); err != nil {
 					return nil, err
 				}
 			}
@@ -805,17 +858,17 @@ func Compile(ast *ConfigAST, opts ...CompileOption) (*config.GatewayConfig, erro
 				}
 				seenMACs[d.MAC] = true
 				if ruleIface != "" {
-					if err := addRule(config.GatewayRule{MAC: d.MAC, Interface: ruleIface, Target: rTarget, TCPTarget: rTCP, UDPTarget: rUDP, QUICPolicy: rQUIC}, r.Line, true); err != nil {
+					if err := addRule(config.GatewayRule{MAC: d.MAC, Interface: ruleIface, Target: rTarget, TCPTarget: rTCP, UDPTarget: rUDP, QUICPolicy: rQUIC, Fallback: rFallback}, r.Line, true); err != nil {
 						return nil, err
 					}
 				} else if d.Zone != "" && zoneMap[strings.ToLower(d.Zone)] != nil && len(zoneMap[strings.ToLower(d.Zone)].Interfaces) > 0 {
 					for _, iface := range zoneMap[strings.ToLower(d.Zone)].Interfaces {
-						if err := addRule(config.GatewayRule{MAC: d.MAC, Interface: iface, Target: rTarget, TCPTarget: rTCP, UDPTarget: rUDP, QUICPolicy: rQUIC}, r.Line, true); err != nil {
+						if err := addRule(config.GatewayRule{MAC: d.MAC, Interface: iface, Target: rTarget, TCPTarget: rTCP, UDPTarget: rUDP, QUICPolicy: rQUIC, Fallback: rFallback}, r.Line, true); err != nil {
 							return nil, err
 						}
 					}
 				} else {
-					if err := addRule(config.GatewayRule{MAC: d.MAC, Interface: "", Target: rTarget, TCPTarget: rTCP, UDPTarget: rUDP, QUICPolicy: rQUIC}, r.Line, true); err != nil {
+					if err := addRule(config.GatewayRule{MAC: d.MAC, Interface: "", Target: rTarget, TCPTarget: rTCP, UDPTarget: rUDP, QUICPolicy: rQUIC, Fallback: rFallback}, r.Line, true); err != nil {
 						return nil, err
 					}
 				}
@@ -826,13 +879,13 @@ func Compile(ast *ConfigAST, opts ...CompileOption) (*config.GatewayConfig, erro
 			if ruleIface == "" {
 				ruleIface, _ = r.Option("iface")
 			}
-			if err := addRule(config.GatewayRule{MAC: r.SubjectValue, Interface: ruleIface, Target: rTarget, TCPTarget: rTCP, UDPTarget: rUDP, QUICPolicy: rQUIC}, r.Line, true); err != nil {
+			if err := addRule(config.GatewayRule{MAC: r.SubjectValue, Interface: ruleIface, Target: rTarget, TCPTarget: rTCP, UDPTarget: rUDP, QUICPolicy: rQUIC, Fallback: rFallback}, r.Line, true); err != nil {
 				return nil, err
 			}
 
 		case SubjectInterface:
 			macVal, _ := r.Option("mac")
-			if err := addRule(config.GatewayRule{Interface: r.SubjectValue, MAC: macVal, Target: rTarget, TCPTarget: rTCP, UDPTarget: rUDP, QUICPolicy: rQUIC}, r.Line, true); err != nil {
+			if err := addRule(config.GatewayRule{Interface: r.SubjectValue, MAC: macVal, Target: rTarget, TCPTarget: rTCP, UDPTarget: rUDP, QUICPolicy: rQUIC, Fallback: rFallback}, r.Line, true); err != nil {
 				return nil, err
 			}
 
@@ -853,17 +906,17 @@ func Compile(ast *ConfigAST, opts ...CompileOption) (*config.GatewayConfig, erro
 					ruleIface, _ = r.Option("iface")
 				}
 				if ruleIface != "" {
-					if err := addRule(config.GatewayRule{MAC: matchedDev.MAC, IP: ipStr, Interface: ruleIface, Target: rTarget, TCPTarget: rTCP, UDPTarget: rUDP, QUICPolicy: rQUIC}, r.Line, true); err != nil {
+					if err := addRule(config.GatewayRule{MAC: matchedDev.MAC, IP: ipStr, Interface: ruleIface, Target: rTarget, TCPTarget: rTCP, UDPTarget: rUDP, QUICPolicy: rQUIC, Fallback: rFallback}, r.Line, true); err != nil {
 						return nil, err
 					}
 				} else if matchedDev.Zone != "" && zoneMap[strings.ToLower(matchedDev.Zone)] != nil && len(zoneMap[strings.ToLower(matchedDev.Zone)].Interfaces) > 0 {
 					for _, iface := range zoneMap[strings.ToLower(matchedDev.Zone)].Interfaces {
-						if err := addRule(config.GatewayRule{MAC: matchedDev.MAC, IP: ipStr, Interface: iface, Target: rTarget, TCPTarget: rTCP, UDPTarget: rUDP, QUICPolicy: rQUIC}, r.Line, true); err != nil {
+						if err := addRule(config.GatewayRule{MAC: matchedDev.MAC, IP: ipStr, Interface: iface, Target: rTarget, TCPTarget: rTCP, UDPTarget: rUDP, QUICPolicy: rQUIC, Fallback: rFallback}, r.Line, true); err != nil {
 							return nil, err
 						}
 					}
 				} else {
-					if err := addRule(config.GatewayRule{MAC: matchedDev.MAC, IP: ipStr, Interface: "", Target: rTarget, TCPTarget: rTCP, UDPTarget: rUDP, QUICPolicy: rQUIC}, r.Line, true); err != nil {
+					if err := addRule(config.GatewayRule{MAC: matchedDev.MAC, IP: ipStr, Interface: "", Target: rTarget, TCPTarget: rTCP, UDPTarget: rUDP, QUICPolicy: rQUIC, Fallback: rFallback}, r.Line, true); err != nil {
 						return nil, err
 					}
 				}
@@ -891,7 +944,7 @@ func Compile(ast *ConfigAST, opts ...CompileOption) (*config.GatewayConfig, erro
 				}
 				if matchedZone != nil && len(matchedZone.Interfaces) > 0 {
 					for _, iface := range matchedZone.Interfaces {
-						if err := addRule(config.GatewayRule{IP: ipStr, Interface: iface, Target: rTarget, TCPTarget: rTCP, UDPTarget: rUDP, QUICPolicy: rQUIC}, r.Line, true); err != nil {
+						if err := addRule(config.GatewayRule{IP: ipStr, Interface: iface, Target: rTarget, TCPTarget: rTCP, UDPTarget: rUDP, QUICPolicy: rQUIC, Fallback: rFallback}, r.Line, true); err != nil {
 							return nil, err
 						}
 					}
@@ -900,7 +953,7 @@ func Compile(ast *ConfigAST, opts ...CompileOption) (*config.GatewayConfig, erro
 			}
 
 			// 3. Native L3 IP or CIDR rule (not bound to any device MAC)
-			if err := addRule(config.GatewayRule{IP: ipStr, Interface: ruleIface, Target: rTarget, TCPTarget: rTCP, UDPTarget: rUDP, QUICPolicy: rQUIC}, r.Line, true); err != nil {
+			if err := addRule(config.GatewayRule{IP: ipStr, Interface: ruleIface, Target: rTarget, TCPTarget: rTCP, UDPTarget: rUDP, QUICPolicy: rQUIC, Fallback: rFallback}, r.Line, true); err != nil {
 				return nil, err
 			}
 			continue
@@ -998,17 +1051,38 @@ func Compile(ast *ConfigAST, opts ...CompileOption) (*config.GatewayConfig, erro
 		domainRules := make([]config.GatewayDomainRule, 0, len(ast.DomainRules))
 		seenDomains := make(map[string]int, len(ast.DomainRules))
 		for _, dr := range ast.DomainRules {
-			if len(dr.Options) > 0 {
-				for _, opt := range dr.Options {
-					if strings.EqualFold(opt.Key, "quic") {
-						return nil, &CompileError{Line: dr.Line, Msg: "quic= option is not supported on domain rules"}
+			var drFallback string
+			seenFallback := false
+			for _, opt := range dr.Options {
+				k := strings.ToLower(strings.TrimSpace(opt.Key))
+				switch k {
+				case "quic":
+					return nil, &CompileError{Line: dr.Line, Msg: "quic= option is not supported on domain rules"}
+				case "tcp", "udp":
+					return nil, &CompileError{Line: dr.Line, Msg: "tcp=/udp= protocol overrides are not supported on domain rules"}
+				case "fallback":
+					if seenFallback {
+						return nil, &CompileError{Line: dr.Line, Msg: "duplicate fallback= option on domain rule"}
 					}
+					seenFallback = true
+					fb, err := config.ParseGatewayFallback(opt.Value)
+					if err != nil {
+						return nil, &CompileError{Line: dr.Line, Msg: fmt.Sprintf("invalid fallback= option %q: %v", opt.Value, err)}
+					}
+					for _, c := range fb.Candidates {
+						if err := validateTarget(c, dr.Line); err != nil {
+							return nil, err
+						}
+					}
+					drFallback = fb.String()
+				default:
+					return nil, &CompileError{Line: dr.Line, Msg: fmt.Sprintf("unsupported option %q on domain rule", opt.Key)}
 				}
-				return nil, &CompileError{Line: dr.Line, Msg: "tcp=/udp= protocol overrides are not supported on domain rules"}
 			}
 			norm, err := config.ValidateGatewayDomainRule(config.GatewayDomainRule{
-				Domain: dr.Domain,
-				Target: dr.Target,
+				Domain:   dr.Domain,
+				Target:   dr.Target,
+				Fallback: drFallback,
 			})
 			if err != nil {
 				return nil, &CompileError{Line: dr.Line, Msg: err.Error()}
@@ -1033,12 +1107,38 @@ func Compile(ast *ConfigAST, opts ...CompileOption) (*config.GatewayConfig, erro
 		destRules := make([]config.GatewayDestRule, 0, len(ast.DestRules))
 		seenDest := make(map[string]int, len(ast.DestRules))
 		for _, dr := range ast.DestRules {
-			if len(dr.Options) > 0 {
-				return nil, &CompileError{Line: dr.Line, Msg: "tcp=/udp=/quic= options are not supported on dest rules; put the protocol in the spec (e.g. 'dest udp:203.0.113.5:51820 -> relay')"}
+			var drFallback string
+			seenFallback := false
+			for _, opt := range dr.Options {
+				k := strings.ToLower(strings.TrimSpace(opt.Key))
+				switch k {
+				case "tcp", "udp", "quic":
+					return nil, &CompileError{Line: dr.Line, Msg: "tcp=/udp=/quic= options are not supported on dest rules; put the protocol in the spec (e.g. 'dest udp:203.0.113.5:51820 -> relay')"}
+				case "fallback":
+					if seenFallback {
+						return nil, &CompileError{Line: dr.Line, Msg: "duplicate fallback= option on dest rule"}
+					}
+					seenFallback = true
+					fb, err := config.ParseGatewayFallback(opt.Value)
+					if err != nil {
+						return nil, &CompileError{Line: dr.Line, Msg: fmt.Sprintf("invalid fallback= option %q: %v", opt.Value, err)}
+					}
+					for _, c := range fb.Candidates {
+						if err := validateTarget(c, dr.Line); err != nil {
+							return nil, err
+						}
+					}
+					drFallback = fb.String()
+				default:
+					return nil, &CompileError{Line: dr.Line, Msg: fmt.Sprintf("unsupported option %q on dest rule", opt.Key)}
+				}
 			}
 			norm, err := config.NewGatewayDestRule(dr.Spec, dr.Target)
 			if err != nil {
 				return nil, &CompileError{Line: dr.Line, Msg: err.Error()}
+			}
+			if drFallback != "" {
+				norm.Fallback = drFallback
 			}
 			if err := validateTarget(norm.Target, dr.Line); err != nil {
 				return nil, err

@@ -361,7 +361,7 @@ func canonicalDomainKey(raw string) string {
 // Existing lines matching the same canonical domain pattern are updated in place (and any
 // extra duplicate lines for the same canonical domain are stripped); otherwise the rule is appended.
 func UpdateDomainRule(content string, rule config.GatewayDomainRule) string {
-	if strings.ContainsAny(rule.Domain, "\r\n") || strings.ContainsAny(rule.Target, "\r\n") {
+	if strings.ContainsAny(rule.Domain, "\r\n") || strings.ContainsAny(rule.Target, "\r\n") || strings.ContainsAny(rule.Fallback, "\r\n") {
 		return content
 	}
 	normRule, err := config.ValidateGatewayDomainRule(rule)
@@ -370,6 +370,9 @@ func UpdateDomainRule(content string, rule config.GatewayDomainRule) string {
 	}
 	targetKey := normRule.Domain
 	newLine := fmt.Sprintf("domain %s -> %s", normRule.Domain, normRule.Target)
+	if normRule.Fallback != "" {
+		newLine += " fallback=" + normRule.Fallback
+	}
 
 	lines := splitLines(content)
 	var result []string
@@ -461,7 +464,7 @@ func canonicalDestKey(raw string) string {
 
 // UpdateDestRule adds or updates a 'dest <spec> -> <target>' directive in place.
 func UpdateDestRule(content string, rule config.GatewayDestRule) string {
-	if strings.ContainsAny(rule.Target, "\r\n") {
+	if strings.ContainsAny(rule.Target, "\r\n") || strings.ContainsAny(rule.Fallback, "\r\n") {
 		return content
 	}
 	normRule, err := config.ValidateGatewayDestRule(rule)
@@ -470,6 +473,9 @@ func UpdateDestRule(content string, rule config.GatewayDestRule) string {
 	}
 	targetKey := normRule.Spec()
 	newLine := fmt.Sprintf("dest %s -> %s", targetKey, normRule.Target)
+	if normRule.Fallback != "" {
+		newLine += " fallback=" + normRule.Fallback
+	}
 
 	var result []string
 	placed := false
@@ -524,7 +530,7 @@ func UpdateRule(content string, rule config.GatewayRule) string {
 	if strings.ContainsAny(rule.MAC, "\r\n") || strings.ContainsAny(rule.IP, "\r\n") ||
 		strings.ContainsAny(rule.Interface, "\r\n") || strings.ContainsAny(rule.Target, "\r\n") ||
 		strings.ContainsAny(rule.TCPTarget, "\r\n") || strings.ContainsAny(rule.UDPTarget, "\r\n") ||
-		strings.ContainsAny(rule.QUICPolicy, "\r\n") {
+		strings.ContainsAny(rule.QUICPolicy, "\r\n") || strings.ContainsAny(rule.Fallback, "\r\n") {
 		return content
 	}
 	normRule, _ := config.ValidateGatewayRule(rule)
@@ -663,7 +669,7 @@ func formatGatewayRule(r config.GatewayRule) string {
 	if target == "" {
 		target = "direct"
 	}
-	protoSuffix := formatProtoSuffix(r.TCPTarget, r.UDPTarget, r.QUICPolicy)
+	protoSuffix := formatRuleSuffix(r.TCPTarget, r.UDPTarget, r.QUICPolicy, r.Fallback)
 
 	criteriaCount := 0
 	if r.MAC != "" {

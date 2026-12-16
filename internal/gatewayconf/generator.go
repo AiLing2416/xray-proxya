@@ -128,6 +128,10 @@ func Generate(gw *config.GatewayConfig) string {
 		b.WriteString(fmt.Sprintf("set relay %s\n", gw.RelayAlias))
 		hasGlobal = true
 	}
+	if gw.RelayFallback != "" {
+		b.WriteString(fmt.Sprintf("set relay_fallback %s\n", gw.RelayFallback))
+		hasGlobal = true
+	}
 	if gw.TCPRelay != "" {
 		b.WriteString(fmt.Sprintf("set tcp_relay %s\n", gw.TCPRelay))
 		hasGlobal = true
@@ -225,7 +229,7 @@ func Generate(gw *config.GatewayConfig) string {
 					udpT = lp.UDP
 				}
 			}
-			b.WriteString(fmt.Sprintf("local -> %s%s\n", primary, formatProtoSuffix(tcpT, udpT, quicP)))
+			b.WriteString(fmt.Sprintf("local -> %s%s\n", primary, formatRuleSuffix(tcpT, udpT, quicP, gw.LocalFallback)))
 		} else {
 			dp := gw.EffectiveDefaultProfile()
 			if !dp.IsSplit() && config.IsRelayAliasTarget(dp.TCP) {
@@ -244,7 +248,7 @@ func Generate(gw *config.GatewayConfig) string {
 	if len(lanIfaces) > 0 {
 		if gw.LANEnabled {
 			dp := gw.EffectiveDefaultProfile()
-			hasExplicitZones := len(gw.ZoneDefaultRelays) > 0 || len(gw.ZoneDefaultTCPRelays) > 0 || len(gw.ZoneDefaultUDPRelays) > 0 || len(gw.ZoneDefaultQUICPolicies) > 0
+			hasExplicitZones := len(gw.ZoneDefaultRelays) > 0 || len(gw.ZoneDefaultTCPRelays) > 0 || len(gw.ZoneDefaultUDPRelays) > 0 || len(gw.ZoneDefaultQUICPolicies) > 0 || len(gw.ZoneDefaultFallbacks) > 0
 			if gw.RelayAlias != "" && (dp.UsesRelay() || dp.IsSplit()) {
 				b.WriteString(fmt.Sprintf("zone lan -> %s%s\n", gw.RelayAlias, formatProtoSuffix(gw.TCPRelay, gw.UDPRelay, "")))
 			} else if !dp.UsesRelay() && !dp.IsSplit() && !hasExplicitZones {
@@ -284,7 +288,7 @@ func Generate(gw *config.GatewayConfig) string {
 			if target == "" {
 				target = "direct"
 			}
-			protoSuffix := formatProtoSuffix(rule.TCPTarget, rule.UDPTarget, rule.QUICPolicy)
+			protoSuffix := formatRuleSuffix(rule.TCPTarget, rule.UDPTarget, rule.QUICPolicy, rule.Fallback)
 
 			if rule.MAC != "" && rule.IP != "" && rule.Interface != "" {
 				b.WriteString(fmt.Sprintf("rule mac=%s ip=%s interface=%s -> %s%s\n", rule.MAC, rule.IP, rule.Interface, target, protoSuffix))
@@ -314,7 +318,11 @@ func Generate(gw *config.GatewayConfig) string {
 			if target == "" {
 				target = "direct"
 			}
-			b.WriteString(fmt.Sprintf("domain %s -> %s\n", dr.Domain, target))
+			fbSuffix := ""
+			if fb := strings.TrimSpace(dr.Fallback); fb != "" {
+				fbSuffix = " fallback=" + fb
+			}
+			b.WriteString(fmt.Sprintf("domain %s -> %s%s\n", dr.Domain, target, fbSuffix))
 		}
 	}
 
@@ -328,7 +336,11 @@ func Generate(gw *config.GatewayConfig) string {
 			if target == "" {
 				target = "direct"
 			}
-			b.WriteString(fmt.Sprintf("dest %s -> %s\n", dr.Spec(), target))
+			fbSuffix := ""
+			if fb := strings.TrimSpace(dr.Fallback); fb != "" {
+				fbSuffix = " fallback=" + fb
+			}
+			b.WriteString(fmt.Sprintf("dest %s -> %s%s\n", dr.Spec(), target, fbSuffix))
 		}
 	}
 
@@ -354,6 +366,10 @@ func Generate(gw *config.GatewayConfig) string {
 }
 
 func formatProtoSuffix(tcpTarget, udpTarget, quicPolicy string) string {
+	return formatRuleSuffix(tcpTarget, udpTarget, quicPolicy, "")
+}
+
+func formatRuleSuffix(tcpTarget, udpTarget, quicPolicy, fallback string) string {
 	var s strings.Builder
 	if t := strings.TrimSpace(tcpTarget); t != "" {
 		s.WriteString(" tcp=" + t)
@@ -363,6 +379,9 @@ func formatProtoSuffix(tcpTarget, udpTarget, quicPolicy string) string {
 	}
 	if q := strings.TrimSpace(quicPolicy); q != "" {
 		s.WriteString(" quic=" + q)
+	}
+	if fb := strings.TrimSpace(fallback); fb != "" {
+		s.WriteString(" fallback=" + fb)
 	}
 	return s.String()
 }
@@ -516,7 +535,11 @@ func GenerateFromAST(ast *ConfigAST) string {
 	if len(ast.DomainRules) > 0 {
 		b.WriteString("# --- Domain Routing Rules ---\n")
 		for _, dr := range ast.DomainRules {
-			b.WriteString(fmt.Sprintf("domain %s -> %s\n", dr.Domain, dr.Target))
+			b.WriteString(fmt.Sprintf("domain %s -> %s", dr.Domain, dr.Target))
+			for _, opt := range dr.Options {
+				b.WriteString(fmt.Sprintf(" %s=%s", opt.Key, opt.Value))
+			}
+			b.WriteString("\n")
 		}
 		b.WriteString("\n")
 	}
@@ -524,7 +547,11 @@ func GenerateFromAST(ast *ConfigAST) string {
 	if len(ast.DestRules) > 0 {
 		b.WriteString("# --- Destination Routing Rules ---\n")
 		for _, dr := range ast.DestRules {
-			b.WriteString(fmt.Sprintf("dest %s -> %s\n", dr.Spec, dr.Target))
+			b.WriteString(fmt.Sprintf("dest %s -> %s", dr.Spec, dr.Target))
+			for _, opt := range dr.Options {
+				b.WriteString(fmt.Sprintf(" %s=%s", opt.Key, opt.Value))
+			}
+			b.WriteString("\n")
 		}
 		b.WriteString("\n")
 	}
