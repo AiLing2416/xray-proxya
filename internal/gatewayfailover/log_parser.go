@@ -48,19 +48,28 @@ type LogParser struct {
 	sessions         map[string]sessionRecord
 }
 
-// NewLogParser creates a LogParser tracking only the watched balancer override outbounds.
+// NewLogParser creates a LogParser tracking the watched balancer primary and candidate outbounds.
 func NewLogParser(specs []Spec) *LogParser {
 	p := &LogParser{
-		watchedOutbounds: make(map[string]bool, len(specs)),
-		watchedAliases:   make(map[string]string, len(specs)),
+		watchedOutbounds: make(map[string]bool, len(specs)*2),
+		watchedAliases:   make(map[string]string, len(specs)*2),
 		sessions:         make(map[string]sessionRecord),
 	}
-	for _, s := range specs {
-		if s.OverrideOutbound != "" {
-			p.watchedOutbounds[s.OverrideOutbound] = true
-			if s.OverrideAlias != "" {
-				p.watchedAliases[s.OverrideAlias] = s.OverrideOutbound
-			}
+	watch := func(alias, outbound string) {
+		if outbound == "" || outbound == "blocked" || outbound == "direct" {
+			return
+		}
+		p.watchedOutbounds[outbound] = true
+		if alias != "" {
+			p.watchedAliases[alias] = outbound
+		}
+	}
+	for _, raw := range specs {
+		s := normalizeSpec(raw)
+		watch(s.PrimaryAlias, s.PrimaryOutbound)
+		for _, cand := range s.Candidates {
+			cAlias, cOut := resolveTargetPair(cand)
+			watch(cAlias, cOut)
 		}
 	}
 	return p

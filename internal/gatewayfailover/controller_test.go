@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"strings"
@@ -494,14 +495,17 @@ func TestControllerFullLifecycleAndExponentialBackoffRecovery(t *testing.T) {
 	statePath := filepath.Join(t.TempDir(), StateFileName)
 
 	ctrl := NewController(Options{
-		Mode:        "passive",
-		ProbeURL:    "http://10.0.82.1:18080/ip/plain",
-		Specs:       []Spec{{BalancerTag: "balancer-hy2-fallback-vless", OverrideAlias: "hy2", OverrideOutbound: "outbound-hy2", FallbackTarget: "vless", FallbackOutbound: "outbound-vless", Protocol: "udp"}},
-		Prober:      prober,
-		BalancerAPI: api,
-		Stats:       stats,
-		Clock:       clk,
-		StatePath:   statePath,
+		Mode:                  "passive",
+		ProbeURL:              "http://10.0.82.1:18080/ip/plain",
+		Specs:                 []Spec{{BalancerTag: "balancer-hy2-fallback-vless", OverrideAlias: "hy2", OverrideOutbound: "outbound-hy2", FallbackTarget: "vless", FallbackOutbound: "outbound-vless", Protocol: "udp"}},
+		Prober:                prober,
+		BalancerAPI:           api,
+		Stats:                 stats,
+		Clock:                 clk,
+		StatePath:             statePath,
+		SwitchJitterMin:       -1,
+		SwitchJitterMax:       -1,
+		BackoffJitterFraction: -1,
 	})
 	ctrl.Start(context.Background())
 	defer ctrl.Stop()
@@ -601,11 +605,14 @@ func TestControllerActiveTrafficGateSkipsIdleRecoveryProbes(t *testing.T) {
 	stats := &fakeStats{total: 5000}
 
 	ctrl := NewController(Options{
-		Specs:       []Spec{{BalancerTag: "bal-1", OverrideAlias: "hy2", OverrideOutbound: "outbound-hy2", FallbackTarget: "direct", FallbackOutbound: "direct"}},
-		Prober:      prober,
-		BalancerAPI: api,
-		Stats:       stats,
-		Clock:       clk,
+		Specs:                 []Spec{{BalancerTag: "bal-1", PrimaryAlias: "hy2", Candidates: []string{"vless"}, TerminalTarget: "direct"}},
+		Prober:                prober,
+		BalancerAPI:           api,
+		Stats:                 stats,
+		Clock:                 clk,
+		SwitchJitterMin:       -1,
+		SwitchJitterMax:       -1,
+		BackoffJitterFraction: -1,
 	})
 	ctrl.Start(context.Background())
 	defer ctrl.Stop()
@@ -650,11 +657,14 @@ func TestControllerStatsUnavailableStillRespectsBackoff(t *testing.T) {
 	stats := &fakeStats{err: errors.New("stats api unavailable")}
 
 	ctrl := NewController(Options{
-		Specs:       []Spec{{BalancerTag: "bal-1", OverrideAlias: "hy2", OverrideOutbound: "outbound-hy2", FallbackTarget: "block", FallbackOutbound: "blocked"}},
-		Prober:      prober,
-		BalancerAPI: api,
-		Stats:       stats,
-		Clock:       clk,
+		Specs:                 []Spec{{BalancerTag: "bal-1", PrimaryAlias: "hy2", Candidates: []string{"vless"}, TerminalTarget: "block"}},
+		Prober:                prober,
+		BalancerAPI:           api,
+		Stats:                 stats,
+		Clock:                 clk,
+		SwitchJitterMin:       -1,
+		SwitchJitterMax:       -1,
+		BackoffJitterFraction: -1,
 	})
 	ctrl.Start(context.Background())
 	defer ctrl.Stop()
@@ -663,8 +673,8 @@ func TestControllerStatsUnavailableStillRespectsBackoff(t *testing.T) {
 		emitXrayDialFailure(ctrl, i, "outbound-hy2", "dial tcp 1.2.3.4:443: connect: connection refused")
 	}
 	waitIdle(t, ctrl)
-	if got := api.CurrentOverride("bal-1"); got != "blocked" {
-		t.Fatalf("expected fail-closed override to blocked, got %q", got)
+	if got := api.CurrentOverride("bal-1"); got != "outbound-vless" {
+		t.Fatalf("expected override to outbound-vless, got %q", got)
 	}
 
 	clk.Advance(1 * time.Minute)
@@ -685,9 +695,11 @@ func TestControllerFailClosedBlockedVsExplicitDirectAndSharedAliasCoalescing(t *
 			{BalancerTag: "balancer-hy2-fallback-blocked", OverrideAlias: "hy2", OverrideOutbound: "outbound-hy2", FallbackTarget: "block", FallbackOutbound: "blocked"},
 			{BalancerTag: "balancer-hy2-fallback-direct", OverrideAlias: "hy2", OverrideOutbound: "outbound-hy2", FallbackTarget: "direct", FallbackOutbound: "direct"},
 		},
-		Prober:      prober,
-		BalancerAPI: api,
-		Clock:       clk,
+		Prober:          prober,
+		BalancerAPI:     api,
+		Clock:           clk,
+		SwitchJitterMin: -1,
+		SwitchJitterMax: -1,
 	})
 	ctrl.Start(context.Background())
 	defer ctrl.Stop()
@@ -749,5 +761,375 @@ func TestReadLiveSnapshotRejectsDeadPID(t *testing.T) {
 	}
 	if got, live := ReadLiveSnapshot(path); !live || got == nil {
 		t.Fatalf("expected PID 0 snapshot to be live, got live=%v snap=%+v", live, got)
+	}
+}
+
+func TestControllerOrderMultiHopFallbackAndRecovery(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC))
+	prober := &fakeProber{}
+	// 1. Primary confirm fail -> switches to c1
+	// 2. c1 confirm pass (false positive) -> stays on c1
+	// 3. c1 confirm fail -> switches to c2
+	// 4. Primary recovery probe succeeds -> ClearOverride back to Primary
+	prober.Enqueue(
+		errors.New("primary down"),
+		nil, // c1 false positive
+		errors.New("c1 down"),
+		nil, // primary recovered
+	)
+	api := newFakeBalancerAPI()
+	stats := &fakeStats{total: 100}
+
+	ctrl := NewController(Options{
+		Specs: []Spec{{
+			BalancerTag:    "bal-order",
+			PrimaryAlias:   "p",
+			Strategy:       StrategyOrder,
+			Candidates:     []string{"c1", "c2"},
+			TerminalTarget: "block",
+		}},
+		Prober:                prober,
+		BalancerAPI:           api,
+		Stats:                 stats,
+		Clock:                 clk,
+		SwitchJitterMin:       -1,
+		SwitchJitterMax:       -1,
+		BackoffJitterFraction: -1,
+	})
+	ctrl.Start(context.Background())
+	defer ctrl.Stop()
+
+	// Zero pre-probing before any failure.
+	if prober.CallCount() != 0 {
+		t.Fatalf("expected 0 pre-probes, got %d", prober.CallCount())
+	}
+
+	// Primary fails 3x -> confirm fails -> switch to c1.
+	for i := 1; i <= 3; i++ {
+		emitXrayDialFailure(ctrl, i, "outbound-p", "dial tcp 1.2.3.4:443: connect: connection refused")
+	}
+	waitIdle(t, ctrl)
+	if got := api.CurrentOverride("bal-order"); got != "outbound-c1" {
+		t.Fatalf("expected switch to outbound-c1, got %q", got)
+	}
+	if st := ctrl.Snapshot().Balancers[0]; st.State != StateFallback || st.CurrentTarget != "c1" {
+		t.Fatalf("expected StateFallback on c1, got %+v", st)
+	}
+
+	// c1 has 3 failures, but confirmation probe passes -> stays on c1!
+	for i := 10; i <= 12; i++ {
+		emitXrayDialFailure(ctrl, i, "outbound-c1", "dial tcp 1.2.3.4:443: connect: connection refused")
+	}
+	waitIdle(t, ctrl)
+	if got := api.CurrentOverride("bal-order"); got != "outbound-c1" {
+		t.Fatalf("expected to stay on outbound-c1 after false positive, got %q", got)
+	}
+	if st := ctrl.Snapshot().Balancers[0]; st.State != StateFallback || st.CurrentTarget != "c1" {
+		t.Fatalf("expected StateFallback on c1, got %+v", st)
+	}
+
+	// c1 fails 3x again -> confirm fails -> advance to c2!
+	for i := 20; i <= 22; i++ {
+		emitXrayDialFailure(ctrl, i, "outbound-c1", "dial tcp 1.2.3.4:443: connect: connection refused")
+	}
+	waitIdle(t, ctrl)
+	if got := api.CurrentOverride("bal-order"); got != "outbound-c2" {
+		t.Fatalf("expected advance to outbound-c2, got %q", got)
+	}
+	if st := ctrl.Snapshot().Balancers[0]; st.State != StateFallback || st.CurrentTarget != "c2" {
+		t.Fatalf("expected StateFallback on c2, got %+v", st)
+	}
+
+	// Traffic increases -> recovery tick probes Primary ("p") and recovers!
+	stats.Set(500, nil)
+	clk.Advance(1 * time.Minute)
+	waitIdle(t, ctrl)
+	if got := api.CurrentOverride("bal-order"); got != "" {
+		t.Fatalf("expected ClearOverride on recovery, got %q", got)
+	}
+	if st := ctrl.Snapshot().Balancers[0]; st.State != StateActive || st.CurrentTarget != "p" {
+		t.Fatalf("expected StateActive on p after recovery, got %+v", st)
+	}
+
+	// Round state was reset on recovery: if p fails again later, c1 is tried first again.
+	prober.Enqueue(errors.New("p down again"))
+	for i := 30; i <= 32; i++ {
+		emitXrayDialFailure(ctrl, i, "outbound-p", "dial tcp 1.2.3.4:443: connect: connection refused")
+	}
+	waitIdle(t, ctrl)
+	if got := api.CurrentOverride("bal-order"); got != "outbound-c1" {
+		t.Fatalf("expected fresh round starting at outbound-c1, got %q", got)
+	}
+}
+
+func TestControllerRandomShuffleNoRepeatInRound(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC))
+	prober := &fakeProber{}
+	prober.SetDefault(errors.New("all down"))
+	api := newFakeBalancerAPI()
+
+	ctrl := NewController(Options{
+		Specs: []Spec{{
+			BalancerTag:    "bal-rand",
+			PrimaryAlias:   "p",
+			Strategy:       StrategyRandom,
+			Candidates:     []string{"c1", "c2", "c3", "c4"},
+			TerminalTarget: "block",
+		}},
+		Prober:          prober,
+		BalancerAPI:     api,
+		Clock:           clk,
+		Rand:            rand.New(rand.NewSource(42)),
+		SwitchJitterMin: -1,
+		SwitchJitterMax: -1,
+	})
+	ctrl.Start(context.Background())
+	defer ctrl.Stop()
+
+	// Zero pre-probing before failure.
+	if prober.CallCount() != 0 {
+		t.Fatalf("expected 0 pre-probes in random strategy, got %d", prober.CallCount())
+	}
+
+	seen := make(map[string]bool)
+	var order []string
+	currentOut := "outbound-p"
+
+	for hop := 0; hop < 4; hop++ {
+		for i := 1; i <= 3; i++ {
+			emitXrayDialFailure(ctrl, hop*10+i, currentOut, "dial tcp 1.2.3.4:443: connect: connection refused")
+		}
+		waitIdle(t, ctrl)
+		nextOut := api.CurrentOverride("bal-rand")
+		if nextOut == "" || nextOut == "blocked" || nextOut == "outbound-p" {
+			t.Fatalf("hop %d: unexpected candidate %q", hop, nextOut)
+		}
+		if seen[nextOut] {
+			t.Fatalf("hop %d: repeated candidate %q in same round (order=%v)", hop, nextOut, order)
+		}
+		seen[nextOut] = true
+		order = append(order, nextOut)
+		currentOut = nextOut
+	}
+	if len(order) != 4 {
+		t.Fatalf("expected 4 unique candidates tried, got %v", order)
+	}
+
+	// 5th failure exhausts the round -> switches to terminal "blocked".
+	for i := 1; i <= 3; i++ {
+		emitXrayDialFailure(ctrl, 100+i, currentOut, "dial tcp 1.2.3.4:443: connect: connection refused")
+	}
+	waitIdle(t, ctrl)
+	if got := api.CurrentOverride("bal-rand"); got != "blocked" {
+		t.Fatalf("expected terminal blocked after exhausting all 4 random candidates, got %q", got)
+	}
+	if st := ctrl.Snapshot().Balancers[0].State; st != StateCooldown {
+		t.Fatalf("expected StateCooldown, got %s", st)
+	}
+}
+
+func TestControllerSwitchJitterAndBackoffJitter(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC))
+	prober := &fakeProber{}
+	prober.Enqueue(errors.New("p down"), nil) // confirm fail, recovery succeed
+	api := newFakeBalancerAPI()
+	stats := &fakeStats{total: 100}
+
+	// Deterministic RNG so we can verify jitter is within [1s, 5s] for switch and [51s, 69s] for 1m±15% backoff.
+	ctrl := NewController(Options{
+		Specs: []Spec{{
+			BalancerTag:    "bal-jitter",
+			PrimaryAlias:   "p",
+			Strategy:       StrategyOrder,
+			Candidates:     []string{"c1"},
+			TerminalTarget: "block",
+		}},
+		Prober:      prober,
+		BalancerAPI: api,
+		Stats:       stats,
+		Clock:       clk,
+		Rand:        rand.New(rand.NewSource(7)),
+		// Use default SwitchJitter (1s-5s) and default BackoffJitter (±15%).
+	})
+	ctrl.Start(context.Background())
+	defer ctrl.Stop()
+
+	for i := 1; i <= 3; i++ {
+		emitXrayDialFailure(ctrl, i, "outbound-p", "dial tcp 1.2.3.4:443: connect: connection refused")
+	}
+	waitIdle(t, ctrl)
+
+	// Immediately after confirm fails, switch jitter (1s-5s) has NOT elapsed yet!
+	if got := api.CurrentOverride("bal-jitter"); got != "" {
+		t.Fatalf("expected switch to wait for switch jitter, but already switched to %q", got)
+	}
+
+	// Before 1s: still must not have switched.
+	clk.Advance(900 * time.Millisecond)
+	waitIdle(t, ctrl)
+	if got := api.CurrentOverride("bal-jitter"); got != "" {
+		t.Fatalf("switched before min 1s jitter: %q", got)
+	}
+
+	// Advance past max 5s switch jitter -> switched to outbound-c1!
+	clk.Advance(4200 * time.Millisecond)
+	waitIdle(t, ctrl)
+	if got := api.CurrentOverride("bal-jitter"); got != "outbound-c1" {
+		t.Fatalf("expected switch to outbound-c1 after jitter, got %q", got)
+	}
+
+	snap := ctrl.Snapshot().Balancers[0]
+	backoffDelay := snap.NextProbeAt.Sub(clk.Now())
+	minBackoff := 51 * time.Second // 1m - 15%
+	maxBackoff := 69 * time.Second // 1m + 15%
+	if backoffDelay < minBackoff || backoffDelay > maxBackoff {
+		t.Fatalf("expected jittered 1m backoff in [%v, %v], got %v", minBackoff, maxBackoff, backoffDelay)
+	}
+
+	// 1ms before NextProbeAt: no recovery probe yet.
+	stats.Set(200, nil)
+	clk.Advance(backoffDelay - time.Millisecond)
+	waitIdle(t, ctrl)
+	if prober.CallCount() != 1 {
+		t.Fatalf("probed before jittered backoff deadline, calls=%d", prober.CallCount())
+	}
+
+	// At exact NextProbeAt: recovery probe runs and recovers.
+	clk.Advance(time.Millisecond)
+	waitIdle(t, ctrl)
+	if prober.CallCount() != 2 || ctrl.Snapshot().Balancers[0].State != StateActive {
+		t.Fatalf("expected recovery at jittered backoff deadline, calls=%d state=%s", prober.CallCount(), ctrl.Snapshot().Balancers[0].State)
+	}
+}
+
+func TestControllerExhaustedCooldownZeroProbesAndReset(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC))
+	prober := &fakeProber{}
+	prober.SetDefault(errors.New("all down"))
+	api := newFakeBalancerAPI()
+	stats := &fakeStats{total: 100}
+
+	ctrl := NewController(Options{
+		Specs: []Spec{{
+			BalancerTag:    "bal-cool",
+			PrimaryAlias:   "p",
+			Strategy:       StrategyOrder,
+			Candidates:     []string{"c1"},
+			TerminalTarget: "block",
+		}},
+		Prober:          prober,
+		BalancerAPI:     api,
+		Stats:           stats,
+		Clock:           clk,
+		Rand:            rand.New(rand.NewSource(99)),
+		SwitchJitterMin: -1,
+		SwitchJitterMax: -1,
+		// Default CooldownDuration (1h) ± 10% -> [54m, 66m]
+	})
+	ctrl.Start(context.Background())
+	defer ctrl.Stop()
+
+	// Fail Primary -> c1.
+	for i := 1; i <= 3; i++ {
+		emitXrayDialFailure(ctrl, i, "outbound-p", "dial tcp 1.2.3.4:443: connect: connection refused")
+	}
+	waitIdle(t, ctrl)
+	if got := api.CurrentOverride("bal-cool"); got != "outbound-c1" {
+		t.Fatalf("expected outbound-c1, got %q", got)
+	}
+
+	// Fail c1 -> exhausted -> terminal "blocked" + StateCooldown.
+	for i := 10; i <= 12; i++ {
+		emitXrayDialFailure(ctrl, i, "outbound-c1", "dial tcp 1.2.3.4:443: connect: connection refused")
+	}
+	waitIdle(t, ctrl)
+	if got := api.CurrentOverride("bal-cool"); got != "blocked" {
+		t.Fatalf("expected terminal blocked, got %q", got)
+	}
+	snap := ctrl.Snapshot().Balancers[0]
+	if snap.State != StateCooldown || snap.CooldownUntil.IsZero() {
+		t.Fatalf("expected StateCooldown with CooldownUntil, got %+v", snap)
+	}
+	cooldownDur := snap.CooldownUntil.Sub(clk.Now())
+	if cooldownDur < 54*time.Minute || cooldownDur > 66*time.Minute {
+		t.Fatalf("expected cooldown in [54m, 66m], got %v", cooldownDur)
+	}
+
+	// During cooldown: ZERO probes and ZERO stats queries, even with traffic changes & log errors!
+	probesAtCooldown := prober.CallCount()
+	statsAtCooldown := stats.CallCount()
+	stats.Set(9999, nil)
+	emitXrayDialFailure(ctrl, 99, "outbound-p", "dial tcp 1.2.3.4:443: connect: connection refused")
+	clk.Advance(cooldownDur - time.Second)
+	waitIdle(t, ctrl)
+	if prober.CallCount() != probesAtCooldown {
+		t.Fatalf("expected ZERO probes during cooldown, got +%d", prober.CallCount()-probesAtCooldown)
+	}
+	if stats.CallCount() != statsAtCooldown {
+		t.Fatalf("expected ZERO stats queries during cooldown, got +%d", stats.CallCount()-statsAtCooldown)
+	}
+	if ctrl.Snapshot().Balancers[0].State != StateCooldown {
+		t.Fatalf("expected still in StateCooldown 1s before expiry, got %s", ctrl.Snapshot().Balancers[0].State)
+	}
+
+	// Cooldown expires -> ClearOverride called, reset to StateActive on Primary, ZERO probes during reset!
+	clk.Advance(time.Second)
+	waitIdle(t, ctrl)
+	if prober.CallCount() != probesAtCooldown {
+		t.Fatalf("expected ZERO probes on cooldown expiry reset, got +%d", prober.CallCount()-probesAtCooldown)
+	}
+	if got := api.CurrentOverride("bal-cool"); got != "" {
+		t.Fatalf("expected ClearOverride after cooldown expiry, got %q", got)
+	}
+	snap = ctrl.Snapshot().Balancers[0]
+	if snap.State != StateActive || snap.CurrentTarget != "p" || !snap.CooldownUntil.IsZero() {
+		t.Fatalf("expected clean StateActive after cooldown expiry, got %+v", snap)
+	}
+}
+
+func TestControllerFailClosedBlockedVsDirectTerminal(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC))
+	prober := &fakeProber{}
+	prober.SetDefault(errors.New("down"))
+	api := newFakeBalancerAPI()
+
+	ctrl := NewController(Options{
+		Specs: []Spec{
+			{BalancerTag: "bal-default-block", PrimaryAlias: "p1", Candidates: []string{"c1"}}, // empty TerminalTarget -> fail-closed "blocked"
+			{BalancerTag: "bal-explicit-direct", PrimaryAlias: "p2", Candidates: []string{"c2"}, TerminalTarget: "direct"},
+		},
+		Prober:          prober,
+		BalancerAPI:     api,
+		Clock:           clk,
+		SwitchJitterMin: -1,
+		SwitchJitterMax: -1,
+	})
+	ctrl.Start(context.Background())
+	defer ctrl.Stop()
+
+	// Exhaust bal-default-block: p1 -> c1 -> blocked
+	for i := 1; i <= 3; i++ {
+		emitXrayDialFailure(ctrl, i, "outbound-p1", "connection refused")
+	}
+	waitIdle(t, ctrl)
+	for i := 4; i <= 6; i++ {
+		emitXrayDialFailure(ctrl, i, "outbound-c1", "connection refused")
+	}
+	waitIdle(t, ctrl)
+	if got := api.CurrentOverride("bal-default-block"); got != "blocked" {
+		t.Fatalf("expected fail-closed terminal blocked, got %q", got)
+	}
+
+	// Exhaust bal-explicit-direct: p2 -> c2 -> direct
+	for i := 11; i <= 13; i++ {
+		emitXrayDialFailure(ctrl, i, "outbound-p2", "connection refused")
+	}
+	waitIdle(t, ctrl)
+	for i := 14; i <= 16; i++ {
+		emitXrayDialFailure(ctrl, i, "outbound-c2", "connection refused")
+	}
+	waitIdle(t, ctrl)
+	if got := api.CurrentOverride("bal-explicit-direct"); got != "direct" {
+		t.Fatalf("expected fail-open terminal direct, got %q", got)
 	}
 }

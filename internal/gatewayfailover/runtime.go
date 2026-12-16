@@ -6,21 +6,21 @@ import (
 	"xray-proxya/internal/xray"
 )
 
-// FromXraySpecs converts xray.GatewayBalancerSpec values into gatewayfailover Specs.
+// FromXraySpecs converts xray.GatewayBalancerSpec values into normalized gatewayfailover Specs.
 func FromXraySpecs(in []xray.GatewayBalancerSpec) []Spec {
 	if len(in) == 0 {
 		return nil
 	}
 	out := make([]Spec, 0, len(in))
 	for _, s := range in {
-		out = append(out, Spec{
+		out = append(out, normalizeSpec(Spec{
 			BalancerTag:      s.BalancerTag,
 			OverrideAlias:    s.OverrideAlias,
 			OverrideOutbound: s.OverrideOutbound,
 			FallbackTarget:   s.FallbackTarget,
 			FallbackOutbound: s.FallbackOutbound,
 			Protocol:         s.Protocol,
-		})
+		}))
 	}
 	return out
 }
@@ -86,16 +86,23 @@ func BuildStatusForConfig(userCfg *config.UserConfig, statePath string) *Snapsho
 	}
 	statuses := make([]BalancerStatus, 0, len(specs))
 	for _, sp := range specs {
+		sp = normalizeSpec(sp)
 		statuses = append(statuses, BalancerStatus{
 			BalancerTag:      sp.BalancerTag,
+			PrimaryAlias:     sp.PrimaryAlias,
+			PrimaryOutbound:  sp.PrimaryOutbound,
+			Strategy:         sp.Strategy,
+			Candidates:       append([]string(nil), sp.Candidates...),
+			TerminalTarget:   sp.TerminalTarget,
+			TerminalOutbound: sp.TerminalOutbound,
 			OverrideAlias:    sp.OverrideAlias,
 			OverrideOutbound: sp.OverrideOutbound,
 			FallbackTarget:   sp.FallbackTarget,
 			FallbackOutbound: sp.FallbackOutbound,
 			Protocol:         sp.Protocol,
 			State:            StateInactive,
-			CurrentTarget:    sp.OverrideAlias,
-			CurrentOutbound:  sp.OverrideOutbound,
+			CurrentTarget:    sp.PrimaryAlias,
+			CurrentOutbound:  sp.PrimaryOutbound,
 		})
 	}
 	return &Snapshot{
@@ -114,8 +121,13 @@ func DescribeBalancerSummary(b BalancerStatus) string {
 			return fmt.Sprintf("fallback -> %s (%s)", b.CurrentTarget, b.Reason)
 		}
 		return fmt.Sprintf("fallback -> %s", b.CurrentTarget)
+	case StateCooldown:
+		if b.Reason != "" {
+			return fmt.Sprintf("cooldown -> %s (%s)", b.CurrentTarget, b.Reason)
+		}
+		return fmt.Sprintf("cooldown -> %s", b.CurrentTarget)
 	case StateConfirming:
-		return fmt.Sprintf("confirming (%s)", b.OverrideAlias)
+		return fmt.Sprintf("confirming (%s)", b.CurrentTarget)
 	case StateInactive:
 		return "inactive"
 	default:
