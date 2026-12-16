@@ -15,6 +15,13 @@ func FromXraySpecs(in []xray.GatewayBalancerSpec) []Spec {
 	for _, s := range in {
 		out = append(out, normalizeSpec(Spec{
 			BalancerTag:      s.BalancerTag,
+			PrimaryAlias:     s.PrimaryAlias,
+			PrimaryOutbound:  s.PrimaryOutbound,
+			Strategy:         s.Strategy,
+			Candidates:       append([]string(nil), s.Candidates...),
+			OrderedPrefixLen: s.OrderedPrefixLen,
+			TerminalTarget:   s.TerminalTarget,
+			TerminalOutbound: s.TerminalOutbound,
 			OverrideAlias:    s.OverrideAlias,
 			OverrideOutbound: s.OverrideOutbound,
 			FallbackTarget:   s.FallbackTarget,
@@ -93,6 +100,7 @@ func BuildStatusForConfig(userCfg *config.UserConfig, statePath string) *Snapsho
 			PrimaryOutbound:  sp.PrimaryOutbound,
 			Strategy:         sp.Strategy,
 			Candidates:       append([]string(nil), sp.Candidates...),
+			OrderedPrefixLen: sp.OrderedPrefixLen,
 			TerminalTarget:   sp.TerminalTarget,
 			TerminalOutbound: sp.TerminalOutbound,
 			OverrideAlias:    sp.OverrideAlias,

@@ -2329,45 +2329,13 @@ func GatewayTProxyBindings(userCfg *UserConfig) []GatewayTProxyBinding {
 // GatewayTProxyBindingsWithBase returns the deterministically ordered list of
 // GatewayTProxyBinding entries anchored at basePort (basePort + idx).
 func GatewayTProxyBindingsWithBase(userCfg *UserConfig, basePort int) []GatewayTProxyBinding {
-	if userCfg == nil {
+	entries := resolveGatewayTProxyEntries(userCfg, basePort)
+	if len(entries) == 0 {
 		return nil
 	}
-	if basePort <= 0 {
-		basePort = userCfg.Gateway.EffectiveTProxyPort()
-	}
-	globalQUIC := userCfg.Gateway.EffectiveQUICPolicy()
-	var bindings []GatewayTProxyBinding
-	seen := make(map[string]bool)
-	addProfile := func(p GatewayRouteProfile) {
-		if !p.NeedsTProxy(globalQUIC) {
-			return
-		}
-		key := p.ProfileKey()
-		if seen[key] {
-			return
-		}
-		seen[key] = true
-		idx := len(bindings)
-		bindings = append(bindings, GatewayTProxyBinding{
-			Key:     key,
-			Port:    basePort + idx,
-			IsBase:  idx == 0,
-			Profile: p,
-		})
-	}
-
-	addProfile(userCfg.Gateway.EffectiveDefaultProfile())
-	if userCfg.Gateway.LocalEnabled || userCfg.Gateway.HasExplicitLocalProfile() {
-		addProfile(userCfg.Gateway.EffectiveLocalProfile())
-	}
-	for _, iface := range userCfg.Gateway.sortedZoneDefaultInterfaces() {
-		addProfile(userCfg.Gateway.EffectiveZoneDefaultProfile(iface))
-	}
-	for _, rule := range userCfg.Gateway.Rules {
-		addProfile(rule.EffectiveProfile())
-	}
-	for _, rule := range userCfg.Gateway.DestRules {
-		addProfile(DestRuleProfile(rule))
+	bindings := make([]GatewayTProxyBinding, len(entries))
+	for i, e := range entries {
+		bindings[i] = e.Binding
 	}
 	return bindings
 }

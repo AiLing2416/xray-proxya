@@ -637,10 +637,20 @@ func (c *Controller) buildRoundQueue(sp Spec) []string {
 		return nil
 	}
 	q := append([]string(nil), sp.Candidates...)
-	if sp.Strategy == StrategyRandom && len(q) > 1 {
-		for i := len(q) - 1; i > 0; i-- {
-			j := c.rng.Intn(i + 1)
-			q[i], q[j] = q[j], q[i]
+	if sp.Strategy == StrategyRandom {
+		prefix := sp.OrderedPrefixLen
+		if prefix < 0 {
+			prefix = 0
+		}
+		if prefix > len(q) {
+			prefix = len(q)
+		}
+		pool := q[prefix:]
+		if len(pool) > 1 {
+			for i := len(pool) - 1; i > 0; i-- {
+				j := c.rng.Intn(i + 1)
+				pool[i], pool[j] = pool[j], pool[i]
+			}
 		}
 	}
 	return q
@@ -1108,6 +1118,7 @@ func (c *Controller) buildSnapshotLocked(running bool) Snapshot {
 			PrimaryOutbound:  sp.PrimaryOutbound,
 			Strategy:         sp.Strategy,
 			Candidates:       append([]string(nil), sp.Candidates...),
+			OrderedPrefixLen: sp.OrderedPrefixLen,
 			TerminalTarget:   sp.TerminalTarget,
 			TerminalOutbound: sp.TerminalOutbound,
 			OverrideAlias:    sp.OverrideAlias,

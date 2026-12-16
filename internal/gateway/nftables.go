@@ -1135,7 +1135,7 @@ func resolveLocalProxyPlan(cfg *config.UserConfig, tproxyPorts map[string]int) p
 	if cfg == nil || !cfg.Gateway.LocalEnabled {
 		return profileNFTPlan{}
 	}
-	return planProfileNFT(cfg, cfg.Gateway.EffectiveLocalProfile(), tproxyPorts)
+	return planProfileNFTWithKey(cfg, cfg.Gateway.EffectiveLocalProfile(), config.GatewayTProxyBindingKeyForLocal(cfg), tproxyPorts)
 }
 
 func resolveLocalProxyPort(cfg *config.UserConfig, tproxyPorts map[string]int, basePort int) (int, bool) {
@@ -1154,6 +1154,9 @@ func resolveZoneDNSPort(cfg *config.UserConfig, iface string, tproxyPorts map[st
 	}
 	zp := cfg.Gateway.EffectiveProfileForInterface(iface)
 	if config.IsRelayAliasTarget(zp.TCP) && config.GatewayRelayActive(cfg, zp.TCP) {
+		if p := tproxyPorts[config.GatewayTProxyBindingKeyForZone(cfg, iface)]; p > 0 {
+			return p
+		}
 		if p := tproxyPorts[zp.ProfileKey()]; p > 0 {
 			return p
 		}
@@ -1166,6 +1169,9 @@ func resolveZoneDNSPort(cfg *config.UserConfig, iface string, tproxyPorts map[st
 	}
 	dp := cfg.Gateway.EffectiveDefaultProfile()
 	if config.IsRelayAliasTarget(dp.TCP) && config.GatewayRelayActive(cfg, dp.TCP) {
+		if p := tproxyPorts[config.GatewayTProxyBindingKeyForDefault(cfg)]; p > 0 {
+			return p
+		}
 		if p := tproxyPorts[dp.ProfileKey()]; p > 0 {
 			return p
 		}
@@ -1508,7 +1514,7 @@ func buildNFTMultiWithRuntimeOptions(cfg *config.UserConfig, lanIfaces []string,
 				// Step 2: Port 53 DNS hijacking BEFORE LAN source subnet guards so IPv6
 				// fe80:: link-local DNS works; blocked devices were already dropped above.
 				for _, rule := range sortedRules {
-					plan := planProfileNFT(cfg, rule.EffectiveProfile(), tproxyPorts)
+					plan := planProfileNFTWithKey(cfg, rule.EffectiveProfile(), config.GatewayTProxyBindingKeyForRule(cfg, rule), tproxyPorts)
 					if plan.isFullDrop() {
 						// Already dropped in block_guard before DNS hijacking.
 						continue
@@ -1583,7 +1589,7 @@ func buildNFTMultiWithRuntimeOptions(cfg *config.UserConfig, lanIfaces []string,
 					}
 					resolveZoneDNS := func(liface string) zoneDNSAction {
 						zp := cfg.Gateway.EffectiveZoneDefaultProfile(liface)
-						zPlan := planProfileNFT(cfg, zp, tproxyPorts)
+						zPlan := planProfileNFTWithKey(cfg, zp, config.GatewayTProxyBindingKeyForZone(cfg, liface), tproxyPorts)
 						if zPlan.TCP == protoVerdictBlock {
 							return zoneDNSAction{drop: true}
 						}
@@ -1657,7 +1663,7 @@ func buildNFTMultiWithRuntimeOptions(cfg *config.UserConfig, lanIfaces []string,
 					continue
 				}
 				match := strings.Join(matchTokens(rule), " ")
-				plan := planProfileNFT(cfg, rule.EffectiveProfile(), tproxyPorts)
+				plan := planProfileNFTWithKey(cfg, rule.EffectiveProfile(), config.GatewayTProxyBindingKeyForRule(cfg, rule), tproxyPorts)
 				writePreroutingPlanRules(&b, match, ruleTProxyFamily(rule), plan)
 			}
 
@@ -1667,11 +1673,11 @@ func buildNFTMultiWithRuntimeOptions(cfg *config.UserConfig, lanIfaces []string,
 				b.WriteString("        icmpv6 type echo-request meta mark set " + pathTunMark + "\n")
 			}
 			if !hasAnyExplicitZoneDefault(cfg, lanIfaces) {
-				dPlan := planProfileNFT(cfg, cfg.Gateway.EffectiveDefaultProfile(), tproxyPorts)
+				dPlan := planProfileNFTWithKey(cfg, cfg.Gateway.EffectiveDefaultProfile(), config.GatewayTProxyBindingKeyForDefault(cfg), tproxyPorts)
 				writePreroutingPlanRules(&b, "", "", dPlan)
 			} else {
 				for _, liface := range lanIfaces {
-					zPlan := planProfileNFT(cfg, cfg.Gateway.EffectiveZoneDefaultProfile(liface), tproxyPorts)
+					zPlan := planProfileNFTWithKey(cfg, cfg.Gateway.EffectiveZoneDefaultProfile(liface), config.GatewayTProxyBindingKeyForZone(cfg, liface), tproxyPorts)
 					writePreroutingPlanRules(&b, "iifname "+quoteIface(liface), "", zPlan)
 				}
 			}
@@ -1819,16 +1825,16 @@ func buildNFTMultiWithRuntimeOptions(cfg *config.UserConfig, lanIfaces []string,
 					continue
 				}
 				match := strings.Join(matchTokens(rule), " ")
-				plan := planProfileNFT(cfg, rule.EffectiveProfile(), tproxyPorts)
+				plan := planProfileNFTWithKey(cfg, rule.EffectiveProfile(), config.GatewayTProxyBindingKeyForRule(cfg, rule), tproxyPorts)
 				writeForwardPlanRules(&b, match, wanIface, plan, hasManagedNAT)
 			}
 			// Zone / global default policy for remaining LAN -> WAN / non-LAN traffic.
 			if !hasAnyExplicitZoneDefault(cfg, lanIfaces) {
-				dPlan := planProfileNFT(cfg, cfg.Gateway.EffectiveDefaultProfile(), tproxyPorts)
+				dPlan := planProfileNFTWithKey(cfg, cfg.Gateway.EffectiveDefaultProfile(), config.GatewayTProxyBindingKeyForDefault(cfg), tproxyPorts)
 				writeForwardPlanRules(&b, "iifname "+lanMatch, wanIface, dPlan, hasManagedNAT)
 			} else {
 				for _, liface := range lanIfaces {
-					zPlan := planProfileNFT(cfg, cfg.Gateway.EffectiveZoneDefaultProfile(liface), tproxyPorts)
+					zPlan := planProfileNFTWithKey(cfg, cfg.Gateway.EffectiveZoneDefaultProfile(liface), config.GatewayTProxyBindingKeyForZone(cfg, liface), tproxyPorts)
 					writeForwardPlanRules(&b, "iifname "+quoteIface(liface), wanIface, zPlan, hasManagedNAT)
 				}
 			}

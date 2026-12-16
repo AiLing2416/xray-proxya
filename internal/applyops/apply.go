@@ -368,6 +368,15 @@ func BuildImpact(activeCfg, stagingCfg *config.UserConfig) Impact {
 		impact.XrayConfigChanged = true
 		mark("gateway.failover")
 	}
+	if activeCfg.Gateway.RelayFallback != stagingCfg.Gateway.RelayFallback ||
+		activeCfg.Gateway.LocalFallback != stagingCfg.Gateway.LocalFallback ||
+		!reflect.DeepEqual(activeCfg.Gateway.ZoneDefaultFallbacks, stagingCfg.Gateway.ZoneDefaultFallbacks) {
+		impact.XrayConfigChanged = true
+		if !reflect.DeepEqual(config.GatewayTProxyBindings(activeCfg), config.GatewayTProxyBindings(stagingCfg)) {
+			impact.GatewayRuntimeChanged = true
+		}
+		mark("gateway.failover")
+	}
 	if !reflect.DeepEqual(activeCfg.Gateway.BypassCountries, stagingCfg.Gateway.BypassCountries) {
 		impact.XrayConfigChanged = true
 		impact.GatewayRuntimeChanged = true

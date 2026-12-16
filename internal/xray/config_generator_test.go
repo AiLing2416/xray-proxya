@@ -299,6 +299,7 @@ func TestGenerateXrayJSONGatewayTProxySettings(t *testing.T) {
 			TProxyPort:   12345,
 			State:        "proxy",
 			RelayAlias:   "relay-a",
+			FailoverMode: config.FailoverModeOff,
 		},
 		CustomOutbounds: []config.CustomOutbound{
 			{
@@ -382,6 +383,7 @@ func TestGenerateXrayJSONGatewayTunSettings(t *testing.T) {
 			Mode:         "tun",
 			State:        "proxy",
 			RelayAlias:   "relay-a",
+			FailoverMode: config.FailoverModeOff,
 		},
 		CustomOutbounds: []config.CustomOutbound{
 			{
@@ -1519,6 +1521,7 @@ func TestMultiRelayTProxyInboundsAndAllowPrivateTargets(t *testing.T) {
 			LocalEnabled: true,
 			TProxyPort:   12345,
 			RelayAlias:   "relay-public",
+			FailoverMode: config.FailoverModeOff,
 			Rules: []config.GatewayRule{
 				{Interface: "eth1", Target: "direct"},
 				{MAC: "52:54:00:83:00:11", Target: "relay-private"},
@@ -1811,6 +1814,7 @@ func TestGenerateXrayJSON_MultiRelayDNSRouting(t *testing.T) {
 			LocalEnabled: true,
 			TProxyPort:   12345,
 			RelayAlias:   "relay-default",
+			FailoverMode: config.FailoverModeOff,
 			Rules: []config.GatewayRule{
 				{Interface: "eth1", Target: "relay-jp"},
 				{MAC: "52:54:00:11:22:33", Target: "relay-us"},
@@ -1938,6 +1942,7 @@ func TestGenerateXrayJSON_MultiRelayDNSRouting(t *testing.T) {
 			LocalEnabled: true,
 			TProxyPort:   12345,
 			RelayAlias:   "relay-default",
+			FailoverMode: config.FailoverModeOff,
 		},
 		CustomOutbounds: []config.CustomOutbound{
 			{
@@ -2172,6 +2177,7 @@ func TestGenerateXrayJSON_FallbackDNSAliasFromZoneDefaultRelays(t *testing.T) {
 					State:             "proxy",
 					LANEnabled:        true,
 					RelayAlias:        relayAlias,
+					FailoverMode:      config.FailoverModeOff,
 					ZoneDefaultRelays: map[string]string{"lan1": "relay-jp"},
 				},
 				CustomOutbounds: []config.CustomOutbound{
@@ -2211,11 +2217,12 @@ func TestGenerateXrayJSON_NormalizesLocalDoHAndBootstrapsCustomDomainDoH(t *test
 		cfg := &config.UserConfig{
 			Role: config.RoleGateway,
 			Gateway: config.GatewayConfig{
-				Mode:       "tproxy",
-				State:      "proxy",
-				LANEnabled: true,
-				RelayAlias: "relay-a",
-				DNSServers: []string{"https+local://1.1.1.1/dns-query"},
+				Mode:         "tproxy",
+				State:        "proxy",
+				LANEnabled:   true,
+				RelayAlias:   "relay-a",
+				FailoverMode: config.FailoverModeOff,
+				DNSServers:   []string{"https+local://1.1.1.1/dns-query"},
 			},
 			CustomOutbounds: []config.CustomOutbound{
 				{Alias: "relay-a", Enabled: true, Config: map[string]interface{}{"protocol": "freedom"}},
@@ -2236,11 +2243,12 @@ func TestGenerateXrayJSON_NormalizesLocalDoHAndBootstrapsCustomDomainDoH(t *test
 		cfg := &config.UserConfig{
 			Role: config.RoleGateway,
 			Gateway: config.GatewayConfig{
-				Mode:       "tproxy",
-				State:      "proxy",
-				LANEnabled: true,
-				RelayAlias: "relay-a",
-				DNSServers: []string{"https://doh.example.com/dns-query"},
+				Mode:         "tproxy",
+				State:        "proxy",
+				LANEnabled:   true,
+				RelayAlias:   "relay-a",
+				FailoverMode: config.FailoverModeOff,
+				DNSServers:   []string{"https://doh.example.com/dns-query"},
 			},
 			CustomOutbounds: []config.CustomOutbound{
 				{Alias: "relay-a", Enabled: true, Config: map[string]interface{}{"protocol": "freedom"}},
@@ -2264,12 +2272,13 @@ func TestGenerateXrayJSON_NormalizesLocalDoHAndBootstrapsCustomDomainDoH(t *test
 		cfg := &config.UserConfig{
 			Role: config.RoleGateway,
 			Gateway: config.GatewayConfig{
-				Mode:       "tproxy",
-				State:      "proxy",
-				LANEnabled: true,
-				RelayAlias: "relay-a",
-				DNSServers: []string{"https://doh.example.com/dns-query"},
-				DNSRecords: map[string][]string{"doh.example.com": {"9.9.9.9"}},
+				Mode:         "tproxy",
+				State:        "proxy",
+				LANEnabled:   true,
+				RelayAlias:   "relay-a",
+				FailoverMode: config.FailoverModeOff,
+				DNSServers:   []string{"https://doh.example.com/dns-query"},
+				DNSRecords:   map[string][]string{"doh.example.com": {"9.9.9.9"}},
 			},
 			CustomOutbounds: []config.CustomOutbound{
 				{Alias: "relay-a", Enabled: true, Config: map[string]interface{}{"protocol": "freedom"}},

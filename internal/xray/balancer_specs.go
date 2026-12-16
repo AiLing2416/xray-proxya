@@ -1,25 +1,36 @@
 package xray
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"strings"
 	"xray-proxya/internal/config"
 )
 
-// GatewayBalancerSpec describes a single gateway split/QUIC override balancer
-// emitted into Xray's routing.balancers and managed by passive failover.
+// GatewayBalancerSpec describes a single gateway fallback/split/QUIC override
+// balancer emitted into Xray's routing.balancers and managed by passive failover.
 type GatewayBalancerSpec struct {
-	BalancerTag      string // e.g. "balancer-hy2-relay-fallback-vless-relay"
-	OverrideAlias    string // e.g. "hy2-relay"
-	OverrideOutbound string // e.g. "outbound-hy2-relay"
-	FallbackTarget   string // "direct", "block", or active relay alias
-	FallbackOutbound string // "direct", "blocked", or "outbound-<primary>"
-	Protocol         string // "tcp", "udp", or "quic" (or comma-joined if shared)
+	BalancerTag      string   // deterministic, deduplicated tag
+	PrimaryAlias     string   // e.g. "hy2-relay"
+	PrimaryOutbound  string   // e.g. "outbound-hy2-relay"
+	Strategy         string   // "order" or "random"
+	Candidates       []string // enabled fallback relay aliases after Primary (excluding terminal)
+	OrderedPrefixLen int      // leading entries of Candidates tried in strict order before Strategy applies
+	TerminalTarget   string   // "block" or "direct"
+	TerminalOutbound string   // "blocked" or "direct"
+	Protocol         string   // "tcp", "udp", or "quic" (or comma-joined if shared)
+
+	// Legacy 2-level compatibility fields.
+	OverrideAlias    string // same as PrimaryAlias
+	OverrideOutbound string // same as PrimaryOutbound
+	FallbackTarget   string // first candidate if any, else TerminalTarget
+	FallbackOutbound string // "outbound-<first>" if any, else TerminalOutbound
 }
 
 type gatewayBalancerRegistry struct {
 	userCfg          *config.UserConfig
-	balancerByPair   map[string]int
+	balancerByKey    map[string]int
 	usedBalancerTags map[string]bool
 	specs            []GatewayBalancerSpec
 	protocols        []map[string]bool
@@ -28,60 +39,114 @@ type gatewayBalancerRegistry struct {
 func newGatewayBalancerRegistry(userCfg *config.UserConfig) *gatewayBalancerRegistry {
 	return &gatewayBalancerRegistry{
 		userCfg:          userCfg,
-		balancerByPair:   make(map[string]int),
+		balancerByKey:    make(map[string]int),
 		usedBalancerTags: make(map[string]bool),
 	}
 }
 
-func resolveGatewayFallback(userCfg *config.UserConfig, primary string) (fallbackTarget string, fallbackOutbound string) {
-	primary = config.NormalizeGatewayTarget(primary)
-	switch {
-	case primary == "direct":
-		return "direct", "direct"
-	case primary == "block" || primary == "":
-		return "block", "blocked"
-	case isEnabledCustomOutbound(userCfg, primary):
-		return primary, "outbound-" + primary
-	default:
-		// Fail-closed: inactive or missing primary relay falls back to blocked, never direct.
-		return "block", "blocked"
+func addProtocolTokens(dst map[string]bool, proto string) {
+	for _, p := range strings.Split(proto, ",") {
+		p = strings.TrimSpace(p)
+		if p != "" {
+			dst[p] = true
+		}
 	}
 }
 
-func (r *gatewayBalancerRegistry) ensure(overrideAlias string, primary string, proto string) string {
-	fallbackTarget, fallbackOutbound := resolveGatewayFallback(r.userCfg, primary)
-	pairKey := overrideAlias + "|" + fallbackOutbound
-	if idx, ok := r.balancerByPair[pairKey]; ok {
-		if proto != "" {
-			r.protocols[idx][proto] = true
+func (r *gatewayBalancerRegistry) ensureFromChain(primary string, chain config.FallbackChain, proto string) (string, bool) {
+	primary = config.NormalizeGatewayTarget(primary)
+	if !isEnabledCustomOutbound(r.userCfg, primary) {
+		return "", false
+	}
+
+	after := chain
+	if len(after.Candidates) > 0 && after.Candidates[0] == primary {
+		after = after.AfterPrimary()
+	}
+
+	var enabledCands []string
+	orderedPrefixLen := 0
+	seen := map[string]bool{primary: true}
+	for i, c := range after.Candidates {
+		c = config.NormalizeGatewayTarget(c)
+		if c == "" || seen[c] || !isEnabledCustomOutbound(r.userCfg, c) {
+			continue
 		}
-		return r.specs[idx].BalancerTag
+		seen[c] = true
+		enabledCands = append(enabledCands, c)
+		if i < after.OrderedLen {
+			orderedPrefixLen++
+		}
 	}
-	fallbackSuffix := fallbackOutbound
-	if strings.HasPrefix(fallbackOutbound, "outbound-") {
-		fallbackSuffix = strings.TrimPrefix(fallbackOutbound, "outbound-")
+
+	strategy := strings.ToLower(strings.TrimSpace(after.Strategy))
+	if strategy != config.FallbackStrategyRandom {
+		strategy = config.FallbackStrategyOrder
+		orderedPrefixLen = len(enabledCands)
 	}
-	baseTag := "balancer-" + sanitizeTagComponent(overrideAlias) + "-fallback-" + sanitizeTagComponent(fallbackSuffix)
+
+	termTarget := "block"
+	termOutbound := "blocked"
+	if strings.EqualFold(strings.TrimSpace(after.Terminal), "direct") {
+		termTarget = "direct"
+		termOutbound = "direct"
+	}
+
+	orderedPrefix := enabledCands[:orderedPrefixLen]
+	pool := enabledCands[orderedPrefixLen:]
+	specKey := fmt.Sprintf("%s|%s|%s|%s|%s",
+		primary, strategy, strings.Join(orderedPrefix, ","), strings.Join(pool, ","), termOutbound)
+
+	if idx, ok := r.balancerByKey[specKey]; ok {
+		addProtocolTokens(r.protocols[idx], proto)
+		return r.specs[idx].BalancerTag, true
+	}
+
+	var baseTag string
+	switch {
+	case len(enabledCands) == 0:
+		baseTag = "balancer-" + sanitizeTagComponent(primary) + "-fallback-" + sanitizeTagComponent(termOutbound)
+	case len(enabledCands) == 1 && strategy == config.FallbackStrategyOrder && termOutbound == "blocked":
+		baseTag = "balancer-" + sanitizeTagComponent(primary) + "-fallback-" + sanitizeTagComponent(enabledCands[0])
+	default:
+		sum := sha256.Sum256([]byte(specKey))
+		baseTag = "balancer-" + sanitizeTagComponent(primary) + "-fallback-" + sanitizeTagComponent(enabledCands[0]) + "-" + hex.EncodeToString(sum[:3])
+	}
+
 	tag := baseTag
 	for n := 2; r.usedBalancerTags[tag]; n++ {
 		tag = fmt.Sprintf("%s-%d", baseTag, n)
 	}
 	r.usedBalancerTags[tag] = true
 	idx := len(r.specs)
-	r.balancerByPair[pairKey] = idx
+	r.balancerByKey[specKey] = idx
+
 	protos := make(map[string]bool)
-	if proto != "" {
-		protos[proto] = true
-	}
+	addProtocolTokens(protos, proto)
 	r.protocols = append(r.protocols, protos)
+
+	fbTarget := termTarget
+	fbOutbound := termOutbound
+	if len(enabledCands) > 0 {
+		fbTarget = enabledCands[0]
+		fbOutbound = "outbound-" + enabledCands[0]
+	}
+
 	r.specs = append(r.specs, GatewayBalancerSpec{
 		BalancerTag:      tag,
-		OverrideAlias:    overrideAlias,
-		OverrideOutbound: "outbound-" + overrideAlias,
-		FallbackTarget:   fallbackTarget,
-		FallbackOutbound: fallbackOutbound,
+		PrimaryAlias:     primary,
+		PrimaryOutbound:  "outbound-" + primary,
+		Strategy:         strategy,
+		Candidates:       enabledCands,
+		OrderedPrefixLen: orderedPrefixLen,
+		TerminalTarget:   termTarget,
+		TerminalOutbound: termOutbound,
+		OverrideAlias:    primary,
+		OverrideOutbound: "outbound-" + primary,
+		FallbackTarget:   fbTarget,
+		FallbackOutbound: fbOutbound,
 	})
-	return tag
+	return tag, true
 }
 
 func formatBalancerProtocols(protos map[string]bool) string {
@@ -113,17 +178,25 @@ func (r *gatewayBalancerRegistry) XrayBalancers() []interface{} {
 	balancers := make([]interface{}, 0, len(r.specs))
 	for _, spec := range r.specs {
 		// Omit fallbackTag: Xray requires an observatory block whenever fallbackTag is set.
-		// Keeping single-selector balancers with distinct (override, fallback) tags keeps
-		// zero background probes while enabling passive failover via gRPC OverrideBalancerTarget.
+		// Keeping single-selector balancers with distinct (primary, strategy, ordered_prefix, pool, terminal)
+		// tags keeps zero background probes while enabling passive failover via gRPC OverrideBalancerTarget.
 		balancers = append(balancers, map[string]interface{}{
 			"tag":      spec.BalancerTag,
-			"selector": []string{spec.OverrideOutbound},
+			"selector": []string{spec.PrimaryOutbound},
 		})
 	}
 	return balancers
 }
 
-func collectActiveGatewayProfiles(userCfg *config.UserConfig, disableGatewayTun bool) []config.GatewayRouteProfile {
+type activeGatewayRouteSpec struct {
+	profile            config.GatewayRouteProfile
+	tcpChain           config.FallbackChain
+	udpChain           config.FallbackChain
+	quicChain          config.FallbackChain
+	destOnlyNoFallback bool
+}
+
+func collectActiveGatewayRouteSpecs(userCfg *config.UserConfig, disableGatewayTun bool) []activeGatewayRouteSpec {
 	if userCfg == nil || userCfg.Role != config.RoleGateway || disableGatewayTun {
 		return nil
 	}
@@ -136,57 +209,154 @@ func collectActiveGatewayProfiles(userCfg *config.UserConfig, disableGatewayTun 
 	gatewayTUNActive := userCfg.Gateway.EffectiveTUNEnabled()
 	quicPolicy := userCfg.Gateway.EffectiveQUICPolicy()
 
-	var profiles []config.GatewayRouteProfile
+	var routes []activeGatewayRouteSpec
 	if gatewayTProxyEnabled {
-		for _, b := range config.GatewayTProxyBindings(userCfg) {
-			profiles = append(profiles, b.Profile)
+		for _, bc := range config.ResolveGatewayTProxyBindingsWithBase(userCfg, userCfg.Gateway.EffectiveTProxyPort()) {
+			routes = append(routes, activeGatewayRouteSpec{
+				profile:            bc.Binding.Profile,
+				tcpChain:           bc.TCPChain,
+				udpChain:           bc.UDPChain,
+				quicChain:          bc.QUICChain,
+				destOnlyNoFallback: bc.DestOnlyNoFallback,
+			})
 		}
 	}
 	if gatewayTUNActive {
 		tunProfile := userCfg.Gateway.EffectiveDefaultProfile()
-		if tunProfile.NeedsTProxy(quicPolicy) || tunProfile.IsSplit() || tunProfile.IsPureBlock() {
-			profiles = append(profiles, tunProfile)
+		if tunProfile.UsesRelay() || tunProfile.NeedsTProxy(quicPolicy) || tunProfile.IsSplit() || tunProfile.IsPureBlock() {
+			routes = append(routes, activeGatewayRouteSpec{
+				profile:   tunProfile,
+				tcpChain:  userCfg.Gateway.ResolveDefaultFallbackChain("tcp"),
+				udpChain:  userCfg.Gateway.ResolveDefaultFallbackChain("udp"),
+				quicChain: userCfg.Gateway.ResolveDefaultFallbackChain("quic"),
+			})
 		}
 	}
-	return profiles
+	return routes
 }
 
-// GatewayBalancerSpecs returns the deduplicated list of gateway split/QUIC
-// override balancers emitted by GenerateXrayJSON for userCfg, in deterministic
+// GatewayBalancerSpecs returns the deduplicated list of gateway failover
+// balancers emitted by GenerateXrayJSON for userCfg, in deterministic
 // order with identical balancer tags and fail-closed fallback resolution.
 func GatewayBalancerSpecs(userCfg *config.UserConfig) []GatewayBalancerSpec {
-	profiles := collectActiveGatewayProfiles(userCfg, false)
-	if len(profiles) == 0 {
+	if userCfg == nil || userCfg.Role != config.RoleGateway {
 		return nil
 	}
+	if userCfg.Gateway.EffectiveFailoverMode() == config.FailoverModeOff {
+		return nil
+	}
+	gatewayState := userCfg.Gateway.State
+	if gatewayState == "" {
+		gatewayState = "proxy"
+	}
+	if gatewayState != "proxy" || (!userCfg.Gateway.LocalEnabled && !userCfg.Gateway.LANEnabled) {
+		return nil
+	}
+
+	routes := collectActiveGatewayRouteSpecs(userCfg, false)
 	quicPolicy := userCfg.Gateway.EffectiveQUICPolicy()
 	reg := newGatewayBalancerRegistry(userCfg)
-	for _, p := range profiles {
-		if !p.IsSplit() && !p.NeedsQUICSniffing(quicPolicy) {
+
+	// 1. Port 53 DNS atomic follow on active TCP paths (when dns_mode != off) + dns-internal.
+	if userCfg.Gateway.EffectiveDNSMode() != config.DNSModeOff {
+		for _, r := range routes {
+			if r.destOnlyNoFallback {
+				continue
+			}
+			if isEnabledCustomOutbound(userCfg, r.profile.TCP) {
+				reg.ensureFromChain(r.profile.TCP, r.tcpChain, "tcp")
+			}
+		}
+	}
+	if selectedAlias := resolveSelectedDNSAlias(userCfg); isEnabledCustomOutbound(userCfg, selectedAlias) {
+		dnsChain := resolveDNSInternalFallbackChain(userCfg, selectedAlias, routes)
+		reg.ensureFromChain(selectedAlias, dnsChain, "tcp")
+	}
+
+	// 2. Dest rules with explicit fallback=.
+	for _, dr := range userCfg.Gateway.DestRules {
+		if strings.TrimSpace(dr.Fallback) == "" {
 			continue
 		}
+		if norm, err := config.ValidateGatewayDestRule(dr); err == nil && isEnabledCustomOutbound(userCfg, norm.Target) {
+			reg.ensureFromChain(norm.Target, norm.ResolveFallbackChain(), norm.Proto)
+		}
+	}
+
+	// 3. Source route profiles (QUIC, TCP, UDP).
+	for _, r := range routes {
+		if r.destOnlyNoFallback {
+			continue
+		}
+		p := r.profile
 		if p.NeedsQUICSniffing(quicPolicy) {
 			action := p.EffectiveQUICAction(quicPolicy)
 			switch action {
 			case "", config.QUICPolicyUDP, config.QUICPolicyBlock, config.QUICPolicyDirect:
 			case config.QUICPolicyTCP:
-				if p.IsSplit() && p.TCP != p.Primary && isEnabledCustomOutbound(userCfg, p.TCP) {
-					reg.ensure(p.TCP, p.Primary, "quic")
+				if isEnabledCustomOutbound(userCfg, p.TCP) {
+					reg.ensureFromChain(p.TCP, r.tcpChain, "quic")
 				}
 			default:
-				if action != p.Primary && isEnabledCustomOutbound(userCfg, action) {
-					reg.ensure(action, p.Primary, "quic")
+				if isEnabledCustomOutbound(userCfg, action) {
+					reg.ensureFromChain(action, r.quicChain, "quic")
 				}
 			}
 		}
 		if p.IsSplit() {
-			if p.TCP != p.Primary && isEnabledCustomOutbound(userCfg, p.TCP) {
-				reg.ensure(p.TCP, p.Primary, "tcp")
+			if isEnabledCustomOutbound(userCfg, p.TCP) {
+				reg.ensureFromChain(p.TCP, r.tcpChain, "tcp")
 			}
-			if p.UDP != p.Primary && isEnabledCustomOutbound(userCfg, p.UDP) {
-				reg.ensure(p.UDP, p.Primary, "udp")
+			if isEnabledCustomOutbound(userCfg, p.UDP) {
+				reg.ensureFromChain(p.UDP, r.udpChain, "udp")
+			}
+		} else {
+			if isEnabledCustomOutbound(userCfg, p.TCP) {
+				reg.ensureFromChain(p.TCP, r.tcpChain, "")
 			}
 		}
 	}
+
+	// 4. Domain rules with explicit fallback=.
+	for _, dr := range userCfg.Gateway.DomainRules {
+		if strings.TrimSpace(dr.Fallback) == "" {
+			continue
+		}
+		if norm, err := config.ValidateGatewayDomainRule(dr); err == nil && isEnabledCustomOutbound(userCfg, norm.Target) {
+			reg.ensureFromChain(norm.Target, norm.ResolveFallbackChain(), "")
+		}
+	}
+
 	return reg.Specs()
+}
+
+func resolveSelectedDNSAlias(userCfg *config.UserConfig) string {
+	if userCfg == nil || userCfg.Role != config.RoleGateway {
+		return ""
+	}
+	defaultProfile := userCfg.Gateway.EffectiveDefaultProfile()
+	if isEnabledCustomOutbound(userCfg, defaultProfile.TCP) {
+		return defaultProfile.TCP
+	}
+	for _, b := range config.GatewayTProxyBindings(userCfg) {
+		if isEnabledCustomOutbound(userCfg, b.Profile.TCP) {
+			return b.Profile.TCP
+		}
+	}
+	if isProxyOutboundAlias(defaultProfile.TCP) && findOutboundByAlias(userCfg, defaultProfile.TCP) == nil {
+		return defaultProfile.TCP
+	}
+	return ""
+}
+
+func resolveDNSInternalFallbackChain(userCfg *config.UserConfig, selectedAlias string, routes []activeGatewayRouteSpec) config.FallbackChain {
+	if userCfg.Gateway.EffectiveDefaultProfile().TCP == selectedAlias {
+		return userCfg.Gateway.ResolveDefaultFallbackChain("tcp")
+	}
+	for _, r := range routes {
+		if !r.destOnlyNoFallback && r.profile.TCP == selectedAlias {
+			return r.tcpChain
+		}
+	}
+	return userCfg.Gateway.ResolveDefaultFallbackChain("tcp")
 }

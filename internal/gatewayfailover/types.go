@@ -57,6 +57,7 @@ type Spec struct {
 	PrimaryOutbound  string
 	Strategy         string
 	Candidates       []string
+	OrderedPrefixLen int
 	TerminalTarget   string
 	TerminalOutbound string
 	Protocol         string
@@ -75,6 +76,7 @@ type BalancerStatus struct {
 	PrimaryOutbound  string    `json:"primary_outbound,omitempty"`
 	Strategy         string    `json:"strategy,omitempty"`
 	Candidates       []string  `json:"candidates,omitempty"`
+	OrderedPrefixLen int       `json:"ordered_prefix_len,omitempty"`
 	TerminalTarget   string    `json:"terminal_target,omitempty"`
 	TerminalOutbound string    `json:"terminal_outbound,omitempty"`
 	OverrideAlias    string    `json:"override_alias"`
@@ -173,13 +175,20 @@ func normalizeSpec(sp Spec) Spec {
 		seen[primaryOutbound] = true
 	}
 	var candidates []string
-	for _, raw := range rawCandidates {
+	orderedPrefixLen := 0
+	for i, raw := range rawCandidates {
 		alias, out := resolveTargetPair(raw)
 		if out == "blocked" || out == "direct" || seen[out] {
 			continue
 		}
 		seen[out] = true
 		candidates = append(candidates, alias)
+		if i < sp.OrderedPrefixLen {
+			orderedPrefixLen++
+		}
+	}
+	if strategy != StrategyRandom {
+		orderedPrefixLen = len(candidates)
 	}
 
 	sp.PrimaryAlias = primaryAlias
@@ -188,6 +197,7 @@ func normalizeSpec(sp Spec) Spec {
 	sp.OverrideOutbound = primaryOutbound
 	sp.Strategy = strategy
 	sp.Candidates = candidates
+	sp.OrderedPrefixLen = orderedPrefixLen
 	sp.TerminalTarget = termTarget
 	sp.TerminalOutbound = termOutbound
 

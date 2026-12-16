@@ -479,3 +479,54 @@ func TestBuildFailClosedNFT_RuleLevelQUIC_ProtectsDirectQUIC(t *testing.T) {
 		t.Errorf("fail-closed output for local direct quic=block should drop UDP only:\n%s", outChain)
 	}
 }
+
+func TestBuildTProxyNFT_DistinctFallbackProfilesAndDestFallback(t *testing.T) {
+	cfg := &config.UserConfig{
+		Role: config.RoleGateway,
+		Gateway: config.GatewayConfig{
+			Mode:       "tproxy",
+			State:      "proxy",
+			LANEnabled: true,
+			TProxyPort: 12345,
+			RelayAlias: "us-relay",
+			Rules: []config.GatewayRule{
+				{MAC: "52:54:00:83:00:11", Target: "us-relay", Fallback: "jp1"},
+				{MAC: "52:54:00:83:00:12", Target: "us-relay", Fallback: "jp2"},
+			},
+			DestRules: []config.GatewayDestRule{
+				{Addr: "8.8.8.8/32", Target: "us-relay", Fallback: "direct"},
+			},
+		},
+		CustomOutbounds: []config.CustomOutbound{
+			{Alias: "us-relay", Enabled: true},
+			{Alias: "jp1", Enabled: true},
+			{Alias: "jp2", Enabled: true},
+		},
+	}
+
+	ports := config.GatewayTProxyPorts(cfg)
+	defPort := ports[config.GatewayTProxyBindingKeyForDefault(cfg)]
+	mac1Port := ports[config.GatewayTProxyBindingKeyForRule(cfg, cfg.Gateway.Rules[0])]
+	mac2Port := ports[config.GatewayTProxyBindingKeyForRule(cfg, cfg.Gateway.Rules[1])]
+	destPort := ports[config.GatewayTProxyBindingKeyForDestRule(cfg, cfg.Gateway.DestRules[0])]
+
+	if defPort == 0 || mac1Port == 0 || mac2Port == 0 || destPort == 0 {
+		t.Fatalf("expected all TProxy ports > 0: def=%d mac1=%d mac2=%d dest=%d", defPort, mac1Port, mac2Port, destPort)
+	}
+	if mac1Port == mac2Port || mac1Port == defPort || mac2Port == defPort || destPort == defPort || destPort == mac1Port || destPort == mac2Port {
+		t.Fatalf("expected 4 distinct TProxy ports for differing fallback chains, got def=%d mac1=%d mac2=%d dest=%d", defPort, mac1Port, mac2Port, destPort)
+	}
+
+	out := buildNFTMulti(cfg, []string{"eth1"}, []string{"10.0.83.0/24"}, []string{"fd00:83::/64"}, "eth0")
+	checkNFTSyntax(t, out)
+
+	if !strings.Contains(out, fmt.Sprintf("ip daddr 8.8.8.8 meta l4proto { tcp, udp } tproxy ip to :%d", destPort)) {
+		t.Errorf("expected dest rule 8.8.8.8 to route to port %d:\n%s", destPort, out)
+	}
+	if !strings.Contains(out, fmt.Sprintf("ether saddr 52:54:00:83:00:11 meta l4proto { tcp, udp } tproxy to :%d", mac1Port)) {
+		t.Errorf("expected mac1 to route to port %d:\n%s", mac1Port, out)
+	}
+	if !strings.Contains(out, fmt.Sprintf("ether saddr 52:54:00:83:00:12 meta l4proto { tcp, udp } tproxy to :%d", mac2Port)) {
+		t.Errorf("expected mac2 to route to port %d:\n%s", mac2Port, out)
+	}
+}

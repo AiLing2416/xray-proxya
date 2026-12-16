@@ -48,6 +48,10 @@ func classifyProtoTarget(cfg *config.UserConfig, target string) protoVerdict {
 }
 
 func planProfileNFT(cfg *config.UserConfig, p config.GatewayRouteProfile, tproxyPorts map[string]int) profileNFTPlan {
+	return planProfileNFTWithKey(cfg, p, p.ProfileKey(), tproxyPorts)
+}
+
+func planProfileNFTWithKey(cfg *config.UserConfig, p config.GatewayRouteProfile, bindingKey string, tproxyPorts map[string]int) profileNFTPlan {
 	globalQUIC := config.QUICPolicyUDP
 	if cfg != nil {
 		globalQUIC = cfg.Gateway.EffectiveQUICPolicy()
@@ -63,7 +67,13 @@ func planProfileNFT(cfg *config.UserConfig, p config.GatewayRouteProfile, tproxy
 	}
 	needsQUICTProxy := quicActive && (plan.QUIC == protoVerdictRelay || plan.QUIC != plan.UDP)
 	if plan.TCP == protoVerdictRelay || plan.UDP == protoVerdictRelay || needsQUICTProxy {
-		port := tproxyPorts[p.ProfileKey()]
+		if bindingKey == "" {
+			bindingKey = p.ProfileKey()
+		}
+		port := tproxyPorts[bindingKey]
+		if port <= 0 {
+			port = tproxyPorts[p.ProfileKey()]
+		}
 		if port <= 0 && cfg != nil && p == cfg.Gateway.EffectiveDefaultProfile() {
 			port = cfg.Gateway.EffectiveTProxyPort()
 		}
@@ -243,7 +253,7 @@ func blockGuardEntries(cfg *config.UserConfig) []blockGuardEntry {
 	plans := make([]profileNFTPlan, len(all))
 	lastDropIdx := -1
 	for i, r := range all {
-		plans[i] = planProfileNFT(cfg, r.EffectiveProfile(), tproxyPorts)
+		plans[i] = planProfileNFTWithKey(cfg, r.EffectiveProfile(), config.GatewayTProxyBindingKeyForRule(cfg, r), tproxyPorts)
 		if plans[i].isFullDrop() || plans[i].hasPartialDrop() {
 			lastDropIdx = i
 		}

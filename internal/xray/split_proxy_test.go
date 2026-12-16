@@ -127,8 +127,8 @@ func TestGenerateXrayJSON_SplitDefault_BalancerNoObservatoryAndDefaultQUIC(t *te
 			udpRule = r
 		}
 	}
-	if tcpRule == nil || tcpRule["outboundTag"] != "outbound-p1" {
-		t.Fatalf("expected TCP rule -> outbound-p1, got %v", tcpRule)
+	if tcpRule == nil || tcpRule["balancerTag"] != "balancer-p1-fallback-blocked" {
+		t.Fatalf("expected TCP rule -> balancer-p1-fallback-blocked, got %v", tcpRule)
 	}
 	if udpRule == nil {
 		t.Fatalf("missing UDP rule for tproxy-in")
@@ -218,8 +218,8 @@ func TestGenerateXrayJSON_QUICPolicy_TCPAndBlock_OnlyOnSplitPaths(t *testing.T) 
 						t.Errorf("%s: quic=block rule outboundTag = %v, want blocked", inbTag, quicRule["outboundTag"])
 					}
 				} else {
-					if quicRule["outboundTag"] != "outbound-p1" {
-						t.Errorf("%s: quic=tcp rule outboundTag = %v, want outbound-p1", inbTag, quicRule["outboundTag"])
+					if quicRule["balancerTag"] != "balancer-p1-fallback-blocked" {
+						t.Errorf("%s: quic=tcp rule balancerTag = %v, want balancer-p1-fallback-blocked", inbTag, quicRule["balancerTag"])
 					}
 				}
 			}
@@ -478,10 +478,10 @@ func TestGenerateXrayJSON_SplitAllowPrivateTargetsPerProtocolAndQUIC(t *testing.
 					t.Errorf("TCP relay 'pub' has AllowPrivateTargets=false; must NOT have private-IP TCP rule above private guard: %v", r)
 				}
 			} else if len(ips) == 0 {
-				if len(protos) == 1 && protos[0] == "quic" && outTag == "outbound-pub" {
+				if len(protos) == 1 && protos[0] == "quic" && (outTag == "outbound-pub" || balTag == "balancer-pub-fallback-blocked") {
 					pubQuicIdx = i
 				}
-				if netw == "tcp" && outTag == "outbound-pub" {
+				if netw == "tcp" && (outTag == "outbound-pub" || balTag == "balancer-pub-fallback-blocked") {
 					pubTCPIdx = i
 				}
 				if netw == "udp" && balTag != "" {
@@ -522,8 +522,15 @@ func TestGenerateXrayJSON_SplitFailClosedOnDisabledRelay(t *testing.T) {
 
 	parsed := decodeGeneratedXray(t, cfg)
 	routing := parsed["routing"].(map[string]interface{})
-	if bals, ok := routing["balancers"]; ok && len(bals.([]interface{})) > 0 {
-		t.Fatalf("must NOT emit balancer referencing disabled relay: %v", bals)
+	if bals, ok := routing["balancers"]; ok {
+		for _, raw := range bals.([]interface{}) {
+			b := raw.(map[string]interface{})
+			for _, sel := range toStringSlice(b["selector"]) {
+				if sel == "outbound-p2-disabled" {
+					t.Fatalf("must NOT emit balancer referencing disabled relay: %v", b)
+				}
+			}
+		}
 	}
 
 	rules := routing["rules"].([]interface{})
@@ -535,7 +542,7 @@ func TestGenerateXrayJSON_SplitFailClosedOnDisabledRelay(t *testing.T) {
 		if len(inbs) != 1 || inbs[0] != "tproxy-in" {
 			continue
 		}
-		if r["network"] == "tcp" && r["outboundTag"] == "outbound-p1" {
+		if r["network"] == "tcp" && (r["outboundTag"] == "outbound-p1" || r["balancerTag"] == "balancer-p1-fallback-blocked") {
 			foundTCP = true
 		}
 		if r["network"] == "udp" && r["outboundTag"] == "blocked" {
@@ -688,21 +695,21 @@ func TestGenerateXrayJSON_RuleLevelQUIC_NonSplitBlockDirectAndRelay(t *testing.T
 	// 1. p1 + quic=block
 	tBlock := tagByKey[cfg.Gateway.Rules[0].EffectiveProfile().ProfileKey()]
 	qIdx, cIdx, qRule, cRule, _ := findPublicRules(tBlock)
-	if !(qIdx >= 0 && cIdx > qIdx && qRule["outboundTag"] == "blocked" && cRule["outboundTag"] == "outbound-p1") {
+	if !(qIdx >= 0 && cIdx > qIdx && qRule["outboundTag"] == "blocked" && cRule["balancerTag"] == "balancer-p1-fallback-blocked") {
 		t.Errorf("p1+quic=block: qIdx=%d cIdx=%d qRule=%v cRule=%v", qIdx, cIdx, qRule, cRule)
 	}
 
 	// 2. p1 + quic=direct
 	tDirect := tagByKey[cfg.Gateway.Rules[1].EffectiveProfile().ProfileKey()]
 	qIdx, cIdx, qRule, cRule, _ = findPublicRules(tDirect)
-	if !(qIdx >= 0 && cIdx > qIdx && qRule["outboundTag"] == "direct" && cRule["outboundTag"] == "outbound-p1") {
+	if !(qIdx >= 0 && cIdx > qIdx && qRule["outboundTag"] == "direct" && cRule["balancerTag"] == "balancer-p1-fallback-blocked") {
 		t.Errorf("p1+quic=direct: qIdx=%d cIdx=%d qRule=%v cRule=%v", qIdx, cIdx, qRule, cRule)
 	}
 
 	// 3. p1 + quic=p2 -> single-selector balancer without fallbackTag
 	tRelay := tagByKey[cfg.Gateway.Rules[2].EffectiveProfile().ProfileKey()]
 	qIdx, cIdx, qRule, cRule, _ = findPublicRules(tRelay)
-	if !(qIdx >= 0 && cIdx > qIdx && cRule["outboundTag"] == "outbound-p1") {
+	if !(qIdx >= 0 && cIdx > qIdx && cRule["balancerTag"] == "balancer-p1-fallback-blocked") {
 		t.Fatalf("p1+quic=p2: qIdx=%d cIdx=%d qRule=%v cRule=%v", qIdx, cIdx, qRule, cRule)
 	}
 	balTag, _ := qRule["balancerTag"].(string)
@@ -742,7 +749,7 @@ func TestGenerateXrayJSON_RuleLevelQUIC_NonSplitBlockDirectAndRelay(t *testing.T
 	// 6. p1 + quic=tcp (non-split) -> NO QUIC rule
 	tNonSplitTCP := tagByKey[cfg.Gateway.Rules[5].EffectiveProfile().ProfileKey()]
 	qIdx, cIdx, _, cRule, _ = findPublicRules(tNonSplitTCP)
-	if qIdx >= 0 || cIdx < 0 || cRule["outboundTag"] != "outbound-p1" {
+	if qIdx >= 0 || cIdx < 0 || cRule["balancerTag"] != "balancer-p1-fallback-blocked" {
 		t.Errorf("non-split p1+quic=tcp must skip QUIC rule: qIdx=%d cIdx=%d cRule=%v", qIdx, cIdx, cRule)
 	}
 }
@@ -947,13 +954,13 @@ func TestGenerateXrayJSON_RuleLevelQUIC_OrderingAfterDomainAndDNS(t *testing.T) 
 			if len(ips) == len(privateIPCIDRs) {
 				if len(protos) == 1 && protos[0] == "quic" && r["outboundTag"] == "blocked" {
 					privQuicIdx = i
-				} else if len(protos) == 0 && len(doms) == 0 && r["outboundTag"] == "outbound-p1" {
+				} else if len(protos) == 0 && len(doms) == 0 && (r["outboundTag"] == "outbound-p1" || r["balancerTag"] == "balancer-p1-fallback-blocked") {
 					privCatchIdx = i
 				}
 			} else if len(ips) == 0 && r["port"] == nil {
 				if len(protos) == 1 && protos[0] == "quic" && r["outboundTag"] == "blocked" {
 					pubQuicIdx = i
-				} else if len(protos) == 0 && len(doms) == 0 && r["outboundTag"] == "outbound-p1" {
+				} else if len(protos) == 0 && len(doms) == 0 && (r["outboundTag"] == "outbound-p1" || r["balancerTag"] == "balancer-p1-fallback-blocked") {
 					pubCatchIdx = i
 				}
 			}
@@ -1043,7 +1050,7 @@ func TestGenerateXrayJSON_RuleLevelQUIC_AllowPrivateAndFailClosed(t *testing.T) 
 				if len(protos) == 1 && protos[0] == "quic" && r["outboundTag"] == "direct" {
 					r1PrivQuicDirect = i
 				}
-				if len(protos) == 0 && r["outboundTag"] == "outbound-priv" {
+				if len(protos) == 0 && (r["outboundTag"] == "outbound-priv" || r["balancerTag"] == "balancer-priv-fallback-pub") {
 					r1PrivBase = i
 				}
 			}
@@ -1091,7 +1098,7 @@ func TestGenerateXrayJSON_RuleLevelQUIC_LocalDirectAndRelayBlock(t *testing.T) {
 		wantCatchAll   string
 	}{
 		{name: "local direct quic=block", localRelay: "direct", wantDNSDirect: true, wantCatchAll: "direct"},
-		{name: "local p1 quic=block", localRelay: "p1", wantDNSDirect: false, wantCatchAll: "outbound-p1"},
+		{name: "local p1 quic=block", localRelay: "p1", wantDNSDirect: false, wantCatchAll: "balancer-p1-fallback-direct"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := &config.UserConfig{
@@ -1137,6 +1144,9 @@ func TestGenerateXrayJSON_RuleLevelQUIC_LocalDirectAndRelayBlock(t *testing.T) {
 				} else if r["port"] == nil && r["network"] == nil {
 					pubCatchIdx = i
 					catchOut, _ = r["outboundTag"].(string)
+					if catchOut == "" {
+						catchOut, _ = r["balancerTag"].(string)
+					}
 				}
 			}
 			if foundDirectDNS != tc.wantDNSDirect {

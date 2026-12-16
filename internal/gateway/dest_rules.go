@@ -70,7 +70,10 @@ func planDestRules(cfg *config.UserConfig, tproxyPorts map[string]int) []destAct
 		a := destAction{rule: r, match: match, hasL4: hasL4, verdict: classifyProtoTarget(cfg, r.Target)}
 		switch a.verdict {
 		case protoVerdictRelay:
-			a.port = tproxyPorts[config.DestRuleProfile(r).ProfileKey()]
+			a.port = tproxyPorts[config.GatewayTProxyBindingKeyForDestRule(cfg, r)]
+			if a.port <= 0 {
+				a.port = tproxyPorts[config.DestRuleProfile(r).ProfileKey()]
+			}
 			if a.port <= 0 {
 				a.verdict = protoVerdictBlock
 			}

@@ -1190,3 +1190,72 @@ func TestControllerTransientOverrideErrorPreservesCandidate(t *testing.T) {
 		t.Fatalf("expected c2 to be preserved and tried next, got %q", got)
 	}
 }
+
+func TestControllerOrderedPrefixBeforeRandomPool(t *testing.T) {
+	for seed := int64(1); seed <= 8; seed++ {
+		clk := newFakeClock(time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC))
+		prober := &fakeProber{}
+		prober.SetDefault(errors.New("all down"))
+		api := newFakeBalancerAPI()
+
+		ctrl := NewController(Options{
+			Specs: []Spec{{
+				BalancerTag:      "bal-prefix",
+				PrimaryAlias:     "hy2-relay",
+				Strategy:         StrategyRandom,
+				Candidates:       []string{"hk-relay", "jp1", "jp2", "sg1"},
+				OrderedPrefixLen: 1,
+				TerminalTarget:   "block",
+			}},
+			Prober:          prober,
+			BalancerAPI:     api,
+			Clock:           clk,
+			Rand:            rand.New(rand.NewSource(seed)),
+			SwitchJitterMin: -1,
+			SwitchJitterMax: -1,
+		})
+		ctrl.Start(context.Background())
+
+		// First hop must always be the ordered prefix "outbound-hk-relay" regardless of RNG seed.
+		for i := 1; i <= 3; i++ {
+			emitXrayDialFailure(ctrl, i, "outbound-hy2-relay", "connection refused")
+		}
+		waitIdle(t, ctrl)
+		if got := api.CurrentOverride("bal-prefix"); got != "outbound-hk-relay" {
+			ctrl.Stop()
+			t.Fatalf("seed %d: expected ordered prefix outbound-hk-relay first, got %q", seed, got)
+		}
+
+		// Remaining 3 hops must cover jp1, jp2, sg1 without repeats.
+		seen := make(map[string]bool)
+		currentOut := "outbound-hk-relay"
+		for hop := 1; hop <= 3; hop++ {
+			for i := 1; i <= 3; i++ {
+				emitXrayDialFailure(ctrl, hop*10+i, currentOut, "connection refused")
+			}
+			waitIdle(t, ctrl)
+			nextOut := api.CurrentOverride("bal-prefix")
+			if nextOut != "outbound-jp1" && nextOut != "outbound-jp2" && nextOut != "outbound-sg1" {
+				ctrl.Stop()
+				t.Fatalf("seed %d hop %d: unexpected pool candidate %q", seed, hop, nextOut)
+			}
+			if seen[nextOut] {
+				ctrl.Stop()
+				t.Fatalf("seed %d hop %d: repeated candidate %q", seed, hop, nextOut)
+			}
+			seen[nextOut] = true
+			currentOut = nextOut
+		}
+
+		// Exhausting all candidates enters terminal blocked.
+		for i := 1; i <= 3; i++ {
+			emitXrayDialFailure(ctrl, 100+i, currentOut, "connection refused")
+		}
+		waitIdle(t, ctrl)
+		if got := api.CurrentOverride("bal-prefix"); got != "blocked" {
+			ctrl.Stop()
+			t.Fatalf("seed %d: expected blocked after exhausting prefix + pool, got %q", seed, got)
+		}
+		ctrl.Stop()
+	}
+}

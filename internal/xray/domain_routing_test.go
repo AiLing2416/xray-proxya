@@ -117,6 +117,7 @@ func TestGenerateXrayJSON_DomainRules_SniffingOutboundsAndTwoPhaseOrdering(t *te
 			LocalEnabled:    true,
 			LANEnabled:      true,
 			RelayAlias:      "relay-b",
+			FailoverMode:    config.FailoverModeOff,
 			BypassCountries: []string{"CN"},
 			Rules: []config.GatewayRule{
 				{Interface: "eth2", Target: "relay-src"},

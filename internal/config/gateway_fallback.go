@@ -1,6 +1,8 @@
 package config
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"strings"
 )
@@ -486,4 +488,192 @@ func (r GatewayDomainRule) ResolveFallbackChain() FallbackChain {
 // Dest rules do NOT participate in implicit hierarchical fallback (fail-closed by default).
 func (r GatewayDestRule) ResolveFallbackChain() FallbackChain {
 	return resolveFallbackChain("", r.Target, r.Fallback, "", "", "")
+}
+
+// GatewayTProxyBindingWithChains pairs a GatewayTProxyBinding with its resolved
+// per-protocol fallback chains so Xray config generation and balancer specs can
+// emit distinct balancers for profiles that share primary targets but differ in fallback.
+type GatewayTProxyBindingWithChains struct {
+	Binding            GatewayTProxyBinding
+	TCPChain           FallbackChain
+	UDPChain           FallbackChain
+	QUICChain          FallbackChain
+	DestOnlyNoFallback bool
+	fullKey            string
+}
+
+func fallbackChainSig(c FallbackChain) string {
+	return fmt.Sprintf("%s:%d:%s:%s", c.Strategy, c.OrderedLen, strings.Join(c.Candidates, ","), c.Terminal)
+}
+
+func fallbackSigHash(sig string) string {
+	sum := sha256.Sum256([]byte(sig))
+	return hex.EncodeToString(sum[:4])
+}
+
+func profileFullBindingKey(p GatewayRouteProfile, tcpC, udpC, quicC FallbackChain, failoverEnabled bool) (baseKey string, fbSig string, fullKey string) {
+	baseKey = p.ProfileKey()
+	if !failoverEnabled {
+		return baseKey, "", baseKey
+	}
+	fbSig = fallbackChainSig(tcpC) + "|" + fallbackChainSig(udpC) + "|" + fallbackChainSig(quicC)
+	return baseKey, fbSig, baseKey + "|" + fbSig
+}
+
+func resolveGatewayTProxyEntries(userCfg *UserConfig, basePort int) []GatewayTProxyBindingWithChains {
+	if userCfg == nil {
+		return nil
+	}
+	if basePort <= 0 {
+		basePort = userCfg.Gateway.EffectiveTProxyPort()
+	}
+	gw := userCfg.Gateway
+	globalQUIC := gw.EffectiveQUICPolicy()
+	failoverEnabled := gw.EffectiveFailoverMode() != FailoverModeOff
+
+	var entries []GatewayTProxyBindingWithChains
+	seenFull := make(map[string]int)
+	usedBaseKey := make(map[string]bool)
+
+	addEntry := func(p GatewayRouteProfile, tcpC, udpC, quicC FallbackChain, destOnlyNoFallback bool) {
+		if !p.NeedsTProxy(globalQUIC) {
+			return
+		}
+		baseKey, fbSig, fullKey := profileFullBindingKey(p, tcpC, udpC, quicC, failoverEnabled)
+		if existingIdx, ok := seenFull[fullKey]; ok {
+			if !destOnlyNoFallback {
+				entries[existingIdx].DestOnlyNoFallback = false
+			}
+			return
+		}
+		idx := len(entries)
+		seenFull[fullKey] = idx
+		key := baseKey
+		if usedBaseKey[baseKey] {
+			key = baseKey + "|fb:" + fallbackSigHash(fbSig)
+		} else {
+			usedBaseKey[baseKey] = true
+		}
+		entries = append(entries, GatewayTProxyBindingWithChains{
+			Binding: GatewayTProxyBinding{
+				Key:     key,
+				Port:    basePort + idx,
+				IsBase:  idx == 0,
+				Profile: p,
+			},
+			TCPChain:           tcpC,
+			UDPChain:           udpC,
+			QUICChain:          quicC,
+			DestOnlyNoFallback: destOnlyNoFallback,
+			fullKey:            fullKey,
+		})
+	}
+
+	addEntry(
+		gw.EffectiveDefaultProfile(),
+		gw.ResolveDefaultFallbackChain("tcp"),
+		gw.ResolveDefaultFallbackChain("udp"),
+		gw.ResolveDefaultFallbackChain("quic"),
+		false,
+	)
+	if gw.LocalEnabled || gw.HasExplicitLocalProfile() {
+		addEntry(
+			gw.EffectiveLocalProfile(),
+			gw.ResolveLocalFallbackChain("tcp"),
+			gw.ResolveLocalFallbackChain("udp"),
+			gw.ResolveLocalFallbackChain("quic"),
+			false,
+		)
+	}
+	for _, iface := range gw.sortedZoneDefaultInterfaces() {
+		addEntry(
+			gw.EffectiveZoneDefaultProfile(iface),
+			gw.ResolveZoneDefaultFallbackChain(iface, "tcp"),
+			gw.ResolveZoneDefaultFallbackChain(iface, "udp"),
+			gw.ResolveZoneDefaultFallbackChain(iface, "quic"),
+			false,
+		)
+	}
+	for _, rule := range gw.Rules {
+		addEntry(
+			rule.EffectiveProfile(),
+			gw.ResolveRuleFallbackChain(rule, "tcp"),
+			gw.ResolveRuleFallbackChain(rule, "udp"),
+			gw.ResolveRuleFallbackChain(rule, "quic"),
+			false,
+		)
+	}
+	for _, rule := range gw.DestRules {
+		dc := rule.ResolveFallbackChain()
+		addEntry(DestRuleProfile(rule), dc, dc, dc, strings.TrimSpace(rule.Fallback) == "")
+	}
+	return entries
+}
+
+// ResolveGatewayTProxyBindingsWithBase returns the deterministically ordered TProxy bindings
+// along with their resolved per-protocol fallback chains.
+func ResolveGatewayTProxyBindingsWithBase(userCfg *UserConfig, basePort int) []GatewayTProxyBindingWithChains {
+	return resolveGatewayTProxyEntries(userCfg, basePort)
+}
+
+func lookupGatewayTProxyBindingKey(userCfg *UserConfig, p GatewayRouteProfile, tcpC, udpC, quicC FallbackChain) string {
+	baseKey := p.ProfileKey()
+	if userCfg == nil {
+		return baseKey
+	}
+	failoverEnabled := userCfg.Gateway.EffectiveFailoverMode() != FailoverModeOff
+	_, _, fullKey := profileFullBindingKey(p, tcpC, udpC, quicC, failoverEnabled)
+	for _, e := range resolveGatewayTProxyEntries(userCfg, userCfg.Gateway.EffectiveTProxyPort()) {
+		if e.fullKey == fullKey {
+			return e.Binding.Key
+		}
+	}
+	return baseKey
+}
+
+// GatewayTProxyBindingKeyForDefault returns the TProxy binding key for the global default profile.
+func GatewayTProxyBindingKeyForDefault(userCfg *UserConfig) string {
+	if userCfg == nil {
+		return ""
+	}
+	gw := userCfg.Gateway
+	return lookupGatewayTProxyBindingKey(userCfg, gw.EffectiveDefaultProfile(), gw.ResolveDefaultFallbackChain("tcp"), gw.ResolveDefaultFallbackChain("udp"), gw.ResolveDefaultFallbackChain("quic"))
+}
+
+// GatewayTProxyBindingKeyForLocal returns the TProxy binding key for the local host profile.
+func GatewayTProxyBindingKeyForLocal(userCfg *UserConfig) string {
+	if userCfg == nil {
+		return ""
+	}
+	gw := userCfg.Gateway
+	return lookupGatewayTProxyBindingKey(userCfg, gw.EffectiveLocalProfile(), gw.ResolveLocalFallbackChain("tcp"), gw.ResolveLocalFallbackChain("udp"), gw.ResolveLocalFallbackChain("quic"))
+}
+
+// GatewayTProxyBindingKeyForZone returns the TProxy binding key for the given LAN interface's zone default.
+func GatewayTProxyBindingKeyForZone(userCfg *UserConfig, iface string) string {
+	if userCfg == nil {
+		return ""
+	}
+	gw := userCfg.Gateway
+	return lookupGatewayTProxyBindingKey(userCfg, gw.EffectiveZoneDefaultProfile(iface), gw.ResolveZoneDefaultFallbackChain(iface, "tcp"), gw.ResolveZoneDefaultFallbackChain(iface, "udp"), gw.ResolveZoneDefaultFallbackChain(iface, "quic"))
+}
+
+// GatewayTProxyBindingKeyForRule returns the TProxy binding key for a GatewayRule.
+func GatewayTProxyBindingKeyForRule(userCfg *UserConfig, rule GatewayRule) string {
+	p := rule.EffectiveProfile()
+	if userCfg == nil {
+		return p.ProfileKey()
+	}
+	gw := userCfg.Gateway
+	return lookupGatewayTProxyBindingKey(userCfg, p, gw.ResolveRuleFallbackChain(rule, "tcp"), gw.ResolveRuleFallbackChain(rule, "udp"), gw.ResolveRuleFallbackChain(rule, "quic"))
+}
+
+// GatewayTProxyBindingKeyForDestRule returns the TProxy binding key for a GatewayDestRule.
+func GatewayTProxyBindingKeyForDestRule(userCfg *UserConfig, rule GatewayDestRule) string {
+	p := DestRuleProfile(rule)
+	if userCfg == nil {
+		return p.ProfileKey()
+	}
+	dc := rule.ResolveFallbackChain()
+	return lookupGatewayTProxyBindingKey(userCfg, p, dc, dc, dc)
 }
