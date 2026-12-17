@@ -95,6 +95,7 @@ const (
 	inputSetGuestOutbound
 	inputSetGuestEndpoint
 	inputBypassCountries
+	inputGatewayField
 )
 
 type statsMsg struct {
@@ -154,64 +155,64 @@ type relayTestMsg struct {
 }
 
 type Model struct {
-	active             *config.UserConfig
-	staging            *config.UserConfig
-	currentTab         sessionTab
-	cursor             int
-	listScroll         int
-	statusScroll       int
-	width              int
-	height             int
-	directStat         int64
-	relayStat          int64
-	coreActive         bool
-	corePID            int
-	lastStats          map[string]int64
-	relayResults       map[string]relayTestMsg
-	relayTestMap       map[string]string
-	relayInfoMap       map[string]string
-	relaySpeedMap      map[string]string
-	relayViewMode      map[string]string
-	relayLoading       string
-	portBuffer         string
-	detailScroll       int
-	cachedIP           string
-	localIP            string
-	useLocalIP         bool
-	serviceState       xray.ServiceState
-	managedServices    []ManagedServiceItem
-	serviceFollow      bool
-	serviceLogs        string
-	relayAlias         string
+	active          *config.UserConfig
+	staging         *config.UserConfig
+	currentTab      sessionTab
+	cursor          int
+	listScroll      int
+	statusScroll    int
+	width           int
+	height          int
+	directStat      int64
+	relayStat       int64
+	coreActive      bool
+	corePID         int
+	lastStats       map[string]int64
+	relayResults    map[string]relayTestMsg
+	relayTestMap    map[string]string
+	relayInfoMap    map[string]string
+	relaySpeedMap   map[string]string
+	relayViewMode   map[string]string
+	relayLoading    string
+	portBuffer      string
+	detailScroll    int
+	cachedIP        string
+	localIP         string
+	useLocalIP      bool
+	serviceState    xray.ServiceState
+	managedServices []ManagedServiceItem
+	serviceFollow   bool
+	serviceLogs     string
+	relayAlias      string
 
 	// Unified transient notice in info bar (1s overlay)
-	transientMsg       string
-	transientUntil     time.Time
+	transientMsg   string
+	transientUntil time.Time
 
 	// Temporary override info (e.g. in-flight testing state or exit != 0 output)
-	overrideMsg        string
+	overrideMsg string
 
 	// Large info pane (40% height)
-	largeInfo          bool
+	largeInfo bool
 	// Transient feedback manager
-	flash              *FlashManager
+	flash *FlashManager
 
 	// In-bar input mode
-	inputMode          inputMode
-	textInput          textinput.Model
+	inputMode            inputMode
+	textInput            textinput.Model
 	inputValidationError string
 
 	// In-bar selection mode
-	infoSelectMode     bool
-	infoSelectTitle    string
-	infoSelectChoices  []string
-	infoSelectIdx      int
-	infoSelectMulti    bool         // checkbox mode: Space toggles, Enter confirms
-	infoSelectChecked  map[int]bool // checked choice indices in multi mode
-	infoSelectTarget   string // "guest-outbound-choice", "guest-endpoint-choice", "gw-state", "gw-dns-mode", "gw-iface", "gw-relay"
+	infoSelectMode    bool
+	infoSelectTitle   string
+	infoSelectChoices []string
+	infoSelectIdx     int
+	infoSelectMulti   bool         // checkbox mode: Space toggles, Enter confirms
+	infoSelectChecked map[int]bool // checked choice indices in multi mode
+	infoSelectTarget  string       // "guest-outbound-choice", "guest-endpoint-choice", "gw-state", "gw-dns-mode", "gw-iface", "gw-relay"
 
 	// Logs in info bar
-	infoShowLogs       bool
+	infoShowLogs bool
 
 	// Service configuration management (two-tier in-bar tree)
 	servicePropMode        bool
@@ -236,12 +237,28 @@ type Model struct {
 	relayValidationError string
 
 	// Gateway runtime flags
-	gwNftables         bool
-	gwTProxy           bool
-	gwTun              bool
-	gwForward          bool
-	gwLocalTestIP      string
-	gwLANTestIP        string
+	gwNftables    bool
+	gwTProxy      bool
+	gwTun         bool
+	gwForward     bool
+	gwLocalTestIP string
+	gwLANTestIP   string
+
+	// Gateway stage-1 field editing / search
+	gwInputKey         string // registry key being text-edited (inputGatewayField)
+	gwSearchMode       bool
+	gwSearchQuery      string
+	gwSearchCandidates []int // field indices matching the query
+	gwSearchIdx        int   // index into candidates highlighted in info pane
+
+	// Gateway stage-2 rule-collection editor (entered from Rules row)
+	gwRuleMode            bool
+	gwRuleEdit            bool
+	gwRuleIsNew           bool
+	gwRuleKind            gwRuleKind
+	gwRuleIdx             int
+	gwRuleOldLine         string // formatted line before edit ("" when adding)
+	gwRuleValidationError string
 }
 
 func (m *Model) setNotice(msg string) tea.Cmd {
@@ -698,6 +715,63 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 		// -------------------------------------------------------------
+		// 0. GATEWAY RULE-COLLECTION EDITOR (stage 2)
+		// -------------------------------------------------------------
+		if m.gwRuleMode {
+			return m.handleGatewayRuleKey(msg, s)
+		}
+
+		// -------------------------------------------------------------
+		// 0b. GATEWAY FIELD SEARCH MODE
+		// -------------------------------------------------------------
+		if m.gwSearchMode {
+			switch s {
+			case "esc":
+				m.gwSearchMode = false
+				m.gwSearchQuery = ""
+				m.gwSearchCandidates = nil
+				m.gwSearchIdx = 0
+				m.textInput.Blur()
+				return m, nil
+			case "enter":
+				if len(m.gwSearchCandidates) > 0 && m.gwSearchIdx >= 0 && m.gwSearchIdx < len(m.gwSearchCandidates) {
+					m.cursor = gatewayFieldRow(m.gwSearchCandidates[m.gwSearchIdx])
+					m.clampListScroll(gatewayRowCount())
+				}
+				m.gwSearchMode = false
+				m.gwSearchQuery = ""
+				m.gwSearchCandidates = nil
+				m.gwSearchIdx = 0
+				m.textInput.Blur()
+				m.overrideMsg = ""
+				return m, nil
+			case "up", "k":
+				if len(m.gwSearchCandidates) > 0 {
+					m.gwSearchIdx = (m.gwSearchIdx - 1 + len(m.gwSearchCandidates)) % len(m.gwSearchCandidates)
+				}
+				return m, nil
+			case "down", "j":
+				if len(m.gwSearchCandidates) > 0 {
+					m.gwSearchIdx = (m.gwSearchIdx + 1) % len(m.gwSearchCandidates)
+				}
+				return m, nil
+			case "backspace":
+				if len(m.gwSearchQuery) > 0 {
+					r := []rune(m.gwSearchQuery)
+					m.gwSearchQuery = string(r[:len(r)-1])
+				}
+				m.refreshGatewaySearch()
+				return m, nil
+			default:
+				if len(s) == 1 {
+					m.gwSearchQuery += s
+					m.refreshGatewaySearch()
+				}
+				return m, nil
+			}
+		}
+
+		// -------------------------------------------------------------
 		// 1. IN-BAR INPUT MODE HANDLING
 		// -------------------------------------------------------------
 		if m.inputMode != inputNone {
@@ -1139,7 +1213,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 
 		case "a", "A":
-			if m.servicePropMode || m.servicePropEdit || m.inputMode != inputNone || m.infoSelectMode {
+			if m.servicePropMode || m.servicePropEdit || m.inputMode != inputNone || m.infoSelectMode || m.gwSearchMode || m.gwRuleMode {
 				return m, nil
 			}
 			if m.currentTab == tabService {
@@ -1147,10 +1221,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					return m, nil
 				}
 			}
+			if m.currentTab == tabGateway {
+				if conflicts := gatewayConflicts(); len(conflicts) > 0 {
+					m.setOverride("Apply blocked: AUTO-CONFIG conflicts in gateway.conf.staging:\n" + strings.Join(conflicts, "\n") + "\nMove the line into the AUTO-CONFIG block or delete it, then retry.")
+					return m, m.setNotice("apply blocked by AUTO-CONFIG conflict")
+				}
+			}
 			return m, m.performApply()
 
 		case "u", "U":
-			if m.servicePropMode || m.servicePropEdit || m.inputMode != inputNone || m.infoSelectMode {
+			if m.servicePropMode || m.servicePropEdit || m.inputMode != inputNone || m.infoSelectMode || m.gwRuleMode {
 				return m, nil
 			}
 			if m.currentTab == tabService {
@@ -1794,7 +1874,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// GATEWAY TAB
 		// =============================================================
 		case tabGateway:
-			gwCount := gwRowMax + 1
+			gwCount := gatewayRowCount()
 			switch s {
 			case "up", "k":
 				m.moveListCursor(-1, gwCount)
@@ -1826,6 +1906,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.overrideMsg = ""
 				return m, nil
 
+			case "/":
+				m.gwSearchMode = true
+				m.gwSearchQuery = ""
+				m.refreshGatewaySearch()
+				m.textInput.SetValue("")
+				m.textInput.Focus()
+				m.overrideMsg = ""
+				return m, nil
+
 			case " ":
 				if m.cursor == gwRowRules {
 					isActive := m.gwNftables && m.gwTProxy && m.gwForward
@@ -1836,125 +1925,182 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						noticeCmd := m.setNotice("Applying 'gateway up' runtime rules...")
 						return m, tea.Batch(runGatewayUp(m.active), noticeCmd)
 					}
-				} else if m.cursor == gwRowTUN && m.staging != nil {
-					m.staging.Gateway.TUNEnabled = !m.staging.Gateway.EffectiveTUNEnabled()
-					m.staging.Gateway.Mode = ""
-					m.staging.SaveEx(true)
-					m.overrideMsg = ""
-					return m, nil
-				} else if m.cursor == gwRowLocal && m.staging != nil {
-					m.staging.Gateway.LocalEnabled = !m.staging.Gateway.LocalEnabled
-					m.staging.SaveEx(true)
-					m.overrideMsg = ""
-					return m, nil
-				} else if m.cursor == gwRowLAN && m.staging != nil {
-					m.staging.Gateway.LANEnabled = !m.staging.Gateway.LANEnabled
-					m.staging.SaveEx(true)
-					m.overrideMsg = ""
-					return m, nil
-				} else if m.cursor == gwRowNAT && m.staging != nil {
-					m.staging.Gateway.NATDisabled = !m.staging.Gateway.NATDisabled
-					m.staging.SaveEx(true)
-					m.overrideMsg = ""
-					return m, nil
+				}
+				if m.staging != nil {
+					if f := gatewayFieldAt(m.cursor); f != nil && f.Kind == gwKindBool {
+						cur := f.Get(&m.staging.Gateway)
+						newVal := "false"
+						if cur != "true" {
+							newVal = "true"
+						}
+						if err := persistGatewayField(m.staging, f, newVal); err != nil {
+							m.setOverride(fmt.Sprintf("Gateway field %s rejected:\n%v", f.Label, err))
+							return m, m.setNotice("invalid gateway value")
+						}
+						m.overrideMsg = ""
+						return m, m.setNotice(fmt.Sprintf("%s => %s", f.Label, newVal))
+					}
+				}
+				return m, nil
+
+			case "left", "h", "right", "l":
+				// Quick-cycle enum/relay fields without opening the selector.
+				if m.staging != nil {
+					if f := gatewayFieldAt(m.cursor); f != nil {
+						var choices []string
+						switch f.Kind {
+						case gwKindEnum:
+							choices = f.Choices
+						case gwKindRelay:
+							choices = relayChoices(m.staging)
+						}
+						if len(choices) > 0 {
+							cur := f.Get(&m.staging.Gateway)
+							idx := -1
+							for i, c := range choices {
+								if c == cur {
+									idx = i
+									break
+								}
+							}
+							if s == "left" || s == "h" {
+								if idx <= 0 {
+									idx = len(choices) - 1
+								} else {
+									idx--
+								}
+							} else {
+								if idx < 0 || idx == len(choices)-1 {
+									idx = 0
+								} else {
+									idx++
+								}
+							}
+							if err := persistGatewayField(m.staging, f, choices[idx]); err != nil {
+								m.setOverride(fmt.Sprintf("Gateway field %s rejected:\n%v", f.Label, err))
+								return m, m.setNotice("invalid gateway value")
+							}
+							m.overrideMsg = ""
+							return m, m.setNotice(fmt.Sprintf("%s => %s", f.Label, choices[idx]))
+						}
+					}
 				}
 				return m, nil
 
 			case "enter":
-				if m.cursor == gwRowState && m.staging != nil {
-					choices := []string{"disabled", "forward-only", "proxy"}
-					m.infoSelectMode = true
-					m.infoSelectTitle = "Gateway State"
-					m.infoSelectChoices = choices
-					m.infoSelectTarget = "gw-state"
-					m.infoSelectIdx = 0
-					m.overrideMsg = ""
-					for i, c := range choices {
-						if c == m.staging.Gateway.State {
-							m.infoSelectIdx = i
-							break
+				if m.cursor == gatewayRulesRow() {
+					m.enterGatewayRules()
+					return m, nil
+				}
+				if m.staging != nil {
+					if f := gatewayFieldAt(m.cursor); f != nil {
+						switch f.Kind {
+						case gwKindBool:
+							cur := f.Get(&m.staging.Gateway)
+							newVal := "false"
+							if cur != "true" {
+								newVal = "true"
+							}
+							if err := persistGatewayField(m.staging, f, newVal); err != nil {
+								m.setOverride(fmt.Sprintf("Gateway field %s rejected:\n%v", f.Label, err))
+								return m, m.setNotice("invalid gateway value")
+							}
+							m.overrideMsg = ""
+							return m, m.setNotice(fmt.Sprintf("%s => %s", f.Label, newVal))
+						case gwKindEnum:
+							choices := append([]string{}, f.Choices...)
+							m.infoSelectMode = true
+							m.infoSelectMulti = false
+							m.infoSelectChecked = nil
+							m.infoSelectTitle = f.Label
+							m.infoSelectChoices = choices
+							m.infoSelectTarget = "gw-field:" + f.Key
+							m.infoSelectIdx = 0
+							cur := f.Get(&m.staging.Gateway)
+							for i, c := range choices {
+								if c == cur {
+									m.infoSelectIdx = i
+									break
+								}
+							}
+							m.overrideMsg = ""
+						case gwKindRelay:
+							m.infoSelectMode = true
+							m.infoSelectMulti = false
+							m.infoSelectChecked = nil
+							m.infoSelectTitle = f.Label
+							m.infoSelectChoices = relayChoices(m.staging)
+							m.infoSelectTarget = "gw-field:" + f.Key
+							m.infoSelectIdx = 0
+							cur := f.Get(&m.staging.Gateway)
+							for i, c := range m.infoSelectChoices {
+								if c == cur {
+									m.infoSelectIdx = i
+									break
+								}
+							}
+							m.overrideMsg = ""
+						case gwKindMultiIface:
+							choices, checked := interfaceChoices(localInterfaceNames(), splitCSVField(f.Get(&m.staging.Gateway)))
+							m.infoSelectMode = true
+							m.infoSelectMulti = true
+							m.infoSelectChecked = checked
+							m.infoSelectTitle = f.Label
+							m.infoSelectChoices = choices
+							m.infoSelectTarget = "gw-field:" + f.Key
+							m.infoSelectIdx = 0
+							m.overrideMsg = ""
+						case gwKindWanIface:
+							cur := normalizeWAN(m.staging.Gateway.WANInterface)
+							choices := []string{wanAuto}
+							choices = append(choices, localInterfaceNames()...)
+							m.infoSelectMulti = false
+							m.infoSelectChecked = nil
+							m.infoSelectIdx = 0
+							found := false
+							for i, c := range choices {
+								if c == cur {
+									m.infoSelectIdx = i
+									found = true
+									break
+								}
+							}
+							if !found {
+								choices = append(choices, cur+missingSuffix)
+								m.infoSelectIdx = len(choices) - 1
+							}
+							m.infoSelectMode = true
+							m.infoSelectTitle = f.Label
+							m.infoSelectChoices = choices
+							m.infoSelectTarget = "gw-field:" + f.Key
+							m.overrideMsg = ""
+						case gwKindText, gwKindInt, gwKindList:
+							m.gwInputKey = f.Key
+							if f.Key == "bypass_countries" {
+								m.startInput(inputBypassCountries, "Bypass Countries (comma separated, e.g. CN)", strings.Join(m.staging.Gateway.BypassCountries, ", "))
+							} else {
+								m.startInput(inputGatewayField, f.Label, f.Get(&m.staging.Gateway))
+							}
+						case gwKindPreview:
+							m.setOverride(fmt.Sprintf("%s is derived from gateway.conf rules.\nEdit the `local -> ...` / `zone <name> -> ...` lines, then apply.", f.Label))
+							return m, m.setNotice("preview only")
 						}
 					}
-				} else if m.cursor == gwRowDNSMode && m.staging != nil {
-					choices := []string{config.DNSModeIntercept, config.DNSModeLocal, config.DNSModeOff}
-					m.infoSelectMode = true
-					m.infoSelectTitle = "DNS Mode"
-					m.infoSelectChoices = choices
-					m.infoSelectTarget = "gw-dns-mode"
-					m.infoSelectIdx = 0
-					m.overrideMsg = ""
-					curMode := m.staging.Gateway.EffectiveDNSMode()
-					for i, c := range choices {
-						if c == curMode {
-							m.infoSelectIdx = i
-							break
-						}
-					}
-				} else if m.cursor == gwRowLANIface && m.staging != nil {
-					choices, checked := interfaceChoices(localInterfaceNames(), m.staging.Gateway.EffectiveLANInterfaces())
-					m.infoSelectMode = true
-					m.infoSelectMulti = true
-					m.infoSelectChecked = checked
-					m.infoSelectTitle = "LAN Interface"
-					m.infoSelectChoices = choices
-					m.infoSelectTarget = "gw-iface"
-					m.infoSelectIdx = 0
-					m.overrideMsg = ""
-				} else if m.cursor == gwRowWANIface && m.staging != nil {
-					cur := normalizeWAN(m.staging.Gateway.WANInterface)
-					choices := []string{wanAuto}
-					choices = append(choices, localInterfaceNames()...)
-					m.infoSelectMulti = false
-					m.infoSelectIdx = 0
-					found := false
-					for i, c := range choices {
-						if c == cur {
-							m.infoSelectIdx = i
-							found = true
-							break
-						}
-					}
-					if !found {
-						choices = append(choices, cur+missingSuffix)
-						m.infoSelectIdx = len(choices) - 1
-					}
-					m.infoSelectMode = true
-					m.infoSelectTitle = "WAN Interface"
-					m.infoSelectChoices = choices
-					m.infoSelectTarget = "gw-wan"
-					m.overrideMsg = ""
-				} else if m.cursor == gwRowRelay && m.staging != nil {
-					choices := []string{"direct"}
-					for _, co := range m.staging.CustomOutbounds {
-						choices = append(choices, co.Alias)
-					}
-					m.infoSelectMode = true
-					m.infoSelectTitle = "Outbound Relay"
-					m.infoSelectChoices = choices
-					m.infoSelectTarget = "gw-relay"
-					m.infoSelectIdx = 0
-					m.overrideMsg = ""
-					for i, c := range choices {
-						if c == m.staging.Gateway.RelayAlias {
-							m.infoSelectIdx = i
-							break
-						}
-					}
-				} else if m.cursor == gwRowBypass && m.staging != nil {
-					m.startInput(inputBypassCountries, "Bypass Countries (comma separated, e.g. CN)", strings.Join(m.staging.Gateway.BypassCountries, ", "))
 				}
 				return m, nil
 
 			case "t", "T":
-				if m.cursor == gwRowLocal {
-					m.gwLocalTestIP = "testing..."
-					noticeCmd := m.setNotice("Testing local proxy IP...")
-					return m, tea.Batch(testLocalProxy(m.active), noticeCmd)
-				}
-				if m.cursor == gwRowLAN {
-					m.gwLANTestIP = "testing..."
-					noticeCmd := m.setNotice("Testing simulated LAN IP...")
-					return m, tea.Batch(testLANGateway(m.active), noticeCmd)
+				if f := gatewayFieldAt(m.cursor); f != nil {
+					if f.Key == "local" {
+						m.gwLocalTestIP = "testing..."
+						noticeCmd := m.setNotice("Testing local proxy IP...")
+						return m, tea.Batch(testLocalProxy(m.active), noticeCmd)
+					}
+					if f.Key == "lan" {
+						m.gwLANTestIP = "testing..."
+						noticeCmd := m.setNotice("Testing simulated LAN IP...")
+						return m, tea.Batch(testLANGateway(m.active), noticeCmd)
+					}
 				}
 				return m, nil
 			}
@@ -1977,6 +2123,7 @@ func (m *Model) nextTab() {
 			m.servicePropMode = false
 			m.servicePropEdit = false
 			m.serviceValidationError = ""
+			m.exitGatewayRules()
 			m.overrideMsg = ""
 			return
 		}
@@ -1997,6 +2144,7 @@ func (m *Model) prevTab() {
 			m.servicePropMode = false
 			m.servicePropEdit = false
 			m.serviceValidationError = ""
+			m.exitGatewayRules()
 			m.overrideMsg = ""
 			return
 		}
@@ -2204,13 +2352,35 @@ func (m Model) submitInput() (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if m.staging != nil {
-			m.staging.Gateway.BypassCountries = codes
-			m.staging.SaveEx(true)
+			if f := gatewayFieldByKey("bypass_countries"); f != nil {
+				if perr := persistGatewayField(m.staging, f, strings.Join(codes, ", ")); perr != nil {
+					m.inputValidationError = perr.Error()
+					return m, nil
+				}
+			} else {
+				m.staging.Gateway.BypassCountries = codes
+				m.staging.SaveEx(true)
+			}
 		}
 		m.inputMode = inputNone
 		m.inputValidationError = ""
 		m.overrideMsg = ""
 		return m, nil
+
+	case inputGatewayField:
+		f := gatewayFieldByKey(m.gwInputKey)
+		if f == nil || m.staging == nil {
+			m.inputMode = inputNone
+			return m, nil
+		}
+		if err := persistGatewayField(m.staging, f, val); err != nil {
+			m.inputValidationError = err.Error()
+			return m, nil
+		}
+		m.inputMode = inputNone
+		m.inputValidationError = ""
+		m.overrideMsg = ""
+		return m, m.setNotice(fmt.Sprintf("%s => %s", f.Label, val))
 
 	default:
 		m.inputMode = inputNone
@@ -2226,6 +2396,17 @@ func (m Model) confirmInfoSelect() (tea.Model, tea.Cmd) {
 		m.infoSelectMulti = false
 		m.infoSelectChecked = nil
 		m.overrideMsg = ""
+		if strings.HasPrefix(target, "gw-field:") && m.staging != nil {
+			f := gatewayFieldByKey(strings.TrimPrefix(target, "gw-field:"))
+			val := strings.Join(names, ",")
+			if f != nil {
+				if err := persistGatewayField(m.staging, f, val); err != nil {
+					m.setOverride(fmt.Sprintf("Gateway field %s rejected:\n%v", f.Label, err))
+					return m, m.setNotice("invalid gateway value")
+				}
+				return m, m.setNotice(fmt.Sprintf("%s => %s", f.Label, val))
+			}
+		}
 		if target == "gw-iface" && m.staging != nil {
 			m.staging.Gateway.LANInterface = strings.Join(names, ",")
 			m.staging.Gateway.LANInterfaces = nil
@@ -2307,6 +2488,18 @@ func (m Model) confirmInfoSelect() (tea.Model, tea.Cmd) {
 			}
 			m.staging.Gateway.RelayAlias = choice
 			m.staging.SaveEx(true)
+		}
+	default:
+		if strings.HasPrefix(m.infoSelectTarget, "gw-field:") && m.staging != nil {
+			f := gatewayFieldByKey(strings.TrimPrefix(m.infoSelectTarget, "gw-field:"))
+			if f != nil {
+				if err := persistGatewayField(m.staging, f, choice); err != nil {
+					m.setOverride(fmt.Sprintf("Gateway field %s rejected:\n%v", f.Label, err))
+					m.infoSelectMode = false
+					return m, m.setNotice("invalid gateway value")
+				}
+				noticeText = fmt.Sprintf("%s => %s", f.Label, choice)
+			}
 		}
 	}
 
@@ -2399,6 +2592,10 @@ func (m Model) tablePageSize() int {
 	headerLines := 2
 	if m.currentTab == tabGateway && m.width > 0 && m.width < 115 {
 		headerLines = 3
+	}
+	if m.currentTab == tabGateway {
+		// Group header rows consume visual lines beyond the data-row count.
+		headerLines += gatewayGroupHeaderCount()
 	}
 	avail := mainHeight - headerLines
 	if avail <= 1 {
@@ -2500,7 +2697,7 @@ func (m *Model) clampCurrentTabCursor() {
 			m.clampListScroll(len(m.staging.Guests))
 		}
 	case tabGateway:
-		m.clampListScroll(gwRowMax + 1)
+		m.clampListScroll(gatewayRowCount())
 	}
 }
 
@@ -2769,7 +2966,7 @@ func (m Model) getSelectedDetailContent() string {
 		}
 		return strings.TrimSpace(b.String())
 	}
-	if m.currentTab == tabGateway && m.staging != nil && m.cursor >= 0 && m.cursor <= gwRowMax {
+	if m.currentTab == tabGateway && m.staging != nil && m.cursor >= 0 && m.cursor < gatewayRowCount() {
 		return BuildGatewayReport(m.active, m.staging, m.cursor, m.gwNftables, m.gwTProxy, m.gwTun, m.gwForward, m.gwLocalTestIP, m.gwLANTestIP)
 	}
 	return ""
@@ -2827,6 +3024,17 @@ func (m Model) renderDetailPane(detailContent string, height int) string {
 			title = " Relay " + m.relayConfigAlias + " "
 			isPromptTitle = true
 		}
+	} else if m.gwRuleMode {
+		if m.gwRuleValidationError != "" {
+			title = " [" + m.gwRuleValidationError + "] " + m.gwRuleEditTitle() + " "
+			isErrorTitle = true
+		} else {
+			title = " " + m.gwRuleEditTitle() + " "
+			isPromptTitle = true
+		}
+	} else if m.gwSearchMode {
+		title = " Search Gateway Fields "
+		isPromptTitle = true
 	} else if m.inputMode != inputNone {
 		if m.inputValidationError != "" {
 			title = " [" + m.inputValidationError + "] Setting " + m.inputTitle() + " "
@@ -2855,7 +3063,7 @@ func (m Model) renderDetailPane(detailContent string, height int) string {
 	}
 
 	var rightBadges []string
-	showShortcuts := !m.servicePropEdit && !m.servicePropMode && !m.relayPropEdit && !m.relayPropMode && !m.relayMenuMode && m.inputMode == inputNone && !m.infoSelectMode
+	showShortcuts := !m.servicePropEdit && !m.servicePropMode && !m.relayPropEdit && !m.relayPropMode && !m.relayMenuMode && m.inputMode == inputNone && !m.infoSelectMode && !m.gwRuleMode
 	if showShortcuts {
 		hasStaged := config.StagingExists() ||
 			(m.currentTab == tabService && hasAnyServiceStagedChanges(m.active, m.staging, m.managedServices)) ||
@@ -2906,6 +3114,25 @@ func (m Model) renderDetailPane(detailContent string, height int) string {
 		} else if maxBodyLines > 0 {
 			rawLines = append(rawLines, RenderServicePropertyListWindow(m.serviceProps, m.servicePropIndex, lineWidth, maxBodyLines)...)
 		}
+	} else if m.gwSearchMode {
+		q := m.gwSearchQuery
+		if q == "" {
+			q = "(type to filter fields)"
+		}
+		rawLines = append(rawLines, wrapVisual("  /"+q, lineWidth)...)
+		if len(m.gwSearchCandidates) == 0 {
+			rawLines = append(rawLines, wrapVisual("  no matching fields", lineWidth)...)
+		} else if maxBodyLines > 1 {
+			var labels []string
+			for _, idx := range m.gwSearchCandidates {
+				f := &gatewayFields[idx]
+				labels = append(labels, fmt.Sprintf("%s  [set %s]", f.Label, f.Key))
+			}
+			avail := maxBodyLines - 1
+			rawLines = append(rawLines, RenderVerticalChoiceListWidth(labels, m.gwSearchIdx, avail, lineWidth)...)
+		}
+	} else if m.gwRuleMode {
+		rawLines = append(rawLines, m.renderGatewayRuleLines(lineWidth, maxBodyLines)...)
 	} else if m.relayPropEdit {
 		rawLines = append(rawLines, "  "+m.textInput.View())
 	} else if m.relayPropMode {
@@ -3087,6 +3314,12 @@ func (m Model) renderFooter() string {
 		badges = []string{"[↑/↓] Select", "[Enter] Edit", "[Esc] Back"}
 	} else if m.relayMenuMode {
 		badges = []string{"[↑/↓] Select", "[Enter] Open", "[Esc] Back"}
+	} else if m.gwRuleMode {
+		if m.gwRuleEdit {
+			badges = []string{"[Enter] Confirm", "[Esc] Cancel"}
+		} else {
+			badges = []string{"[Tab] Collection", "[↑/↓] Select", "[Enter] Edit", "[N] New", "[X] Delete", "[Esc] Back"}
+		}
 	} else if m.infoSelectMode {
 		if m.infoSelectMulti {
 			badges = []string{"[↑/↓] Move", "[PgUp/PgDn] Page", "[Space] Toggle", "[Enter] Confirm", "[Esc] Cancel"}
@@ -3108,18 +3341,26 @@ func (m Model) renderFooter() string {
 		case tabGuests:
 			badges = append(badges, "[Space] Toggle", "[N] New", "[X] Remove", "[L] Limit", "[E] Endpoint", "[Z] Zero", "[R] Relay", "[C] Copy", "[PgUp/PgDn] Page")
 		case tabGateway:
-			if m.cursor == gwRowRules {
-				badges = append(badges, "[Space] Toggle Rules")
-			} else if m.cursor == gwRowTUN {
-				badges = append(badges, "[Space] Toggle TUN")
-			} else if m.cursor == gwRowLocal || m.cursor == gwRowLAN {
-				badges = append(badges, "[Space] Toggle", "[T] Test Route")
-			} else if m.cursor == gwRowNAT {
-				badges = append(badges, "[Space] Toggle NAT")
-			} else if m.cursor == gwRowRuleList {
-				badges = append(badges, "Read-only (use CLI: gateway rule)")
+			if m.gwSearchMode {
+				badges = append(badges, "[Enter] Jump", "[Esc] Cancel", "[↑/↓] Select")
+			} else if m.cursor == gwRowRules {
+				badges = append(badges, "[Space] Toggle Rules", "[/] Search")
+			} else if f := gatewayFieldAt(m.cursor); f != nil {
+				switch f.Kind {
+				case gwKindBool:
+					badges = append(badges, "[Space] Toggle", "[/] Search")
+				case gwKindPreview:
+					badges = append(badges, "Preview (edit via gateway.conf)", "[/] Search")
+				default:
+					badges = append(badges, "[Enter] Edit", "[/] Search")
+				}
+				if f.Key == "local" || f.Key == "lan" {
+					badges = append(badges, "[T] Test Route")
+				}
+			} else if m.cursor == gatewayRulesRow() {
+				badges = append(badges, "[Enter] Edit Rules", "[/] Search")
 			} else {
-				badges = append(badges, "[Enter] Edit")
+				badges = append(badges, "[Enter] Edit", "[/] Search")
 			}
 		}
 	}

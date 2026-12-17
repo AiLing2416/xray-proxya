@@ -192,19 +192,19 @@ func TestGatewayRowsRenderNewEntries(t *testing.T) {
 	staging.Gateway.LANInterface = "eth0,eth1"
 	staging.Gateway.Rules = []config.GatewayRule{{MAC: "52:54:00:83:00:11", Target: "direct"}}
 	out := RenderGateway(active, staging, 0, 140, false, false, false, false, "", "")
-	for _, want := range []string{"WAN Interface", "NAT", "DNS Mode", "INTERCEPT", "Rules", "1 rules", "eth0, eth1", "DISABLE"} {
+	for _, want := range []string{"WAN Interface", "NAT Masquerade", "DNS Mode", "INTERCEPT", "Rules", "1 client · 0 domain · 0 dest", "eth0,eth1", "DISABLE", "▸ DNS", "▸ DEFAULT ROUTING"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("RenderGateway missing %q:\n%s", want, out)
 		}
 	}
-	natIdx := strings.Index(out, "NAT")
+	natIdx := strings.Index(out, "NAT Masquerade")
 	dnsIdx := strings.Index(out, "DNS Mode")
-	relayIdx := strings.Index(out, "Outbound Relay")
-	if natIdx < 0 || dnsIdx < 0 || relayIdx < 0 || !(natIdx < dnsIdx && dnsIdx < relayIdx) {
-		t.Fatalf("expected DNS Mode immediately after NAT and before Outbound Relay, nat=%d dns=%d relay=%d\n%s", natIdx, dnsIdx, relayIdx, out)
+	relayIdx := strings.Index(out, "Default Relay")
+	if natIdx < 0 || dnsIdx < 0 || relayIdx < 0 || !(natIdx < dnsIdx && relayIdx < dnsIdx) {
+		t.Fatalf("expected DEFAULT ROUTING before DNS group, nat=%d relay=%d dns=%d\n%s", natIdx, relayIdx, dnsIdx, out)
 	}
 	report := BuildGatewayReport(active, staging, gwRowRuleList, false, false, false, false, "", "")
-	if !strings.Contains(report, "mac=52:54:00:83:00:11 -> direct") {
+	if !strings.Contains(report, "mac 52:54:00:83:00:11 -> direct") {
 		t.Fatalf("rules report missing entry:\n%s", report)
 	}
 }
@@ -270,8 +270,8 @@ func TestGatewayDNSModeSelectionInTUI(t *testing.T) {
 
 	updated, _ := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	got := updated.(Model)
-	if !got.infoSelectMode || got.infoSelectTarget != "gw-dns-mode" {
-		t.Fatalf("expected infoSelectMode for gw-dns-mode, got mode=%v target=%q", got.infoSelectMode, got.infoSelectTarget)
+	if !got.infoSelectMode || got.infoSelectTarget != "gw-field:dns_mode" {
+		t.Fatalf("expected infoSelectMode for gw-field:dns_mode, got mode=%v target=%q", got.infoSelectMode, got.infoSelectTarget)
 	}
 	wantChoices := []string{config.DNSModeIntercept, config.DNSModeLocal, config.DNSModeOff}
 	if !reflect.DeepEqual(got.infoSelectChoices, wantChoices) {

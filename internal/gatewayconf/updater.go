@@ -56,6 +56,14 @@ func matchSetKey(field, targetKey string) bool {
 }
 
 // UpdateSet updates or appends a 'set <key> <value>' directive.
+//
+// Stage 3: for AUTO-CONFIG managed keys in a file that has adopted the
+// managed block, the write lands INSIDE the block only (in place when the
+// key is present there, appended just before the end marker otherwise);
+// hand-written lines outside the block are never touched, so CLI writers
+// can no longer create outside-block conflicts. Files without a block keep
+// the legacy first-match/append behaviour, and unmanaged keys (e.g. wan,
+// lan_interfaces) behave exactly as before.
 func UpdateSet(content string, key string, value string) string {
 	if strings.ContainsAny(key, "\r\n") || strings.ContainsAny(value, "\r\n") {
 		return content
@@ -65,9 +73,28 @@ func UpdateSet(content string, key string, value string) string {
 	if targetVal == "" {
 		return DeleteSet(content, targetKey)
 	}
-	newLine := fmt.Sprintf("set %s %s", targetKey, targetVal)
-
 	lines := splitLines(content)
+	if begin, end := autoConfigSpan(lines); begin >= 0 && IsManagedSetKey(targetKey) {
+		canon := canonicalManagedKey(targetKey)
+		for i := begin + 1; i < end; i++ {
+			line := lines[i]
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" || strings.HasPrefix(trimmed, "#") || isDefLine(trimmed) {
+				continue
+			}
+			fields := strings.Fields(trimmed)
+			if len(fields) >= 2 && strings.EqualFold(fields[0], "set") && matchSetKey(fields[1], canon) {
+				lines[i] = fmt.Sprintf("set %s %s", canon, targetVal)
+				return joinLines(lines)
+			}
+		}
+		newLine := fmt.Sprintf("set %s %s", canon, targetVal)
+		out := append([]string{}, lines[:end]...)
+		out = append(out, newLine)
+		out = append(out, lines[end:]...)
+		return joinLines(out)
+	}
+	newLine := fmt.Sprintf("set %s %s", targetKey, targetVal)
 	found := false
 	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
@@ -127,12 +154,17 @@ func UpdateSetIfExists(content string, key string, value string) string {
 	return joinLines(lines)
 }
 
-// DeleteSet removes any active 'set <key> ...' directive.
+// DeleteSet removes any active 'set <key> ...' directive. For AUTO-CONFIG
+// managed keys in an adopted file only the block-internal line is removed;
+// outside lines stay verbatim (and remain apply-blocking conflicts until the
+// user resolves them). Unadopted files and unmanaged keys delete as before.
 func DeleteSet(content string, key string) string {
 	targetKey := strings.ToLower(strings.TrimSpace(key))
 	lines := splitLines(content)
+	begin, end := autoConfigSpan(lines)
+	inBlockOnly := begin >= 0 && IsManagedSetKey(targetKey)
 	var result []string
-	for _, line := range lines {
+	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "#") || trimmed == "" || isDefLine(trimmed) {
 			result = append(result, line)
@@ -140,6 +172,10 @@ func DeleteSet(content string, key string) string {
 		}
 		fields := strings.Fields(trimmed)
 		if len(fields) >= 2 && strings.EqualFold(fields[0], "set") && matchSetKey(fields[1], targetKey) {
+			if inBlockOnly && (i < begin || i > end) {
+				result = append(result, line)
+				continue
+			}
 			continue
 		}
 		result = append(result, line)

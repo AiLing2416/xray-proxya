@@ -5,6 +5,7 @@ import (
 	"os"
 	"reflect"
 	"sort"
+	"strings"
 	"xray-proxya/internal/config"
 	"xray-proxya/internal/endpoint"
 	"xray-proxya/internal/gatewayconf"
@@ -63,6 +64,13 @@ func applyPendingLocked(opts Options) ([]string, error) {
 				data, err := os.ReadFile(confPath)
 				if err != nil {
 					return nil, fmt.Errorf("failed to read %s: %w", confPath, err)
+				}
+				// Stage 3: AUTO-CONFIG conflicts block apply before parse/
+				// compile (CLI and TUI alike, incl. --force/--dry-run): a
+				// managed `set` outside the block makes the effective value
+				// file-order dependent. Unadopted files never conflict.
+				if conflicts := gatewayconf.DetectConflicts(string(data)); len(conflicts) > 0 {
+					return nil, fmt.Errorf("AUTO-CONFIG conflicts in %s:\n%s\nMove the line into the AUTO-CONFIG block or delete it, then retry.", confPath, strings.Join(conflicts, "\n"))
 				}
 				ast, err := gatewayconf.Parse(string(data))
 				if err != nil {
@@ -697,4 +705,3 @@ func BuildDryRunPreview(activeCfg, stagingCfg *config.UserConfig, impact Impact,
 	lines = append(lines, "----------------------------------------------------------------------")
 	return lines
 }
-

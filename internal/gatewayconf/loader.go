@@ -6,10 +6,59 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+
 	"xray-proxya/internal/config"
 )
 
 func updateGatewayContent(content string, gw *config.GatewayConfig) string {
+	// Stage 1: scalar `set` keys are owned by the AUTO-CONFIG managed block.
+	// Files without a block keep the legacy in-place semantics (existing
+	// lines updated, missing lines appended) so published configs and other
+	// writers are unaffected; the TUI gateway editor adopts the block
+	// explicitly via AdoptAutoConfig on first edit.
+	if HasAutoConfig(content) {
+		content = SyncAutoConfig(content, gw)
+		content = UpsertZoneInterfaces(content, gw)
+	} else {
+		content = updateGatewayContentLegacy(content, gw)
+	}
+
+	// Rules, DNS records, and domain rules are declarative and edited in
+	// gateway.conf directly. The compiled GatewayConfig expands them
+	// (device/group -> mac rules), so writing them back unconditionally
+	// would duplicate lines. Only rewrite them when the caller actually changed them.
+	curRules, curDNS, curDomainRules, curDestRules := compiledDeclaratives(content)
+	if !reflect.DeepEqual(curRules, gw.Rules) {
+		content = ClearRules(content)
+		for _, r := range gw.Rules {
+			content = UpdateRule(content, r)
+		}
+	}
+	if !reflect.DeepEqual(curDNS, gw.DNSRecords) {
+		content = ClearDNSRecords(content)
+		for d, ips := range gw.DNSRecords {
+			content = UpdateDNSRecord(content, d, ips)
+		}
+	}
+	if !reflect.DeepEqual(curDomainRules, gw.DomainRules) {
+		content = ClearDomainRules(content)
+		for _, dr := range gw.DomainRules {
+			content = UpdateDomainRule(content, dr)
+		}
+	}
+	if !reflect.DeepEqual(curDestRules, gw.DestRules) {
+		content = ClearDestRules(content)
+		for _, dr := range gw.DestRules {
+			content = UpdateDestRule(content, dr)
+		}
+	}
+
+	return content
+}
+
+// updateGatewayContentLegacy preserves the pre-AUTO-CONFIG in-place semantics
+// for files that have not adopted the managed block yet.
+func updateGatewayContentLegacy(content string, gw *config.GatewayConfig) string {
 	if gw.State != "" {
 		content = UpdateSetIfExists(content, "state", gw.State)
 	} else {
@@ -123,38 +172,23 @@ func updateGatewayContent(content string, gw *config.GatewayConfig) string {
 	} else {
 		content = DeleteSet(content, "bootstrap_dns")
 	}
-
-	// Rules, DNS records, and domain rules are declarative and edited in
-	// gateway.conf directly. The compiled GatewayConfig expands them
-	// (device/group -> mac rules), so writing them back unconditionally
-	// would duplicate lines. Only rewrite them when the caller actually changed them.
-	curRules, curDNS, curDomainRules, curDestRules := compiledDeclaratives(content)
-	if !reflect.DeepEqual(curRules, gw.Rules) {
-		content = ClearRules(content)
-		for _, r := range gw.Rules {
-			content = UpdateRule(content, r)
-		}
-	}
-	if !reflect.DeepEqual(curDNS, gw.DNSRecords) {
-		content = ClearDNSRecords(content)
-		for d, ips := range gw.DNSRecords {
-			content = UpdateDNSRecord(content, d, ips)
-		}
-	}
-	if !reflect.DeepEqual(curDomainRules, gw.DomainRules) {
-		content = ClearDomainRules(content)
-		for _, dr := range gw.DomainRules {
-			content = UpdateDomainRule(content, dr)
-		}
-	}
-	if !reflect.DeepEqual(curDestRules, gw.DestRules) {
-		content = ClearDestRules(content)
-		for _, dr := range gw.DestRules {
-			content = UpdateDestRule(content, dr)
-		}
-	}
-
 	return content
+}
+
+// AdoptAutoConfigFile materializes the AUTO-CONFIG block in the staging
+// gateway.conf (creating it from the active file when needed) and syncs it
+// to gw. It is the TUI gateway editor's explicit adoption entry point: the
+// first field edit moves managed `set` lines into the block, after which
+// DetectConflicts guards outside lines.
+func AdoptAutoConfigFile(gw *config.GatewayConfig) error {
+	if gw == nil {
+		return nil
+	}
+	return ModifyGatewayConf(func(content string) string {
+		content = SyncAutoConfig(content, gw)
+		content = UpsertZoneInterfaces(content, gw)
+		return content
+	})
 }
 
 func init() {

@@ -10,20 +10,23 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
-// Gateway tab row indices (cursor positions).
+// Gateway tab row indices. Stage 1: rows are registry-driven
+// (row 0 = pinned runtime, rows 1..N = gatewayFields, last = Rules summary).
+// Legacy names map to their field rows for test compatibility.
 const (
-	gwRowState = iota
-	gwRowRules // TProxy runtime rules (up/down)
-	gwRowTUN
-	gwRowLocal
-	gwRowLAN
-	gwRowLANIface
-	gwRowWANIface
-	gwRowNAT
-	gwRowDNSMode
-	gwRowRelay
-	gwRowBypass
-	gwRowRuleList // read-only gateway rule summary
+	gwRowRules = 0 // TProxy runtime rules (up/down), pinned
+
+	gwRowState    = 1  // gatewayFields[0]  state
+	gwRowTUN      = 26 // gatewayFields[25] tun
+	gwRowLocal    = 6  // gatewayFields[5]  local
+	gwRowLAN      = 7  // gatewayFields[6]  lan
+	gwRowLANIface = 8  // gatewayFields[7]  lan_interfaces
+	gwRowWANIface = 9  // gatewayFields[8]  wan
+	gwRowNAT      = 10 // gatewayFields[9]  nat
+	gwRowDNSMode  = 21 // gatewayFields[20] dns_mode
+	gwRowRelay    = 12 // gatewayFields[11] relay
+	gwRowBypass   = 25 // gatewayFields[24] bypass_countries
+	gwRowRuleList = 29 // read-only gateway rule summary (last row); must equal gatewayRulesRow()
 	gwRowMax      = gwRowRuleList
 )
 
