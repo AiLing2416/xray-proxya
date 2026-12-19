@@ -256,6 +256,7 @@ type Model struct {
 	gwRuleEdit            bool
 	gwRuleIsNew           bool
 	gwRuleKind            gwRuleKind
+	gwRuleFixed           bool // single-collection mode (Local/Zone route editors): no Tab cycling
 	gwRuleIdx             int
 	gwRuleOldLine         string // formatted line before edit ("" when adding)
 	gwRuleValidationError string
@@ -2081,9 +2082,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 							} else {
 								m.startInput(inputGatewayField, f.Label, f.Get(&m.staging.Gateway))
 							}
-						case gwKindPreview:
-							m.setOverride(fmt.Sprintf("%s is derived from gateway.conf rules.\nEdit the `local -> ...` / `zone <name> -> ...` lines, then apply.", f.Label))
-							return m, m.setNotice("preview only")
+						case gwKindRoute:
+							m.enterGatewayRoutes(f.Key)
+							return m, nil
 						}
 					}
 				}
@@ -3318,7 +3319,11 @@ func (m Model) renderFooter() string {
 		if m.gwRuleEdit {
 			badges = []string{"[Enter] Confirm", "[Esc] Cancel"}
 		} else {
-			badges = []string{"[Tab] Collection", "[↑/↓] Select", "[Enter] Edit", "[N] New", "[X] Delete", "[Esc] Back"}
+			if m.gwRuleFixed {
+				badges = []string{"[↑/↓] Select", "[Enter] Edit/View", "[N] New", "[X] Delete", "[Esc] Back"}
+			} else {
+				badges = []string{"[Tab] Collection", "[↑/↓] Select", "[Enter] Edit", "[N] New", "[X] Delete", "[Esc] Back"}
+			}
 		}
 	} else if m.infoSelectMode {
 		if m.infoSelectMulti {
@@ -3349,8 +3354,8 @@ func (m Model) renderFooter() string {
 				switch f.Kind {
 				case gwKindBool:
 					badges = append(badges, "[Space] Toggle", "[/] Search")
-				case gwKindPreview:
-					badges = append(badges, "Preview (edit via gateway.conf)", "[/] Search")
+				case gwKindRoute:
+					badges = append(badges, "[Enter] View/Edit Routes", "[/] Search")
 				default:
 					badges = append(badges, "[Enter] Edit", "[/] Search")
 				}

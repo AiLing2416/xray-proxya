@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -27,8 +28,8 @@ const (
 	gwKindRelay
 	gwKindMultiIface
 	gwKindWanIface
-	gwKindList    // comma-separated text list stored as []string
-	gwKindPreview // read-only derived values (local_*/zone defaults from rules)
+	gwKindList  // comma-separated text list stored as []string
+	gwKindRoute // local/zone route lines, edited through the route editor (Enter)
 )
 
 type gwField struct {
@@ -47,7 +48,7 @@ const (
 	gwGroupState  = "STATE & DATAPLANE"
 	gwGroupScope  = "SCOPE"
 	gwGroupRoute  = "DEFAULT ROUTING"
-	gwGroupLocal  = "LOCAL ROUTING (preview)"
+	gwGroupLocal  = "LOCAL ROUTING"
 	gwGroupDNS    = "DNS"
 	gwGroupBypass = "BYPASS"
 )
@@ -288,10 +289,12 @@ var gatewayFields = []gwField{
 		},
 		Info: "http/https probe URL; empty = built-in default, off clears"},
 
-	{Key: "local_relay", Label: "Local Relay (preview)", Group: gwGroupLocal, Kind: gwKindPreview,
-		Get: func(g *config.GatewayConfig) string { return effectiveLocalPreview(g) }, Info: "derived from `local -> ...` rule; edit in gateway.conf"},
-	{Key: "zone_defaults", Label: "Zone Defaults (preview)", Group: gwGroupLocal, Kind: gwKindPreview,
-		Get: func(g *config.GatewayConfig) string { return zoneDefaultPreview(g) }, Info: "derived from `zone <name> -> ...` rules; edit in gateway.conf"},
+	{Key: "local_route", Label: "Local Route", Group: gwGroupLocal, Kind: gwKindRoute,
+		Get:  func(g *config.GatewayConfig) string { return effectiveLocalPreview(g) },
+		Info: "`local -> ...` outbound policy for host traffic; Enter opens the editor (hand-written lines outside AUTO-CONFIG are read-only)"},
+	{Key: "zone_routes", Label: "Zone Routes", Group: gwGroupLocal, Kind: gwKindRoute,
+		Get:  func(g *config.GatewayConfig) string { return zoneDefaultPreview(g) },
+		Info: "`zone <name> -> ...` per-zone default policy; Enter opens the editor (hand-written lines outside AUTO-CONFIG are read-only)"},
 
 	{Key: "dns_mode", Label: "DNS Mode", Group: gwGroupDNS, Kind: gwKindEnum,
 		Choices: []string{config.DNSModeIntercept, config.DNSModeLocal, config.DNSModeOff},
@@ -439,11 +442,37 @@ func zoneDefaultPreview(g *config.GatewayConfig) string {
 		len(g.ZoneDefaultFallbacks) == 0 {
 		return ""
 	}
+	// Full per-interface summary (target + overrides) so any edit of a zone
+	// rule changes the value and is therefore seen by staged-change markers.
+	set := map[string]bool{}
+	for _, m := range []map[string]string{g.ZoneDefaultRelays, g.ZoneDefaultTCPRelays, g.ZoneDefaultUDPRelays, g.ZoneDefaultQUICPolicies, g.ZoneDefaultFallbacks} {
+		for z := range m {
+			set[z] = true
+		}
+	}
 	var zones []string
-	for z := range g.ZoneDefaultRelays {
+	for z := range set {
 		zones = append(zones, z)
 	}
-	return strings.Join(zones, ",")
+	sort.Strings(zones)
+	var parts []string
+	for _, z := range zones {
+		p := z + "=" + g.ZoneDefaultRelays[z]
+		if v := g.ZoneDefaultTCPRelays[z]; v != "" {
+			p += " tcp=" + v
+		}
+		if v := g.ZoneDefaultUDPRelays[z]; v != "" {
+			p += " udp=" + v
+		}
+		if v := g.ZoneDefaultQUICPolicies[z]; v != "" {
+			p += " quic=" + v
+		}
+		if v := g.ZoneDefaultFallbacks[z]; v != "" {
+			p += " fallback=" + v
+		}
+		parts = append(parts, p)
+	}
+	return strings.Join(parts, "; ")
 }
 
 // Row layout: row 0 = pinned runtime (TProxy Rules), rows 1..N = registry
@@ -504,7 +533,7 @@ func HasGatewayStagedChangesNow(active, staging *config.UserConfig) bool {
 	}
 	for i := range gatewayFields {
 		f := &gatewayFields[i]
-		if f.Kind == gwKindPreview {
+		if f.Kind == gwKindRoute {
 			continue
 		}
 		if gatewayFieldStaged(f, &active.Gateway, &staging.Gateway) {
@@ -724,8 +753,8 @@ func gatewayFieldStatus(f *gwField, staging *config.UserConfig) string {
 		}
 		return "DOWN"
 	default:
-		if f.Kind == gwKindPreview {
-			return "PREVIEW"
+		if f.Kind == gwKindRoute {
+			return routeRowStatus(f.Key)
 		}
 		return "READY"
 	}
@@ -742,7 +771,10 @@ func gatewayFieldInfoText(f *gwField, g *config.GatewayConfig) string {
 			return "ENABLE"
 		}
 		return "DISABLE"
-	case gwKindPreview:
+	case gwKindRoute:
+		if sum := routeRowSummary(f.Key); sum != "" {
+			return sum
+		}
 		if v == "" {
 			return "-"
 		}

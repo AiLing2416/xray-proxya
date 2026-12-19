@@ -10,7 +10,9 @@ import (
 // AUTO-CONFIG managed-block contract (stage 1):
 //
 //   - The block between the begin/end markers contains ONLY `set <key> <value>`
-//     lines owned by CLI/TUI. Programs may rewrite any line inside it.
+//     lines plus managed `local -> ...` / `zone <name> -> ...` route lines
+//     (routes.go) owned by CLI/TUI. Programs may rewrite any line inside it.
+//     Route lines written outside the block are hand-written and read-only.
 //   - Everywhere else (comments, def directives, rules, dns/hosts/forward lines
 //     and any hand-written `set` outside the block) is user content and is
 //     preserved verbatim.
@@ -258,6 +260,7 @@ func DetectConflicts(content string) []string {
 // block is appended at EOF. Once adopted, outside lines are preserved
 // verbatim (and reported by DetectConflicts). Syncing is idempotent.
 func SyncAutoConfig(content string, gw *config.GatewayConfig) string {
+	content = closeDanglingBlock(content)
 	lines := splitLines(content)
 	values := ManagedSetValues(gw)
 
@@ -266,9 +269,17 @@ func SyncAutoConfig(content string, gw *config.GatewayConfig) string {
 	for _, kv := range values {
 		block = append(block, fmt.Sprintf("set %s %s", kv[0], kv[1]))
 	}
-	block = append(block, AutoConfigEnd)
-
 	begin, end := autoConfigSpan(lines)
+	// Managed local/zone route lines already inside the block are owned by
+	// the TUI and carried over verbatim (see routes.go).
+	if begin >= 0 {
+		for i := begin + 1; i < end; i++ {
+			if _, _, ok := RouteSubject(lines[i]); ok {
+				block = append(block, strings.TrimSpace(lines[i]))
+			}
+		}
+	}
+	block = append(block, AutoConfigEnd)
 	if begin < 0 {
 		var out []string
 		for _, line := range lines {

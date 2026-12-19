@@ -29,6 +29,8 @@ const (
 	gwRuleClient gwRuleKind = iota
 	gwRuleDomain
 	gwRuleDest
+	gwRuleLocal // local route (single line), edited from the Local Route row
+	gwRuleZone  // zone route lines, edited from the Zone Routes row
 )
 
 func (k gwRuleKind) label() string {
@@ -39,6 +41,10 @@ func (k gwRuleKind) label() string {
 		return "Domain Rules"
 	case gwRuleDest:
 		return "Dest Rules"
+	case gwRuleLocal:
+		return "Local Route"
+	case gwRuleZone:
+		return "Zone Routes"
 	default:
 		return "Rules"
 	}
@@ -52,6 +58,10 @@ func (k gwRuleKind) placeholder() string {
 		return "domain full:example.com -> hk-relay fallback=direct"
 	case gwRuleDest:
 		return "dest tcp:203.0.113.10:443 -> hk-relay fallback=direct"
+	case gwRuleLocal:
+		return "local -> hk-relay tcp=direct udp=block quic=udp fallback=direct"
+	case gwRuleZone:
+		return "zone lan -> hk-relay tcp=direct udp=block quic=udp fallback=direct"
 	default:
 		return ""
 	}
@@ -236,6 +246,9 @@ func parseGatewayRuleLine(staging *config.UserConfig, kind gwRuleKind, line stri
 // editing (nil-ish line "" means add). Selector-changing edits are done as
 // delete-old + upsert-new.
 func persistGatewayRuleUpsert(m *Model, kind gwRuleKind, oldLine, newLine string) error {
+	if kind == gwRuleLocal || kind == gwRuleZone {
+		return persistGatewayRouteUpsert(m, kind, oldLine, newLine)
+	}
 	client, domain, dest, err := parseGatewayRuleLine(m.staging, kind, newLine)
 	if err != nil {
 		return err
@@ -262,6 +275,9 @@ func persistGatewayRuleUpsert(m *Model, kind gwRuleKind, oldLine, newLine string
 }
 
 func persistGatewayRuleDelete(m *Model, kind gwRuleKind, line string) error {
+	if kind == gwRuleLocal || kind == gwRuleZone {
+		return persistGatewayRouteDelete(m, kind, line)
+	}
 	writeErr := gatewayconf.ModifyGatewayConf(func(content string) string {
 		return deleteRuleLine(content, kind, line, m.staging)
 	})
@@ -312,7 +328,7 @@ func reloadStagingGateway(m *Model) error {
 func (m *Model) gwRulesClamp() {
 	n := 0
 	if m.staging != nil {
-		n = len(gwRuleLines(&m.staging.Gateway, m.gwRuleKind))
+		n = len(m.gwRuleLineTexts())
 	}
 	if m.gwRuleIdx < 0 {
 		m.gwRuleIdx = 0
@@ -328,6 +344,7 @@ func (m *Model) enterGatewayRules() {
 	if m.staging == nil {
 		return
 	}
+	m.gwRuleFixed = false
 	m.gwRuleMode = true
 	m.gwRuleEdit = false
 	m.gwRuleValidationError = ""
@@ -349,7 +366,7 @@ func (m *Model) gwRuleCurrentLine() string {
 	if m.staging == nil {
 		return ""
 	}
-	lines := gwRuleLines(&m.staging.Gateway, m.gwRuleKind)
+	lines := m.gwRuleLineTexts()
 	if m.gwRuleIdx < 0 || m.gwRuleIdx >= len(lines) {
 		return ""
 	}
@@ -357,6 +374,9 @@ func (m *Model) gwRuleCurrentLine() string {
 }
 
 func (m *Model) cycleGwRuleKind(dir int) {
+	if m.gwRuleFixed {
+		return
+	}
 	m.gwRuleKind = gwRuleKind(((int(m.gwRuleKind)+dir)%3 + 3) % 3)
 	m.gwRuleIdx = 0
 	m.gwRulesClamp()
@@ -416,7 +436,7 @@ func (m *Model) handleGatewayRuleKey(msg tea.Msg, s string) (tea.Model, tea.Cmd)
 		return m, nil
 	case "down", "j":
 		m.gwRulesClamp()
-		if n := len(gwRuleLines(&m.staging.Gateway, m.gwRuleKind)); n > 0 && m.gwRuleIdx < n-1 {
+		if n := len(m.gwRuleLineTexts()); n > 0 && m.gwRuleIdx < n-1 {
 			m.gwRuleIdx++
 		}
 		return m, nil
@@ -426,7 +446,7 @@ func (m *Model) handleGatewayRuleKey(msg tea.Msg, s string) (tea.Model, tea.Cmd)
 		return m, nil
 	case "pgdown":
 		step := max(1, m.detailPaneHeightForFooter(m.footerLineCount())-1)
-		if n := len(gwRuleLines(&m.staging.Gateway, m.gwRuleKind)); n > 0 {
+		if n := len(m.gwRuleLineTexts()); n > 0 {
 			m.gwRuleIdx = min(n-1, m.gwRuleIdx+step)
 		}
 		return m, nil
@@ -434,7 +454,7 @@ func (m *Model) handleGatewayRuleKey(msg tea.Msg, s string) (tea.Model, tea.Cmd)
 		m.gwRuleIdx = 0
 		return m, nil
 	case "end":
-		if n := len(gwRuleLines(&m.staging.Gateway, m.gwRuleKind)); n > 0 {
+		if n := len(m.gwRuleLineTexts()); n > 0 {
 			m.gwRuleIdx = n - 1
 		}
 		return m, nil
@@ -442,6 +462,10 @@ func (m *Model) handleGatewayRuleKey(msg tea.Msg, s string) (tea.Model, tea.Cmd)
 		line := m.gwRuleCurrentLine()
 		if line == "" {
 			return m, m.setNotice("no rule selected; press N to add one")
+		}
+		if m.gwRuleSelectedReadOnly() {
+			m.setOverride("Hand-written outside the AUTO-CONFIG block (read-only here):\n" + line + "\nEdit gateway.conf, or move the line into the AUTO-CONFIG block, to change it.")
+			return m, m.setNotice("read-only rule")
 		}
 		m.gwRuleIsNew = false
 		m.gwRuleOldLine = line
@@ -451,17 +475,24 @@ func (m *Model) handleGatewayRuleKey(msg tea.Msg, s string) (tea.Model, tea.Cmd)
 		m.textInput.Focus()
 		return m, nil
 	case "n", "N":
+		if m.gwRuleKind == gwRuleLocal && len(m.gwRuleLineTexts()) > 0 {
+			return m, m.setNotice("a local rule already exists; edit it instead")
+		}
 		m.gwRuleIsNew = true
 		m.gwRuleOldLine = ""
 		m.gwRuleEdit = true
 		m.gwRuleValidationError = ""
-		m.textInput.SetValue("")
+		m.textInput.SetValue(m.gwRuleKind.newPrefill())
 		m.textInput.Focus()
 		return m, nil
 	case "x", "X":
 		line := m.gwRuleCurrentLine()
 		if line == "" {
 			return m, m.setNotice("no rule selected")
+		}
+		if m.gwRuleSelectedReadOnly() {
+			m.setOverride("Hand-written outside the AUTO-CONFIG block (read-only here):\n" + line + "\nDelete it in gateway.conf instead.")
+			return m, m.setNotice("read-only rule")
 		}
 		if err := persistGatewayRuleDelete(m, m.gwRuleKind, line); err != nil {
 			m.setOverride(fmt.Sprintf("Delete rule rejected:\n%v", err))
@@ -493,7 +524,11 @@ func (m Model) renderGatewayRuleLines(lineWidth, maxBodyLines int) []string {
 	var out []string
 	// Collection tabs.
 	var tabs []string
-	for _, k := range []gwRuleKind{gwRuleClient, gwRuleDomain, gwRuleDest} {
+	kinds := []gwRuleKind{gwRuleClient, gwRuleDomain, gwRuleDest}
+	if m.gwRuleFixed {
+		kinds = []gwRuleKind{m.gwRuleKind}
+	}
+	for _, k := range kinds {
 		label := k.label()
 		if k == m.gwRuleKind {
 			label = "[" + label + "]"
@@ -510,7 +545,7 @@ func (m Model) renderGatewayRuleLines(lineWidth, maxBodyLines int) []string {
 		out = append(out, wrapVisual("  no configuration loaded", lineWidth)...)
 		return out
 	}
-	lines := gwRuleLines(&m.staging.Gateway, m.gwRuleKind)
+	lines := m.gwRuleDisplayLines()
 	if len(lines) == 0 {
 		out = append(out, wrapVisual("  (no rules) - press N to add a "+strings.ToLower(m.gwRuleKind.label())+" line:", lineWidth)...)
 		out = append(out, wrapVisual("  "+m.gwRuleKind.placeholder(), lineWidth)...)

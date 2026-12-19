@@ -194,7 +194,8 @@ func HasGatewayStagedChanges(active, staging *config.UserConfig) bool {
 	}
 	if !reflect.DeepEqual(active.Gateway.Rules, staging.Gateway.Rules) ||
 		!reflect.DeepEqual(active.Gateway.DomainRules, staging.Gateway.DomainRules) ||
-		!reflect.DeepEqual(active.Gateway.DestRules, staging.Gateway.DestRules) {
+		!reflect.DeepEqual(active.Gateway.DestRules, staging.Gateway.DestRules) ||
+		gatewayRoutesDiffer(&active.Gateway, &staging.Gateway) {
 		return true
 	}
 	return false
@@ -248,10 +249,15 @@ func BuildGatewayReport(active, staging *config.UserConfig, cursor int, nft, tpr
 	} else if f := gatewayFieldAt(cursor); f != nil {
 		info := gatewayFieldInfoText(f, &gw)
 		b.WriteString(fmt.Sprintf("Option:      %s (%s)\n", f.Label, info))
-		b.WriteString(fmt.Sprintf("Key:         set %s\n", f.Key))
+		if f.Kind != gwKindRoute {
+			b.WriteString(fmt.Sprintf("Key:         set %s\n", f.Key))
+		}
 		b.WriteString(fmt.Sprintf("Group:       %s\n", f.Group))
 		if f.Info != "" {
 			b.WriteString(fmt.Sprintf("About:       %s\n", f.Info))
+		}
+		if f.Kind == gwKindRoute {
+			b.WriteString(routeRowDetail(f.Key))
 		}
 		switch f.Key {
 		case "state":
