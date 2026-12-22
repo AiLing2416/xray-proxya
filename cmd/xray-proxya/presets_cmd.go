@@ -17,24 +17,25 @@ import (
 )
 
 var (
-	presetOff         bool
-	presetOn          bool
-	presetPort        int
-	presetRegen       bool
-	presetSNIAWS      bool
-	presetSNIGCP      bool
-	presetSNIOracle   bool
-	presetSNIVendor   string
-	presetSNIManual   string
-	presetSNIForce    bool
-	presetSNICheck    bool
-	presetSNI         string
-	presetDest        string
-	presetMinVer      string
-	presetMLDSA65     string
-	presetSkin        string
-	presetSkinDomain  string
-	presetSkinPort    int
+	presetOff        bool
+	presetOn         bool
+	presetPort       int
+	presetListen     string
+	presetRegen      bool
+	presetSNIAWS     bool
+	presetSNIGCP     bool
+	presetSNIOracle  bool
+	presetSNIVendor  string
+	presetSNIManual  string
+	presetSNIForce   bool
+	presetSNICheck   bool
+	presetSNI        string
+	presetDest       string
+	presetMinVer     string
+	presetMLDSA65    string
+	presetSkin       string
+	presetSkinDomain string
+	presetSkinPort   int
 )
 
 var generateMLDSA65Func = xray.GenerateMLDSA65
@@ -107,22 +108,26 @@ var presetsListCmd = &cobra.Command{
 		}
 
 		colorEnabled := ui.IsColorEnabled()
-		t := ui.NewTable("ID", "TECHNICAL COMBINATION", "STATUS", "PORT", "SNI", "SKIN", "MIN VER", "ML-DSA-65", "DEST / PATH")
+		t := ui.NewTable("ID", "TECHNICAL COMBINATION", "STATUS", "PORT", "LISTEN", "SNI", "SKIN", "MIN VER", "ML-DSA-65", "DEST / PATH")
 		t.SetAlignment(0, ui.AlignRight)
 		t.SetAlignment(2, ui.AlignCenter)
 		t.SetAlignment(3, ui.AlignRight)
-		t.SetAlignment(7, ui.AlignCenter)
+		t.SetAlignment(8, ui.AlignCenter)
 
 		for i, mode := range cfg.Presets {
 			status := ui.Gray("OFF", colorEnabled)
 			if mode.Enabled {
 				status = ui.Green("ON", colorEnabled)
 			}
-			sni := "-"
+			listen := mode.EffectiveListenDisplay()
+			if listen == "::" {
+				listen = ui.Gray("::", colorEnabled)
+			}
+			sni := ui.Gray("-", colorEnabled)
 			if mode.SNI != "" {
 				sni = mode.SNI
 			}
-			skin := "-"
+			skin := ui.Gray("-", colorEnabled)
 			if mode.Skin != "" {
 				if mode.SkinDomain != "" {
 					skin = fmt.Sprintf("%s (%s)", mode.Skin, mode.SkinDomain)
@@ -130,8 +135,8 @@ var presetsListCmd = &cobra.Command{
 					skin = mode.Skin
 				}
 			}
-			minVer := "-"
-			mldsa65 := "-"
+			minVer := ui.Gray("-", colorEnabled)
+			mldsa65 := ui.Gray("-", colorEnabled)
 			if supportsReality(mode.Mode) {
 				minVer = config.ResolveMinClientVersion(&mode)
 				if mode.HasMLDSA65() {
@@ -140,13 +145,13 @@ var presetsListCmd = &cobra.Command{
 					mldsa65 = ui.Gray("OFF", colorEnabled)
 				}
 			}
-			destOrPath := "-"
+			destOrPath := ui.Gray("-", colorEnabled)
 			if mode.Dest != "" {
 				destOrPath = mode.Dest
 			} else if mode.Path != "" {
 				destOrPath = mode.Path
 			}
-			t.AddRow(fmt.Sprintf("%d", i+1), string(mode.Mode), status, fmt.Sprintf("%d", mode.Port), sni, skin, minVer, mldsa65, destOrPath)
+			t.AddRow(fmt.Sprintf("%d", i+1), string(mode.Mode), status, fmt.Sprintf("%d", mode.Port), listen, sni, skin, minVer, mldsa65, destOrPath)
 		}
 
 		fmt.Println()
@@ -199,14 +204,24 @@ var presetsSkinListCmd = &cobra.Command{
 }
 
 var presetsSetCmd = &cobra.Command{
-	Use:   "set <id>",
-	Short: "Configure a specific preset slot (STAGING)",
+	Use:   "set <id|id1,id2|all>",
+	Short: "Configure one or more preset slots [STAGING]",
 	Long: strings.TrimSpace(`
-Configure or toggle features for a specific preset slot in the STAGING config.
+Configure or toggle features for one or more preset slots in the STAGING config.
 
-You can enable/disable modes, change ports, regenerate secrets/paths,
-select or validate REALITY destination SNI and targets, and configure
-high-fidelity Web camouflage skins (Nextcloud, File Browser, Seafile).
+Target slots can be specified by numeric ID, preset mode name, a comma-separated
+list (e.g. 1,2,3), or 'all' to apply changes across every slot.
+
+You can enable/disable modes, change ports, bind one or more listen interface IP
+addresses, regenerate secrets/paths, select or validate REALITY destination SNI
+and targets, and configure high-fidelity Web camouflage skins (Nextcloud, File
+Browser, Seafile).
+
+Listen address highlights:
+  - Defaults to '::' (all IPv4/IPv6 interfaces on dual-stack Linux).
+  - Accepts a single IP (e.g. 127.0.0.1, 0.0.0.0, 10.10.0.2) or comma-separated
+    non-overlapping IPs (e.g. 127.0.0.1,10.10.0.2 or 10.10.0.2,fd00:82::20).
+  - Pass 'default', 'reset', '-', or '::' to restore the default '::' binding.
 
 REALITY target selection highlights:
   - REALITY requires a qualified destination site matching the advertised SNI.
@@ -223,14 +238,18 @@ Web camouflage skin highlights:
   # Enable slot 1 and select qualified domain from AWS pool
   xray-proxya presets set 1 --on --port 443 --sni-aws
 
+  # Bind slot 1 to multiple specific interface IPs
+  xray-proxya presets set 1 -l 127.0.0.1,10.10.0.2
+
+  # Batch-bind slots 1, 2, 3 to IPv4-only wildcard or reset all slots to default ::
+  xray-proxya presets set 1,2,3 --listen 0.0.0.0
+  xray-proxya presets set all -l default
+
   # Manually set arbitrary REALITY domain with validation
   xray-proxya presets set 1 --sni pkg.go.dev
 
   # Enable ML-DSA-65 post-quantum verification for REALITY
   xray-proxya presets set 1 --mldsa65 true
-
-  # Disable ML-DSA-65 post-quantum verification
-  xray-proxya presets set 1 --mldsa65 false
 
   # Configure Seafile login skin with managed certificate
   xray-proxya presets set 1 --skin seafile --skin-domain sea.ailing.dev
@@ -242,7 +261,68 @@ Web camouflage skin highlights:
 	RunE: runPresetsSet,
 }
 
+func resolvePresetTargets(cfg *config.UserConfig, raw string) ([]int, error) {
+	if cfg == nil || len(cfg.Presets) == 0 {
+		return nil, fmt.Errorf("no preset slots available")
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, fmt.Errorf("preset target cannot be empty")
+	}
+	if strings.EqualFold(trimmed, "all") {
+		idxs := make([]int, len(cfg.Presets))
+		for i := range cfg.Presets {
+			idxs[i] = i
+		}
+		return idxs, nil
+	}
+
+	parts := strings.Split(trimmed, ",")
+	seen := make(map[int]bool, len(parts))
+	idxs := make([]int, 0, len(parts))
+
+	for _, part := range parts {
+		token := strings.TrimSpace(part)
+		if token == "" {
+			return nil, fmt.Errorf("invalid preset target list %q: contains empty entry", raw)
+		}
+		if strings.EqualFold(token, "all") {
+			return nil, fmt.Errorf("invalid preset target list %q: cannot combine 'all' with individual targets", raw)
+		}
+
+		idx := -1
+		if id, err := strconv.Atoi(token); err == nil {
+			if id < 1 || id > len(cfg.Presets) {
+				return nil, fmt.Errorf("Invalid ID: %d", id)
+			}
+			idx = id - 1
+		} else {
+			target := strings.ToLower(token)
+			if target == string(config.LegacyModeShadowsocksTCP) {
+				target = string(config.ModeShadowsocks)
+			}
+			for i, p := range cfg.Presets {
+				if strings.ToLower(string(p.Mode)) == target {
+					idx = i
+					break
+				}
+			}
+			if idx < 0 {
+				return nil, fmt.Errorf("Invalid ID: %s", token)
+			}
+		}
+		if !seen[idx] {
+			seen[idx] = true
+			idxs = append(idxs, idx)
+		}
+	}
+	return idxs, nil
+}
+
 func runPresetsSet(cmd *cobra.Command, args []string) error {
+	out := cmd.OutOrStdout()
+	colorEnabled := ui.IsColorEnabled()
+
 	if cmd.Flags().Changed("on") && cmd.Flags().Changed("off") {
 		return fmt.Errorf("Cannot specify both --on and --off")
 	}
@@ -252,29 +332,10 @@ func runPresetsSet(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("Failed to load staging config: %v", err)
 	}
 
-	idx := -1
-	if id, err := strconv.Atoi(args[0]); err == nil {
-		if id < 1 || id > len(cfg.Presets) {
-			return fmt.Errorf("Invalid ID: %d", id)
-		}
-		idx = id - 1
-	} else {
-		target := strings.ToLower(strings.TrimSpace(args[0]))
-		if target == string(config.LegacyModeShadowsocksTCP) {
-			target = string(config.ModeShadowsocks)
-		}
-		for i, p := range cfg.Presets {
-			if strings.ToLower(string(p.Mode)) == target {
-				idx = i
-				break
-			}
-		}
-		if idx < 0 {
-			return fmt.Errorf("Invalid ID: %s", args[0])
-		}
+	targetIdxs, err := resolvePresetTargets(cfg, args[0])
+	if err != nil {
+		return err
 	}
-
-	m := &cfg.Presets[idx]
 
 	selectors := 0
 	if presetSNIAWS {
@@ -297,62 +358,154 @@ func runPresetsSet(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("Conflicting SNI target flags specified. Please specify only one target selection option.")
 	}
 
-	hasRealityReq := presetSNICheck || selectors > 0 || presetDest != ""
-	if hasRealityReq && !supportsSNI(m.Mode) {
-		return fmt.Errorf("Mode [%s] does not support REALITY target/SNI configuration (requires VLESS Reality or Vision).", m.Mode)
+	listenChanged := cmd.Flags().Changed("listen") || presetListen != ""
+	var normListen string
+	if listenChanged {
+		normListen, err = config.NormalizePresetListen(presetListen)
+		if err != nil {
+			return err
+		}
 	}
 
-	// Pre-validate --mldsa65 and mutual exclusion with --skin before mutating staging or probing targets.
+	if cmd.Flags().Changed("port") && (presetPort < 1 || presetPort > 65535) {
+		return fmt.Errorf("Invalid --port %d. Must be between 1 and 65535.", presetPort)
+	}
+
+	hasRealityReq := presetSNICheck || selectors > 0 || presetDest != ""
 	mldsa65Changed := cmd.Flags().Changed("mldsa65")
-	effectiveMLDSA65 := m.HasMLDSA65()
+	skinChanged := cmd.Flags().Changed("skin") && presetSkin != ""
+	skinDomainChanged := cmd.Flags().Changed("skin-domain")
+	skinPortChanged := cmd.Flags().Changed("skin-port")
+	minVerChanged := cmd.Flags().Changed("min-ver")
+
+	var requestedMLDSA65 bool
 	if mldsa65Changed {
-		if !supportsReality(m.Mode) {
-			return fmt.Errorf("Mode [%s] does not support REALITY ML-DSA-65 configuration (requires VLESS Reality or Vision).", m.Mode)
-		}
 		rawVal := strings.ToLower(strings.TrimSpace(presetMLDSA65))
 		switch rawVal {
 		case "on":
-			effectiveMLDSA65 = true
+			requestedMLDSA65 = true
 		case "off":
-			effectiveMLDSA65 = false
+			requestedMLDSA65 = false
 		default:
 			parsed, parseErr := strconv.ParseBool(rawVal)
 			if parseErr != nil {
 				return fmt.Errorf("Invalid --mldsa65 value %q: expected true or false", presetMLDSA65)
 			}
-			effectiveMLDSA65 = parsed
+			requestedMLDSA65 = parsed
 		}
 	}
 
-	effectiveSkin := m.Skin
-	if cmd.Flags().Changed("skin") && presetSkin != "" {
+	var normMinVer string
+	if minVerChanged {
+		normMinVer, err = config.NormalizeMinClientVersion(presetMinVer)
+		if err != nil {
+			return fmt.Errorf("Invalid --min-ver %q: %v", presetMinVer, err)
+		}
+	}
+
+	if skinPortChanged {
+		if buildinfo.IsSlim {
+			return fmt.Errorf("Web camouflage skin feature is disabled in Slim build. Please use the full build for proxy servers.")
+		}
+		if presetSkinPort < 1024 || presetSkinPort > 65535 {
+			return fmt.Errorf("Invalid --skin-port %d. Must be between 1024 and 65535.", presetSkinPort)
+		}
+	}
+
+	requestedSkin := ""
+	skinDisable := false
+	if skinChanged {
 		st := strings.ToLower(strings.TrimSpace(presetSkin))
 		if st == "off" || st == "none" {
-			effectiveSkin = ""
+			skinDisable = true
 		} else {
-			effectiveSkin = st
+			if buildinfo.IsSlim {
+				return fmt.Errorf("Web camouflage skin feature is disabled in Slim build. Please use the full build for proxy servers.")
+			}
+			if !config.IsValidSkin(st) {
+				return fmt.Errorf("Unknown skin %q. Available skins: %s", presetSkin, strings.Join(config.SupportedSkins, ", "))
+			}
+			requestedSkin = st
+		}
+	} else if skinDomainChanged {
+		if buildinfo.IsSlim {
+			return fmt.Errorf("Web camouflage skin feature is disabled in Slim build. Please use the full build for proxy servers.")
+		}
+		if strings.TrimSuffix(strings.ToLower(strings.TrimSpace(presetSkinDomain)), ".") == "" {
+			return fmt.Errorf("--skin-domain cannot be empty.")
 		}
 	}
-	if effectiveSkin != "" && effectiveMLDSA65 {
-		return fmt.Errorf("Cannot enable both Web camouflage skin (%s) and REALITY ML-DSA-65 on preset [%s]: Skin's ACME ECDSA certificate chain (~1.5 KB) is too small for Xray REALITY ML-DSA-65 (~%d+ bytes required). Disable one first (e.g. '--skin off --mldsa65 true' or '--mldsa65 false --skin %s').",
-			effectiveSkin, m.Mode, config.MinMLDSA65CertChainBytes, effectiveSkin)
+
+	// Pre-validate all target slots before mutating staging or probing targets so batch edits remain atomic.
+	needMLDSA65Probe := false
+	for _, idx := range targetIdxs {
+		m := &cfg.Presets[idx]
+		if hasRealityReq && !supportsSNI(m.Mode) {
+			return fmt.Errorf("Mode [%s] does not support REALITY target/SNI configuration (requires VLESS Reality or Vision).", m.Mode)
+		}
+		if mldsa65Changed && !supportsReality(m.Mode) {
+			return fmt.Errorf("Mode [%s] does not support REALITY ML-DSA-65 configuration (requires VLESS Reality or Vision).", m.Mode)
+		}
+		if minVerChanged && !supportsReality(m.Mode) {
+			return fmt.Errorf("Mode [%s] does not support REALITY min-ver configuration (requires VLESS Reality or Vision).", m.Mode)
+		}
+		if skinChanged && !supportsSkin(m.Mode) {
+			return fmt.Errorf("Mode [%s] does not support Web camouflage skin.", m.Mode)
+		}
+		if !skinChanged && skinDomainChanged {
+			if m.Skin == "" {
+				return fmt.Errorf("Cannot set --skin-domain without setting --skin.")
+			}
+			effDomain := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(presetSkinDomain)), ".")
+			if cfg.FindCert(effDomain) == nil && m.Mode != config.ModeHysteria2 {
+				return fmt.Errorf("Domain %q has no valid certificate. Run 'xray-proxya cert add %s' first.", effDomain, effDomain)
+			}
+		}
+		if skinChanged && !skinDisable {
+			effDomain := presetSkinDomain
+			if effDomain == "" {
+				if m.SkinDomain != "" {
+					effDomain = m.SkinDomain
+				} else if m.SNI != "" {
+					effDomain = m.SNI
+				} else if m.Mode == config.ModeHysteria2 {
+					effDomain = "www.bing.com"
+				}
+			}
+			effDomain = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(effDomain)), ".")
+			if effDomain == "" {
+				return fmt.Errorf("Setting --skin requires a valid domain. Please specify --skin-domain <domain> or run 'xray-proxya cert add <domain>' first.")
+			}
+			if cfg.FindCert(effDomain) == nil && m.Mode != config.ModeHysteria2 {
+				return fmt.Errorf("Domain %q has no valid certificate. Run 'xray-proxya cert add %s' first.", effDomain, effDomain)
+			}
+		}
+
+		effMLDSA := m.HasMLDSA65()
+		if mldsa65Changed {
+			effMLDSA = requestedMLDSA65
+		}
+		if effMLDSA && supportsReality(m.Mode) {
+			needMLDSA65Probe = true
+		}
+
+		effSkin := m.Skin
+		if skinChanged {
+			if skinDisable {
+				effSkin = ""
+			} else {
+				effSkin = requestedSkin
+			}
+		}
+		if effSkin != "" && effMLDSA {
+			return fmt.Errorf("Cannot enable both Web camouflage skin (%s) and REALITY ML-DSA-65 on preset [%s]: Skin's ACME ECDSA certificate chain (~1.5 KB) is too small for Xray REALITY ML-DSA-65 (~%d+ bytes required). Disable one first (e.g. '--skin off --mldsa65 true' or '--mldsa65 false --skin %s').",
+				effSkin, m.Mode, config.MinMLDSA65CertChainBytes, effSkin)
+		}
 	}
+
+	// Probe shared REALITY target once when specified across one or more target slots.
+	var resolvedSNI, resolvedDest string
 	targetValidatedForMLDSA65 := false
-
-	if presetOff {
-		m.Enabled = false
-	}
-	if presetOn {
-		m.Enabled = true
-	}
-	if presetPort > 0 {
-		m.Port = presetPort
-	}
-	if presetRegen {
-		m.RegenFlag = true
-	}
-
-	// 1. Manual SNI mode
 	if presetSNIManual != "" || presetSNI != "" {
 		manualDomain := presetSNIManual
 		if manualDomain == "" {
@@ -376,37 +529,30 @@ func runPresetsSet(cmd *cobra.Command, args []string) error {
 			dest = normDest
 		}
 
-		// Security risk inspection
 		if isRisky, reason := config.InspectRealityDomainRisk(normHost); isRisky {
-			fmt.Printf("▲ WARNING: Target domain %q is flagged as risky:\n    -> %s\n", normHost, reason)
+			fmt.Fprintln(out, ui.Warning(fmt.Sprintf("Target domain %q is flagged as risky: %s", normHost, reason)))
 			if !presetSNIForce {
 				confirmed := promptConfirmFunc(fmt.Sprintf("▲ Do you want to proceed with risky target %s? [N/y]: ", normHost))
 				if !confirmed {
 					return fmt.Errorf("Target configuration aborted. Use '--sni-force' to bypass this safety check.")
 				}
-				fmt.Println("▲ Proceeding with risky target as confirmed by user.")
+				fmt.Fprintln(out, ui.Warning("Proceeding with risky target as confirmed by user."))
 			} else {
-				fmt.Println("▲ Bypassing safety check via '--sni-force'.")
+				fmt.Fprintln(out, ui.Warning("Bypassing safety check via '--sni-force'."))
 			}
 		}
 
-		fmt.Printf("→ Validating manual REALITY target %s (%s)...\n", normHost, dest)
-		if err := validateManualTargetWithMLDSA65(normHost, dest, effectiveMLDSA65); err != nil {
+		fmt.Fprintf(out, "▸ Validating manual REALITY target %s (%s)...\n", normHost, dest)
+		if err := validateManualTargetWithMLDSA65(normHost, dest, needMLDSA65Probe); err != nil {
 			return fmt.Errorf("Target %s failed qualification: %v", dest, err)
 		}
-		if effectiveMLDSA65 {
+		if needMLDSA65Probe {
 			targetValidatedForMLDSA65 = true
 		}
-		m.SNI = normHost
-		m.Dest = dest
-		if m.Mode == config.ModeHysteria2 {
-			if err := cfg.UpdateHysteria2Credentials(m, m.SNI); err != nil {
-				return fmt.Errorf("Error configuring credentials for %s: %v", m.SNI, err)
-			}
-		}
-		fmt.Printf("• Validated manual REALITY target: %s (%s)\n", normHost, dest)
+		resolvedSNI = normHost
+		resolvedDest = dest
+		fmt.Fprintln(out, ui.Success(fmt.Sprintf("Validated manual REALITY target: %s (%s)", normHost, dest)))
 	} else if selectors > 0 {
-		// 2. Specific Cloud Vendor Pool
 		vendor := config.VendorAWS
 		if presetSNIGCP {
 			vendor = config.VendorGCP
@@ -424,10 +570,10 @@ func runPresetsSet(cmd *cobra.Command, args []string) error {
 		if err != nil {
 			return fmt.Errorf("Error obtaining [%s] domain pool: %v", vendor, err)
 		}
-		fmt.Printf("→ Probing and benchmarking [%s] candidate pool (%d domains)...\n", vendor, len(domains))
+		fmt.Fprintf(out, "▸ Probing and benchmarking [%s] candidate pool (%d domains)...\n", vendor, len(domains))
 		var bestDomain string
 		var rtt time.Duration
-		if effectiveMLDSA65 {
+		if needMLDSA65Probe {
 			bestDomain, rtt, err = config.BenchmarkDomainsForMLDSA65(domains, 5*time.Second)
 		} else {
 			bestDomain, rtt, err = config.BenchmarkDomains(domains, 5*time.Second)
@@ -435,139 +581,214 @@ func runPresetsSet(cmd *cobra.Command, args []string) error {
 		if err != nil {
 			return fmt.Errorf("Error benchmarking [%s] domains: %v", vendor, err)
 		}
-		if effectiveMLDSA65 {
+		if needMLDSA65Probe {
 			targetValidatedForMLDSA65 = true
 		}
-		m.SNI = bestDomain
-		m.Dest = net.JoinHostPort(bestDomain, "443")
-		if m.Mode == config.ModeHysteria2 {
-			if err := cfg.UpdateHysteria2Credentials(m, m.SNI); err != nil {
-				return fmt.Errorf("Error configuring credentials for %s: %v", m.SNI, err)
-			}
-		}
-		fmt.Printf("• Selected [%s] REALITY target: %s (RTT: %.1fms, TLS 1.3 OK)\n", vendor, bestDomain, float64(rtt.Microseconds())/1000.0)
-	} else if presetDest != "" {
-		// 3. Adjust dest port only for existing SNI
-		if m.SNI == "" {
-			return fmt.Errorf("Current preset has no SNI configured. Please specify --sni.")
-		}
-		destHost, _, normDest, err := config.NormalizeRealityTarget(presetDest)
-		if err != nil {
-			return fmt.Errorf("Invalid --dest %q: %v", presetDest, err)
-		}
-		if destHost != m.SNI {
-			return fmt.Errorf("--dest host (%s) must match current SNI (%s)", destHost, m.SNI)
-		}
-
-		if isRisky, reason := config.InspectRealityDomainRisk(destHost); isRisky {
-			fmt.Printf("▲ WARNING: Target destination %q is flagged as risky:\n    -> %s\n", destHost, reason)
-			if !presetSNIForce {
-				confirmed := promptConfirmFunc(fmt.Sprintf("▲ Do you want to proceed with risky target %s? [N/y]: ", destHost))
-				if !confirmed {
-					return fmt.Errorf("Target configuration aborted. Use '--sni-force' to bypass this safety check.")
-				}
-				fmt.Println("▲ Proceeding with risky target as confirmed by user.")
-			} else {
-				fmt.Println("▲ Bypassing safety check via '--sni-force'.")
-			}
-		}
-
-		fmt.Printf("→ Validating REALITY destination %s...\n", normDest)
-		if err := validateTargetAvailability(normDest, effectiveMLDSA65); err != nil {
-			return fmt.Errorf("Target %s failed qualification: %v", normDest, err)
-		}
-		if effectiveMLDSA65 {
-			targetValidatedForMLDSA65 = true
-		}
-		m.Dest = normDest
-		fmt.Printf("• Validated REALITY destination: %s\n", normDest)
-	} else if presetSNICheck {
-		// 4. Validate current SNI/Dest without changing
-		if m.SNI == "" {
-			return fmt.Errorf("Current preset has no SNI configured.")
-		}
-		target := m.Dest
-		if target == "" {
-			target = net.JoinHostPort(m.SNI, "443")
-		}
-		fmt.Printf("→ Validating current REALITY target %s (%s)...\n", m.SNI, target)
-		if err := validateTargetAvailability(target, effectiveMLDSA65); err != nil {
-			return fmt.Errorf("Current REALITY target %s failed qualification: %v", target, err)
-		}
-		if effectiveMLDSA65 {
-			targetValidatedForMLDSA65 = true
-		}
-		m.Dest = target
-		fmt.Printf("• Validated current REALITY target: %s (%s)\n", m.SNI, target)
+		resolvedSNI = bestDomain
+		resolvedDest = net.JoinHostPort(bestDomain, "443")
+		fmt.Fprintln(out, ui.Success(fmt.Sprintf("Selected [%s] REALITY target: %s (RTT: %.1fms, TLS 1.3 OK)", vendor, bestDomain, float64(rtt.Microseconds())/1000.0)))
 	}
 
-	// 4.5. Web camouflage skin port configuration
-	if cmd.Flags().Changed("skin-port") {
-		if buildinfo.IsSlim {
-			return fmt.Errorf("Web camouflage skin feature is disabled in Slim build. Please use the full build for proxy servers.")
+	// Pre-validate per-slot dest/sni-check/mldsa65 probes before mutating staging.
+	perSlotDest := make(map[int]string, len(targetIdxs))
+	perSlotValidatedMLDSA65 := make(map[int]bool, len(targetIdxs))
+	if resolvedSNI == "" {
+		if presetDest != "" {
+			for _, idx := range targetIdxs {
+				m := &cfg.Presets[idx]
+				if m.SNI == "" {
+					return fmt.Errorf("Current preset [%s] has no SNI configured. Please specify --sni.", m.Mode)
+				}
+				destHost, _, normDest, err := config.NormalizeRealityTarget(presetDest)
+				if err != nil {
+					return fmt.Errorf("Invalid --dest %q: %v", presetDest, err)
+				}
+				if destHost != m.SNI {
+					return fmt.Errorf("--dest host (%s) must match current SNI (%s)", destHost, m.SNI)
+				}
+				if isRisky, reason := config.InspectRealityDomainRisk(destHost); isRisky {
+					fmt.Fprintln(out, ui.Warning(fmt.Sprintf("Target destination %q is flagged as risky: %s", destHost, reason)))
+					if !presetSNIForce {
+						confirmed := promptConfirmFunc(fmt.Sprintf("▲ Do you want to proceed with risky target %s? [N/y]: ", destHost))
+						if !confirmed {
+							return fmt.Errorf("Target configuration aborted. Use '--sni-force' to bypass this safety check.")
+						}
+						fmt.Fprintln(out, ui.Warning("Proceeding with risky target as confirmed by user."))
+					} else {
+						fmt.Fprintln(out, ui.Warning("Bypassing safety check via '--sni-force'."))
+					}
+				}
+				effMLDSA := m.HasMLDSA65()
+				if mldsa65Changed {
+					effMLDSA = requestedMLDSA65
+				}
+				fmt.Fprintf(out, "▸ Validating REALITY destination %s...\n", normDest)
+				if err := validateTargetAvailability(normDest, effMLDSA); err != nil {
+					return fmt.Errorf("Target %s failed qualification: %v", normDest, err)
+				}
+				perSlotDest[idx] = normDest
+				if effMLDSA {
+					perSlotValidatedMLDSA65[idx] = true
+				}
+				fmt.Fprintln(out, ui.Success(fmt.Sprintf("Validated REALITY destination: %s", normDest)))
+			}
+		} else if presetSNICheck {
+			for _, idx := range targetIdxs {
+				m := &cfg.Presets[idx]
+				if m.SNI == "" {
+					return fmt.Errorf("Current preset [%s] has no SNI configured.", m.Mode)
+				}
+				target := m.Dest
+				if target == "" {
+					target = net.JoinHostPort(m.SNI, "443")
+				}
+				effMLDSA := m.HasMLDSA65()
+				if mldsa65Changed {
+					effMLDSA = requestedMLDSA65
+				}
+				fmt.Fprintf(out, "▸ Validating current REALITY target %s (%s)...\n", m.SNI, target)
+				if err := validateTargetAvailability(target, effMLDSA); err != nil {
+					return fmt.Errorf("Current REALITY target %s failed qualification: %v", target, err)
+				}
+				perSlotDest[idx] = target
+				if effMLDSA {
+					perSlotValidatedMLDSA65[idx] = true
+				}
+				fmt.Fprintln(out, ui.Success(fmt.Sprintf("Validated current REALITY target: %s (%s)", m.SNI, target)))
+			}
 		}
-		if presetSkinPort < 1024 || presetSkinPort > 65535 {
-			return fmt.Errorf("Invalid --skin-port %d. Must be between 1024 and 65535.", presetSkinPort)
+	}
+
+	if mldsa65Changed && requestedMLDSA65 && !targetValidatedForMLDSA65 {
+		for _, idx := range targetIdxs {
+			if perSlotValidatedMLDSA65[idx] {
+				continue
+			}
+			m := &cfg.Presets[idx]
+			target := perSlotDest[idx]
+			if target == "" {
+				target = m.Dest
+				if skinChanged && skinDisable && strings.HasPrefix(target, "127.0.0.1:") && m.SNI != "" {
+					target = net.JoinHostPort(m.SNI, "443")
+				}
+			}
+			if target == "" && m.SNI != "" {
+				target = net.JoinHostPort(m.SNI, "443")
+			}
+			if target == "" {
+				return fmt.Errorf("Current preset [%s] has no REALITY target/SNI configured. Please specify --sni before enabling --mldsa65.", m.Mode)
+			}
+			fmt.Fprintf(out, "▸ Validating REALITY target %s for ML-DSA-65 compatibility...\n", target)
+			if err := checkTargetAvailabilityForMLDSA65(target); err != nil {
+				return fmt.Errorf("Target %s is not compatible with REALITY ML-DSA-65: %v", target, err)
+			}
+			perSlotValidatedMLDSA65[idx] = true
 		}
+	}
+
+	// Global skin-port update (once)
+	if skinPortChanged {
 		cfg.SkinPort = presetSkinPort
 		for i := range cfg.Presets {
 			if cfg.Presets[i].Skin != "" && (strings.HasPrefix(cfg.Presets[i].Dest, "127.0.0.1:") || strings.HasPrefix(cfg.Presets[i].Dest, "localhost:")) {
 				cfg.Presets[i].Dest = fmt.Sprintf("127.0.0.1:%d", cfg.SkinPort)
 			}
 		}
-		fmt.Printf("Configured Web Skin port to %d.\n", cfg.SkinPort)
+		fmt.Fprintln(out, ui.Success(fmt.Sprintf("Configured Web Skin port to %d.", cfg.SkinPort)))
 	}
 
-	// 5. Web camouflage skin configuration
-	if cmd.Flags().Changed("skin") && presetSkin != "" {
-		st := strings.ToLower(strings.TrimSpace(presetSkin))
-		if st != "off" && st != "none" && buildinfo.IsSlim {
-			return fmt.Errorf("Web camouflage skin feature is disabled in Slim build. Please use the full build for proxy servers.")
+	// Apply validated mutations to all target slots
+	for _, idx := range targetIdxs {
+		m := &cfg.Presets[idx]
+		if presetOff {
+			m.Enabled = false
 		}
-		if !supportsSkin(m.Mode) {
-			return fmt.Errorf("Mode [%s] does not support Web camouflage skin.", m.Mode)
+		if presetOn {
+			m.Enabled = true
 		}
-		if st == "off" || st == "none" {
-			m.Skin = ""
-			m.SkinDomain = ""
-			if strings.HasPrefix(m.Dest, "127.0.0.1:") && m.SNI != "" {
-				m.Dest = net.JoinHostPort(m.SNI, "443")
-			}
+		if presetPort > 0 {
+			m.Port = presetPort
+		}
+		if listenChanged {
+			m.Listen = normListen
+		}
+		if presetRegen {
+			m.RegenFlag = true
+		}
+
+		if resolvedSNI != "" {
+			m.SNI = resolvedSNI
+			m.Dest = resolvedDest
 			if m.Mode == config.ModeHysteria2 {
-				_ = cfg.UpdateHysteria2Credentials(m, m.SNI)
-			}
-			fmt.Printf("Disabled Web Skin for preset [%s].\n", m.Mode)
-		} else {
-			if !config.IsValidSkin(st) {
-				return fmt.Errorf("Unknown skin %q. Available skins: %s", presetSkin, strings.Join(config.SupportedSkins, ", "))
-			}
-			effectiveDomain := presetSkinDomain
-			if effectiveDomain == "" {
-				if m.SkinDomain != "" {
-					effectiveDomain = m.SkinDomain
-				} else if m.SNI != "" {
-					effectiveDomain = m.SNI
-				} else if m.Mode == config.ModeHysteria2 {
-					effectiveDomain = "www.bing.com"
+				if err := cfg.UpdateHysteria2Credentials(m, m.SNI); err != nil {
+					return fmt.Errorf("Error configuring credentials for %s: %v", m.SNI, err)
 				}
 			}
-			effectiveDomain = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(effectiveDomain)), ".")
-			if effectiveDomain == "" {
-				return fmt.Errorf("Setting --skin requires a valid domain. Please specify --skin-domain <domain> or run 'xray-proxya cert add <domain>' first.")
+		} else if dest, ok := perSlotDest[idx]; ok {
+			m.Dest = dest
+		}
+
+		if skinChanged {
+			if skinDisable {
+				m.Skin = ""
+				m.SkinDomain = ""
+				if strings.HasPrefix(m.Dest, "127.0.0.1:") && m.SNI != "" {
+					m.Dest = net.JoinHostPort(m.SNI, "443")
+				}
+				if m.Mode == config.ModeHysteria2 {
+					_ = cfg.UpdateHysteria2Credentials(m, m.SNI)
+				}
+				fmt.Fprintln(out, ui.Success(fmt.Sprintf("Disabled Web Skin for preset [%s].", m.Mode)))
+			} else {
+				effectiveDomain := presetSkinDomain
+				if effectiveDomain == "" {
+					if m.SkinDomain != "" {
+						effectiveDomain = m.SkinDomain
+					} else if m.SNI != "" {
+						effectiveDomain = m.SNI
+					} else if m.Mode == config.ModeHysteria2 {
+						effectiveDomain = "www.bing.com"
+					}
+				}
+				effectiveDomain = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(effectiveDomain)), ".")
+				cert := cfg.FindCert(effectiveDomain)
+				m.Skin = requestedSkin
+				m.SkinDomain = effectiveDomain
+				skinPort := cfg.EnsureSkinPort()
+				if supportsReality(m.Mode) {
+					m.SNI = effectiveDomain
+					m.Dest = fmt.Sprintf("127.0.0.1:%d", skinPort)
+				} else if m.Mode == config.ModeHysteria2 {
+					m.SNI = effectiveDomain
+					m.Dest = fmt.Sprintf("127.0.0.1:%d", skinPort)
+					if err := cfg.UpdateHysteria2Credentials(m, effectiveDomain); err != nil {
+						return fmt.Errorf("Error configuring credentials for %s: %v", effectiveDomain, err)
+					}
+				}
+				if m.Mode == config.ModeHysteria2 && m.Settings.PublicKey != "" {
+					pubKeyPin := m.Settings.PublicKey
+					if len(pubKeyPin) > 16 {
+						pubKeyPin = pubKeyPin[:16]
+					}
+					fmt.Fprintln(out, ui.Success(fmt.Sprintf("Configured Web Skin [%s] for Hysteria2 on 127.0.0.1:%d using self-signed certificate (SNI: %s, pinSHA256: %s...).",
+						m.Skin, skinPort, m.SNI, pubKeyPin)))
+				} else {
+					certExpiry := ""
+					if cert != nil {
+						certExpiry = cert.ExpiresAt.Format("2006-01-02")
+					}
+					fmt.Fprintln(out, ui.Success(fmt.Sprintf("Configured Web Skin [%s] bound to domain %s on 127.0.0.1:%d (Cert valid until %s).",
+						m.Skin, m.SkinDomain, skinPort, certExpiry)))
+				}
 			}
+		} else if skinDomainChanged {
+			effectiveDomain := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(presetSkinDomain)), ".")
 			cert := cfg.FindCert(effectiveDomain)
-			if cert == nil && m.Mode != config.ModeHysteria2 {
-				return fmt.Errorf("Domain %q has no valid certificate. Run 'xray-proxya cert add %s' first.", effectiveDomain, effectiveDomain)
-			}
-			m.Skin = st
 			m.SkinDomain = effectiveDomain
-			skinPort := cfg.EnsureSkinPort()
 			if supportsReality(m.Mode) {
 				m.SNI = effectiveDomain
-				m.Dest = fmt.Sprintf("127.0.0.1:%d", skinPort)
 			} else if m.Mode == config.ModeHysteria2 {
 				m.SNI = effectiveDomain
-				m.Dest = fmt.Sprintf("127.0.0.1:%d", skinPort)
 				if err := cfg.UpdateHysteria2Credentials(m, effectiveDomain); err != nil {
 					return fmt.Errorf("Error configuring credentials for %s: %v", effectiveDomain, err)
 				}
@@ -577,116 +798,67 @@ func runPresetsSet(cmd *cobra.Command, args []string) error {
 				if len(pubKeyPin) > 16 {
 					pubKeyPin = pubKeyPin[:16]
 				}
-				fmt.Printf("Configured Web Skin [%s] for Hysteria2 on 127.0.0.1:%d using self-signed certificate (SNI: %s, pinSHA256: %s...).\n",
-					m.Skin, skinPort, m.SNI, pubKeyPin)
+				fmt.Fprintln(out, ui.Success(fmt.Sprintf("Updated Web Skin domain to %s using self-signed certificate (pinSHA256: %s...).", m.SkinDomain, pubKeyPin)))
+			} else if cert != nil {
+				fmt.Fprintln(out, ui.Success(fmt.Sprintf("Updated Web Skin domain to %s (Cert valid until %s).", m.SkinDomain, cert.ExpiresAt.Format("2006-01-02"))))
 			} else {
-				certExpiry := ""
-				if cert != nil {
-					certExpiry = cert.ExpiresAt.Format("2006-01-02")
-				}
-				fmt.Printf("Configured Web Skin [%s] bound to domain %s on 127.0.0.1:%d (Cert valid until %s).\n",
-					m.Skin, m.SkinDomain, skinPort, certExpiry)
+				fmt.Fprintln(out, ui.Success(fmt.Sprintf("Updated Web Skin domain to %s.", m.SkinDomain)))
 			}
 		}
-	} else if cmd.Flags().Changed("skin-domain") {
-		if buildinfo.IsSlim {
-			return fmt.Errorf("Web camouflage skin feature is disabled in Slim build. Please use the full build for proxy servers.")
-		}
-		if m.Skin == "" {
-			return fmt.Errorf("Cannot set --skin-domain without setting --skin.")
-		}
-		effectiveDomain := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(presetSkinDomain)), ".")
-		if effectiveDomain == "" {
-			return fmt.Errorf("--skin-domain cannot be empty.")
-		}
-		cert := cfg.FindCert(effectiveDomain)
-		if cert == nil && m.Mode != config.ModeHysteria2 {
-			return fmt.Errorf("Domain %q has no valid certificate. Run 'xray-proxya cert add %s' first.", effectiveDomain, effectiveDomain)
-		}
-		m.SkinDomain = effectiveDomain
-		if supportsReality(m.Mode) {
-			m.SNI = effectiveDomain
-		} else if m.Mode == config.ModeHysteria2 {
-			m.SNI = effectiveDomain
-			if err := cfg.UpdateHysteria2Credentials(m, effectiveDomain); err != nil {
-				return fmt.Errorf("Error configuring credentials for %s: %v", effectiveDomain, err)
-			}
-		}
-		if m.Mode == config.ModeHysteria2 && m.Settings.PublicKey != "" {
-			pubKeyPin := m.Settings.PublicKey
-			if len(pubKeyPin) > 16 {
-				pubKeyPin = pubKeyPin[:16]
-			}
-			fmt.Printf("Updated Web Skin domain to %s using self-signed certificate (pinSHA256: %s...).\n", m.SkinDomain, pubKeyPin)
-		} else if cert != nil {
-			fmt.Printf("Updated Web Skin domain to %s (Cert valid until %s).\n", m.SkinDomain, cert.ExpiresAt.Format("2006-01-02"))
-		} else {
-			fmt.Printf("Updated Web Skin domain to %s.\n", m.SkinDomain)
-		}
-	}
 
-	if cmd.Flags().Changed("min-ver") {
-		if !supportsReality(m.Mode) {
-			return fmt.Errorf("Mode [%s] does not support REALITY min-ver configuration (requires VLESS Reality or Vision).", m.Mode)
+		if minVerChanged {
+			m.MinClientVer = normMinVer
 		}
-		normVer, err := config.NormalizeMinClientVersion(presetMinVer)
-		if err != nil {
-			return fmt.Errorf("Invalid --min-ver %q: %v", presetMinVer, err)
-		}
-		m.MinClientVer = normVer
-	}
 
-	if mldsa65Changed {
-		if effectiveMLDSA65 {
-			if !targetValidatedForMLDSA65 {
-				target := m.Dest
-				if target == "" && m.SNI != "" {
-					target = net.JoinHostPort(m.SNI, "443")
+		if mldsa65Changed {
+			if requestedMLDSA65 {
+				if !m.HasMLDSA65() {
+					seed, verify, err := generateMLDSA65Func()
+					if err != nil {
+						return fmt.Errorf("Failed to generate ML-DSA-65 keypair: %v", err)
+					}
+					m.Settings.MLDSA65Seed = seed
+					m.Settings.MLDSA65Verify = verify
 				}
-				if target == "" {
-					return fmt.Errorf("Current preset has no REALITY target/SNI configured. Please specify --sni before enabling --mldsa65.")
-				}
-				fmt.Printf("→ Validating REALITY target %s for ML-DSA-65 compatibility...\n", target)
-				if err := checkTargetAvailabilityForMLDSA65(target); err != nil {
-					return fmt.Errorf("Target %s is not compatible with REALITY ML-DSA-65: %v", target, err)
-				}
+			} else {
+				m.Settings.MLDSA65Seed = ""
+				m.Settings.MLDSA65Verify = ""
 			}
-			if !m.HasMLDSA65() {
-				seed, verify, err := generateMLDSA65Func()
-				if err != nil {
-					return fmt.Errorf("Failed to generate ML-DSA-65 keypair: %v", err)
-				}
-				m.Settings.MLDSA65Seed = seed
-				m.Settings.MLDSA65Verify = verify
-			}
-		} else {
-			m.Settings.MLDSA65Seed = ""
-			m.Settings.MLDSA65Verify = ""
 		}
 	}
 
 	if err := cfg.SaveEx(true); err != nil {
 		return fmt.Errorf("Failed to save staging config: %w", err)
 	}
-	status := "OFF"
-	if m.Enabled {
-		status = "ON"
-	}
-	extraInfo := ""
-	if supportsReality(m.Mode) {
-		mldsaStatus := "OFF"
-		if m.HasMLDSA65() {
-			mldsaStatus = "ON"
+
+	hasDynamicV6 := cfg.HasDynamicV6Endpoint()
+	warnedDynamicV6 := false
+	for _, idx := range targetIdxs {
+		m := &cfg.Presets[idx]
+		status := "OFF"
+		if m.Enabled {
+			status = "ON"
 		}
-		extraInfo = fmt.Sprintf(", MinVer: %s, ML-DSA-65: %s", config.ResolveMinClientVersion(m), mldsaStatus)
+		extraInfo := ""
+		if supportsReality(m.Mode) {
+			mldsaStatus := "OFF"
+			if m.HasMLDSA65() {
+				mldsaStatus = "ON"
+			}
+			extraInfo = fmt.Sprintf(", MinVer: %s, ML-DSA-65: %s", config.ResolveMinClientVersion(m), mldsaStatus)
+		}
+		skinInfo := ""
+		if m.Skin != "" {
+			skinInfo = fmt.Sprintf(", Skin: %s (%s)", m.Skin, m.SkinDomain)
+		}
+		fmt.Fprintln(out, ui.Success(fmt.Sprintf("Updated [%s] → Status: %s, Port: %d, Listen: %s, SNI: %s, Dest: %s%s%s [STAGING]",
+			m.Mode, status, m.Port, m.EffectiveListenDisplay(), m.SNI, m.Dest, extraInfo, skinInfo)))
+		if hasDynamicV6 && !warnedDynamicV6 && m.Enabled && !m.CoversAllIPv6() {
+			warnedDynamicV6 = true
+			fmt.Fprintln(out, ui.Warning("Dynamic IPv6 endpoints are configured, but one or more enabled presets do not listen on '::'; rotated IPv6 addresses will not be reachable on those presets."))
+		}
 	}
-	skinInfo := ""
-	if m.Skin != "" {
-		skinInfo = fmt.Sprintf(", Skin: %s (%s)", m.Skin, m.SkinDomain)
-	}
-	fmt.Printf("✔ Updated [%s] -> Status: %s, Port: %d, SNI: %s, Dest: %s%s%s [STAGING]\n",
-		m.Mode, status, m.Port, m.SNI, m.Dest, extraInfo, skinInfo)
-	fmt.Println("→ Run 'apply' to commit changes.")
+	fmt.Fprintf(out, "%s Run %s to commit changes.\n", ui.Cyan("▸", colorEnabled), ui.Bold("xray-proxya apply", colorEnabled))
 	return nil
 }
 
@@ -695,7 +867,8 @@ func getPresetIDs() []string {
 	if cfg == nil {
 		return nil
 	}
-	ids := make([]string, 0, len(cfg.Presets))
+	ids := make([]string, 0, len(cfg.Presets)+1)
+	ids = append(ids, "all\tAll preset slots")
 	for i, m := range cfg.Presets {
 		desc := string(m.Mode)
 		if desc != "" {
@@ -707,10 +880,73 @@ func getPresetIDs() []string {
 	return ids
 }
 
+func completePresetTargets(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+	if len(args) != 0 {
+		return nil, cobra.ShellCompDirectiveNoFileComp
+	}
+	if !strings.Contains(toComplete, ",") {
+		return getPresetIDs(), cobra.ShellCompDirectiveNoFileComp
+	}
+	lastComma := strings.LastIndex(toComplete, ",")
+	prefix := toComplete[:lastComma+1]
+	used := make(map[string]bool)
+	for _, part := range strings.Split(toComplete[:lastComma], ",") {
+		used[strings.ToLower(strings.TrimSpace(part))] = true
+	}
+	cfg, _ := config.LoadConfigEx(true)
+	if cfg == nil {
+		return nil, cobra.ShellCompDirectiveNoFileComp
+	}
+	candidates := make([]string, 0, len(cfg.Presets))
+	for i, m := range cfg.Presets {
+		idStr := strconv.Itoa(i + 1)
+		if used[idStr] || used[strings.ToLower(string(m.Mode))] {
+			continue
+		}
+		candidates = append(candidates, fmt.Sprintf("%s%s\t%s", prefix, idStr, m.Mode))
+	}
+	return candidates, cobra.ShellCompDirectiveNoFileComp
+}
+
+func completePresetListenAddresses(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+	base, _ := completeIPListenAddresses(cmd, args, "")
+	if !strings.Contains(toComplete, ",") {
+		out := make([]string, 0, len(base)+1)
+		out = append(out, "default\tReset to default (::)")
+		out = append(out, base...)
+		return out, cobra.ShellCompDirectiveNoFileComp
+	}
+	lastComma := strings.LastIndex(toComplete, ",")
+	prefix := toComplete[:lastComma+1]
+	used := make(map[string]bool)
+	for _, part := range strings.Split(toComplete[:lastComma], ",") {
+		used[strings.TrimSpace(part)] = true
+	}
+	out := make([]string, 0, len(base))
+	for _, item := range base {
+		addr := item
+		desc := ""
+		if tab := strings.IndexByte(item, '\t'); tab >= 0 {
+			addr = item[:tab]
+			desc = item[tab+1:]
+		}
+		if addr == "0.0.0.0" || addr == "::" || used[addr] {
+			continue
+		}
+		if desc != "" {
+			out = append(out, fmt.Sprintf("%s%s\t%s", prefix, addr, desc))
+		} else {
+			out = append(out, prefix+addr)
+		}
+	}
+	return out, cobra.ShellCompDirectiveNoFileComp
+}
+
 func init() {
 	presetsSetCmd.Flags().BoolVar(&presetOff, "off", false, "Disable this mode")
 	presetsSetCmd.Flags().BoolVar(&presetOn, "on", false, "Enable this mode")
 	presetsSetCmd.Flags().IntVarP(&presetPort, "port", "p", 0, "Set specific port")
+	presetsSetCmd.Flags().StringVarP(&presetListen, "listen", "l", "", "Set listen IP address(es), comma-separated (e.g. 127.0.0.1,10.10.0.2; use 'default' or '::' to reset)")
 	presetsSetCmd.Flags().BoolVarP(&presetRegen, "regen", "r", false, "Regenerate secrets/paths for this mode on apply")
 
 	// SNI flags (migrated from skin)
@@ -745,12 +981,8 @@ func init() {
 	presetsSetCmd.Flags().StringVar(&presetMinVer, "min-ver", "", "Set minimum Xray client version required for REALITY (e.g. 26.3.27, or 0.0.0 to disable)")
 	presetsSetCmd.Flags().StringVar(&presetMLDSA65, "mldsa65", "", "Enable or disable ML-DSA-65 post-quantum signature verification for REALITY presets (true/false)")
 
-	presetsSetCmd.ValidArgsFunction = func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-		if len(args) != 0 {
-			return nil, cobra.ShellCompDirectiveNoFileComp
-		}
-		return getPresetIDs(), cobra.ShellCompDirectiveNoFileComp
-	}
+	presetsSetCmd.ValidArgsFunction = completePresetTargets
+	presetsSetCmd.RegisterFlagCompletionFunc("listen", completePresetListenAddresses)
 
 	presetsSetCmd.RegisterFlagCompletionFunc("sni-vendor", func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		return config.GetAllCloudVendors(), cobra.ShellCompDirectiveNoFileComp

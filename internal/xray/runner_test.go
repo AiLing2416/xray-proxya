@@ -3,8 +3,12 @@ package xray
 import (
 	"bytes"
 	"encoding/base64"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+	"xray-proxya/internal/config"
 
 	"golang.org/x/crypto/curve25519"
 )
@@ -127,5 +131,51 @@ func TestParseMLDSA65Output(t *testing.T) {
 	}
 	if _, _, err := parseMLDSA65Output("garbage output"); err == nil {
 		t.Fatalf("expected error on invalid output")
+	}
+}
+
+func TestValidateRuntimeDetectsEarlyExitAndAcceptsStarted(t *testing.T) {
+	origBinFn := runtimeXrayBinaryPathFn
+	origTimeout := validateRuntimeTimeout
+	t.Cleanup(func() {
+		runtimeXrayBinaryPathFn = origBinFn
+		validateRuntimeTimeout = origTimeout
+	})
+	validateRuntimeTimeout = 2 * time.Second
+
+	cfg := &config.UserConfig{
+		Role:        config.RoleServer,
+		UUID:        "11111111-1111-1111-1111-111111111111",
+		APIInbound:  10085,
+		TestInbound: 10086,
+		Presets: []config.ModeInfo{
+			{Mode: config.ModeVMessWS, Enabled: true, Port: 8081, Listen: "198.51.100.254", Path: "/ws"},
+		},
+	}
+
+	// 1. Simulate Xray failing quickly on bind (previously missed because zombie process passed Signal(0))
+	failScript := filepath.Join(t.TempDir(), "fake-xray-fail.sh")
+	if err := os.WriteFile(failScript, []byte("#!/bin/sh\necho 'Failed to start: bind: cannot assign requested address' >&2\nexit 255\n"), 0755); err != nil {
+		t.Fatalf("write fail script: %v", err)
+	}
+	runtimeXrayBinaryPathFn = func() string { return failScript }
+
+	err := ValidateRuntime(cfg)
+	if err == nil {
+		t.Fatalf("expected ValidateRuntime to fail when temporary xray exits prematurely")
+	}
+	if !strings.Contains(err.Error(), "cannot assign requested address") {
+		t.Fatalf("expected stderr reason in error, got: %v", err)
+	}
+
+	// 2. Simulate Xray printing started banner and staying alive
+	okScript := filepath.Join(t.TempDir(), "fake-xray-ok.sh")
+	if err := os.WriteFile(okScript, []byte("#!/bin/sh\necho 'Xray 26.11.9 started'\nexec sleep 5\n"), 0755); err != nil {
+		t.Fatalf("write ok script: %v", err)
+	}
+	runtimeXrayBinaryPathFn = func() string { return okScript }
+
+	if err := ValidateRuntime(cfg); err != nil {
+		t.Fatalf("expected ValidateRuntime to pass when xray prints started, got: %v", err)
 	}
 }

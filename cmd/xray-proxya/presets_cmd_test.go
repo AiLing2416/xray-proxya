@@ -1169,3 +1169,180 @@ func TestPresetsSetLegacyShadowsocksAlias(t *testing.T) {
 		t.Fatalf("expected shadowsocks preset enabled on 8388, got %+v", *ss)
 	}
 }
+
+func TestPresetsSetListenAndBatchTargets(t *testing.T) {
+	setupTestConfigDir(t)
+
+	cfg := &config.UserConfig{
+		Role: config.RoleServer,
+		Presets: []config.ModeInfo{
+			{Mode: config.ModeVLESSVision, Enabled: true, Port: 443, SNI: "pkg.go.dev", Dest: "pkg.go.dev:443"},
+			{Mode: config.ModeVLESSReality, Enabled: false, Port: 8443, SNI: "pkg.go.dev", Dest: "pkg.go.dev:443"},
+			{Mode: config.ModeVLESSXHTTP, Enabled: false, Port: 8080},
+			{Mode: config.ModeVMessWS, Enabled: false, Port: 8081},
+			{Mode: config.ModeShadowsocks, Enabled: false, Port: 8082},
+			{Mode: config.ModeHysteria2, Enabled: false, Port: 443},
+		},
+	}
+	if err := cfg.SaveEx(true); err != nil {
+		t.Fatalf("SaveEx failed: %v", err)
+	}
+
+	resetFlags := func() {
+		presetOn = false
+		presetOff = false
+		presetPort = 0
+		presetListen = ""
+		presetRegen = false
+		presetSNI = ""
+		presetSNIManual = ""
+		presetDest = ""
+		presetMinVer = ""
+		presetMLDSA65 = ""
+		presetSkin = ""
+		presetSkinDomain = ""
+		presetSkinPort = 0
+		presetsSetCmd.Flags().VisitAll(func(f *pflag.Flag) {
+			_ = f.Value.Set(f.DefValue)
+			f.Changed = false
+		})
+	}
+	t.Cleanup(resetFlags)
+
+	// 1. Single preset multi-listen via short flag -l
+	resetFlags()
+	if err := presetsSetCmd.ParseFlags([]string{"-l", "127.0.0.1,10.10.0.2"}); err != nil {
+		t.Fatalf("ParseFlags error: %v", err)
+	}
+	if err := presetsSetCmd.RunE(presetsSetCmd, []string{"1"}); err != nil {
+		t.Fatalf("presets set 1 -l failed: %v", err)
+	}
+	loaded, _ := config.LoadConfigEx(true)
+	if loaded.Presets[0].Listen != "127.0.0.1,10.10.0.2" {
+		t.Fatalf("slot 1 Listen = %q, want 127.0.0.1,10.10.0.2", loaded.Presets[0].Listen)
+	}
+	if loaded.Presets[1].Listen != "" {
+		t.Fatalf("slot 2 Listen = %q, want empty", loaded.Presets[1].Listen)
+	}
+
+	// 2. Comma-separated batch targets: 1,2,3
+	resetFlags()
+	if err := presetsSetCmd.ParseFlags([]string{"--listen", "0.0.0.0"}); err != nil {
+		t.Fatalf("ParseFlags error: %v", err)
+	}
+	if err := presetsSetCmd.RunE(presetsSetCmd, []string{"1,2,3"}); err != nil {
+		t.Fatalf("presets set 1,2,3 --listen failed: %v", err)
+	}
+	loaded, _ = config.LoadConfigEx(true)
+	for i := 0; i < 3; i++ {
+		if loaded.Presets[i].Listen != "0.0.0.0" {
+			t.Fatalf("slot %d Listen = %q, want 0.0.0.0", i+1, loaded.Presets[i].Listen)
+		}
+	}
+	if loaded.Presets[3].Listen != "" {
+		t.Fatalf("slot 4 Listen = %q, want unchanged empty", loaded.Presets[3].Listen)
+	}
+
+	// 3. Batch target 'all' with multi-listen and reset via 'default'
+	resetFlags()
+	if err := presetsSetCmd.ParseFlags([]string{"-l", "10.10.0.2,fd00:82::20"}); err != nil {
+		t.Fatalf("ParseFlags error: %v", err)
+	}
+	if err := presetsSetCmd.RunE(presetsSetCmd, []string{"all"}); err != nil {
+		t.Fatalf("presets set all -l failed: %v", err)
+	}
+	loaded, _ = config.LoadConfigEx(true)
+	for i, p := range loaded.Presets {
+		if p.Listen != "10.10.0.2,fd00:82::20" {
+			t.Fatalf("slot %d Listen = %q, want 10.10.0.2,fd00:82::20", i+1, p.Listen)
+		}
+	}
+
+	resetFlags()
+	if err := presetsSetCmd.ParseFlags([]string{"-l", "default"}); err != nil {
+		t.Fatalf("ParseFlags error: %v", err)
+	}
+	if err := presetsSetCmd.RunE(presetsSetCmd, []string{"all"}); err != nil {
+		t.Fatalf("presets set all -l default failed: %v", err)
+	}
+	loaded, _ = config.LoadConfigEx(true)
+	for i, p := range loaded.Presets {
+		if p.Listen != "" {
+			t.Fatalf("slot %d Listen = %q, want cleared empty", i+1, p.Listen)
+		}
+	}
+
+	// 4. Overlapping listen addresses rejected without mutating staging
+	resetFlags()
+	if err := presetsSetCmd.ParseFlags([]string{"-l", "0.0.0.0,127.0.0.1"}); err != nil {
+		t.Fatalf("ParseFlags error: %v", err)
+	}
+	if err := presetsSetCmd.RunE(presetsSetCmd, []string{"1,2"}); err == nil {
+		t.Fatalf("expected overlapping listen addresses to be rejected")
+	}
+
+	// 5. Batch atomicity: incompatible flag on one slot rejects entire batch cleanly
+	resetFlags()
+	if err := presetsSetCmd.ParseFlags([]string{"--min-ver", "26.3.27", "-l", "127.0.0.1"}); err != nil {
+		t.Fatalf("ParseFlags error: %v", err)
+	}
+	if err := presetsSetCmd.RunE(presetsSetCmd, []string{"1,4"}); err == nil {
+		t.Fatalf("expected batch with incompatible --min-ver on slot 4 to fail")
+	}
+	loaded, _ = config.LoadConfigEx(true)
+	if loaded.Presets[0].Listen != "" || loaded.Presets[0].MinClientVer != "" {
+		t.Fatalf("expected slot 1 to remain untouched after atomic batch rejection, got Listen=%q MinVer=%q", loaded.Presets[0].Listen, loaded.Presets[0].MinClientVer)
+	}
+
+	// 6. presets list renders LISTEN column and custom listen value
+	resetFlags()
+	if err := presetsSetCmd.ParseFlags([]string{"-l", "127.0.0.1,10.10.0.2"}); err != nil {
+		t.Fatalf("ParseFlags error: %v", err)
+	}
+	if err := presetsSetCmd.RunE(presetsSetCmd, []string{"1"}); err != nil {
+		t.Fatalf("presets set 1 -l failed: %v", err)
+	}
+	origStdout := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe failed: %v", err)
+	}
+	os.Stdout = w
+	listErr := presetsListCmd.RunE(presetsListCmd, nil)
+	_ = w.Close()
+	os.Stdout = origStdout
+	if listErr != nil {
+		t.Fatalf("presets list failed: %v", listErr)
+	}
+	buf := make([]byte, 16384)
+	n, _ := r.Read(buf)
+	_ = r.Close()
+	listOut := string(buf[:n])
+	if !strings.Contains(listOut, "LISTEN") || !strings.Contains(listOut, "127.0.0.1,10.10.0.2") {
+		t.Fatalf("expected presets list to display LISTEN column and 127.0.0.1,10.10.0.2, got:\n%s", listOut)
+	}
+
+	// 7. Comma-aware completion helpers
+	targetComps, _ := completePresetTargets(presetsSetCmd, nil, "1,")
+	hasSlot2 := false
+	hasSlot1 := false
+	for _, c := range targetComps {
+		if strings.HasPrefix(c, "1,2\t") {
+			hasSlot2 = true
+		}
+		if strings.HasPrefix(c, "1,1\t") {
+			hasSlot1 = true
+		}
+	}
+	if !hasSlot2 || hasSlot1 {
+		t.Fatalf("unexpected comma target completions: %v", targetComps)
+	}
+
+	listenComps, _ := completePresetListenAddresses(presetsSetCmd, nil, "127.0.0.1,")
+	for _, c := range listenComps {
+		val := strings.SplitN(c, "\t", 2)[0]
+		if val == "127.0.0.1,0.0.0.0" || val == "127.0.0.1,::" || val == "127.0.0.1,127.0.0.1" {
+			t.Fatalf("comma listen completion should exclude wildcards and duplicates, got: %q", c)
+		}
+	}
+}

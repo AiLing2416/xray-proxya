@@ -4,12 +4,14 @@ import (
 	"bufio"
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"xray-proxya/internal/config"
@@ -17,8 +19,29 @@ import (
 
 type portBinding struct {
 	Port        int
+	Listen      string
+	ShowListen  bool
 	Description string
 	Protocol    string
+}
+
+func formatBindingName(b portBinding) string {
+	if b.ShowListen && b.Listen != "" && b.Listen != "::" {
+		return fmt.Sprintf("%s (%s)", b.Description, net.JoinHostPort(b.Listen, strconv.Itoa(b.Port)))
+	}
+	return fmt.Sprintf("%s (%d)", b.Description, b.Port)
+}
+
+func buildCheckListenTarget(proto, listen string, port int) (string, string) {
+	trimmed := strings.TrimSpace(listen)
+	portStr := strconv.Itoa(port)
+	if trimmed == "" || trimmed == "::" || trimmed == "[::]" || trimmed == "*" {
+		return proto, ":" + portStr
+	}
+	if trimmed == "0.0.0.0" {
+		return proto + "4", net.JoinHostPort("0.0.0.0", portStr)
+	}
+	return proto, net.JoinHostPort(trimmed, portStr)
 }
 
 // CheckPortConflicts inspects whether the ports defined in the user config
@@ -42,36 +65,46 @@ func CheckPortConflicts(ctx context.Context, cfg *config.UserConfig) []CheckResu
 	var bindings []portBinding
 	seen := make(map[string]bool)
 
-	addPortWithProto := func(p int, desc, proto string) {
+	addPortBinding := func(p int, listen string, showListen bool, desc, proto string) {
 		if proto == "" {
 			proto = "tcp"
 		}
-		key := fmt.Sprintf("%s:%d", proto, p)
+		normListen := strings.TrimSpace(listen)
+		key := fmt.Sprintf("%s:%s:%d", proto, normListen, p)
 		if p > 0 && p <= 65535 && !seen[key] {
 			seen[key] = true
-			bindings = append(bindings, portBinding{Port: p, Description: desc, Protocol: proto})
+			bindings = append(bindings, portBinding{
+				Port:        p,
+				Listen:      normListen,
+				ShowListen:  showListen,
+				Description: desc,
+				Protocol:    proto,
+			})
 		}
 	}
 	addPort := func(p int, desc string) {
-		addPortWithProto(p, desc, "tcp")
+		addPortBinding(p, "", false, desc, "tcp")
 	}
 
 	if cfg.APIInbound > 0 {
-		addPort(cfg.APIInbound, "API Port")
+		addPortBinding(cfg.APIInbound, "127.0.0.1", false, "API Port", "tcp")
 	}
 	if cfg.TestInbound > 0 {
-		addPort(cfg.TestInbound, "Test Inbound Port")
+		addPortBinding(cfg.TestInbound, "127.0.0.1", false, "Test Inbound Port", "tcp")
 	}
 	for _, m := range cfg.Presets {
 		if m.Enabled && m.Port > 0 {
-			switch m.Mode {
-			case config.ModeHysteria2:
-				addPortWithProto(m.Port, fmt.Sprintf("Preset UDP Port (%s)", m.Mode), "udp")
-			case config.ModeShadowsocks:
-				addPortWithProto(m.Port, fmt.Sprintf("Preset TCP Port (%s)", m.Mode), "tcp")
-				addPortWithProto(m.Port, fmt.Sprintf("Preset UDP Port (%s)", m.Mode), "udp")
-			default:
-				addPort(m.Port, fmt.Sprintf("Preset Port (%s)", m.Mode))
+			for _, addr := range m.EffectiveListenAddrs() {
+				showListen := addr != "::"
+				switch m.Mode {
+				case config.ModeHysteria2:
+					addPortBinding(m.Port, addr, showListen, fmt.Sprintf("Preset UDP Port (%s)", m.Mode), "udp")
+				case config.ModeShadowsocks:
+					addPortBinding(m.Port, addr, showListen, fmt.Sprintf("Preset TCP Port (%s)", m.Mode), "tcp")
+					addPortBinding(m.Port, addr, showListen, fmt.Sprintf("Preset UDP Port (%s)", m.Mode), "udp")
+				default:
+					addPortBinding(m.Port, addr, showListen, fmt.Sprintf("Preset Port (%s)", m.Mode), "tcp")
+				}
 			}
 		}
 	}
@@ -84,7 +117,7 @@ func CheckPortConflicts(ctx context.Context, cfg *config.UserConfig) []CheckResu
 			}
 		}
 		if hasActiveSkin {
-			addPort(cfg.SkinPort, "Web Camouflage Skin Port")
+			addPortBinding(cfg.SkinPort, "127.0.0.1", false, "Web Camouflage Skin Port", "tcp")
 		}
 	}
 	if cfg.SubPort > 0 {
@@ -98,11 +131,12 @@ func CheckPortConflicts(ctx context.Context, cfg *config.UserConfig) []CheckResu
 	}
 	for _, out := range cfg.CustomOutbounds {
 		if out.Enabled {
+			listen := out.EffectiveListenAddr()
 			if out.HasSocksProxy() {
-				addPort(out.InternalProxyPort, fmt.Sprintf("Relay Port (%s)", out.Alias))
+				addPortBinding(out.InternalProxyPort, listen, false, fmt.Sprintf("Relay Port (%s)", out.Alias), "tcp")
 			}
 			if out.HasHttpProxy() {
-				addPort(out.InternalHttpPort, fmt.Sprintf("Relay HTTP Port (%s)", out.Alias))
+				addPortBinding(out.InternalHttpPort, listen, false, fmt.Sprintf("Relay HTTP Port (%s)", out.Alias), "tcp")
 			}
 		}
 	}
@@ -120,16 +154,29 @@ func CheckPortConflicts(ctx context.Context, cfg *config.UserConfig) []CheckResu
 
 	for _, b := range bindings {
 		itemStart := time.Now()
+		bindingName := formatBindingName(b)
 		if b.Protocol == "udp" {
-			conn, err := net.ListenPacket("udp", fmt.Sprintf(":%d", b.Port))
+			netProto, listenAddr := buildCheckListenTarget("udp", b.Listen, b.Port)
+			conn, err := net.ListenPacket(netProto, listenAddr)
 			if err == nil {
 				conn.Close()
 				results = append(results, CheckResult{
 					Category:   "Port Bindings",
-					Name:       fmt.Sprintf("%s (%d)", b.Description, b.Port),
+					Name:       bindingName,
 					Status:     StatusPass,
 					Detail:     "Port is available",
 					DurationMs: time.Since(itemStart).Milliseconds(),
+				})
+				continue
+			}
+			if errors.Is(err, syscall.EADDRNOTAVAIL) {
+				results = append(results, CheckResult{
+					Category:    "Port Bindings",
+					Name:        bindingName,
+					Status:      StatusFail,
+					Detail:      fmt.Sprintf("Listen address %s is not assigned to any local interface", b.Listen),
+					Remediation: fmt.Sprintf("Verify interface IP %s or update the listen address", b.Listen),
+					DurationMs:  time.Since(itemStart).Milliseconds(),
 				})
 				continue
 			}
@@ -139,7 +186,7 @@ func CheckPortConflicts(ctx context.Context, cfg *config.UserConfig) []CheckResu
 			if isOurProcess {
 				results = append(results, CheckResult{
 					Category:   "Port Bindings",
-					Name:       fmt.Sprintf("%s (%d)", b.Description, b.Port),
+					Name:       bindingName,
 					Status:     StatusPass,
 					Detail:     fmt.Sprintf("Active (owned by %s, PID: %d)", owner, pid),
 					DurationMs: time.Since(itemStart).Milliseconds(),
@@ -147,7 +194,7 @@ func CheckPortConflicts(ctx context.Context, cfg *config.UserConfig) []CheckResu
 			} else if pid > 0 {
 				results = append(results, CheckResult{
 					Category:    "Port Bindings",
-					Name:        fmt.Sprintf("%s (%d)", b.Description, b.Port),
+					Name:        bindingName,
 					Status:      StatusFail,
 					Detail:      fmt.Sprintf("Port occupied by external process: %s (PID: %d)", owner, pid),
 					Remediation: fmt.Sprintf("Stop or reconfigure %s to release port %d", owner, b.Port),
@@ -156,7 +203,7 @@ func CheckPortConflicts(ctx context.Context, cfg *config.UserConfig) []CheckResu
 			} else {
 				results = append(results, CheckResult{
 					Category:    "Port Bindings",
-					Name:        fmt.Sprintf("%s (%d)", b.Description, b.Port),
+					Name:        bindingName,
 					Status:      StatusFail,
 					Detail:      fmt.Sprintf("Port is in use by another process: %v", err),
 					Remediation: fmt.Sprintf("Ensure no conflicting daemon is listening on port %d", b.Port),
@@ -167,16 +214,28 @@ func CheckPortConflicts(ctx context.Context, cfg *config.UserConfig) []CheckResu
 		}
 
 		// Test listening on TCP
-		ln, err := net.Listen("tcp", fmt.Sprintf(":%d", b.Port))
+		netProto, listenAddr := buildCheckListenTarget("tcp", b.Listen, b.Port)
+		ln, err := net.Listen(netProto, listenAddr)
 		if err == nil {
 			// Port is free
 			ln.Close()
 			results = append(results, CheckResult{
 				Category:   "Port Bindings",
-				Name:       fmt.Sprintf("%s (%d)", b.Description, b.Port),
+				Name:       bindingName,
 				Status:     StatusPass,
 				Detail:     "Port is available",
 				DurationMs: time.Since(itemStart).Milliseconds(),
+			})
+			continue
+		}
+		if errors.Is(err, syscall.EADDRNOTAVAIL) {
+			results = append(results, CheckResult{
+				Category:    "Port Bindings",
+				Name:        bindingName,
+				Status:      StatusFail,
+				Detail:      fmt.Sprintf("Listen address %s is not assigned to any local interface", b.Listen),
+				Remediation: fmt.Sprintf("Verify interface IP %s or update the listen address", b.Listen),
+				DurationMs:  time.Since(itemStart).Milliseconds(),
 			})
 			continue
 		}
@@ -186,7 +245,7 @@ func CheckPortConflicts(ctx context.Context, cfg *config.UserConfig) []CheckResu
 		if isOurProcess {
 			results = append(results, CheckResult{
 				Category:   "Port Bindings",
-				Name:       fmt.Sprintf("%s (%d)", b.Description, b.Port),
+				Name:       bindingName,
 				Status:     StatusPass,
 				Detail:     fmt.Sprintf("Active (owned by %s, PID: %d)", owner, pid),
 				DurationMs: time.Since(itemStart).Milliseconds(),
@@ -194,7 +253,7 @@ func CheckPortConflicts(ctx context.Context, cfg *config.UserConfig) []CheckResu
 		} else if pid > 0 {
 			results = append(results, CheckResult{
 				Category:    "Port Bindings",
-				Name:        fmt.Sprintf("%s (%d)", b.Description, b.Port),
+				Name:        bindingName,
 				Status:      StatusFail,
 				Detail:      fmt.Sprintf("Port occupied by external process: %s (PID: %d)", owner, pid),
 				Remediation: fmt.Sprintf("Stop or reconfigure %s to release port %d", owner, b.Port),
@@ -203,7 +262,7 @@ func CheckPortConflicts(ctx context.Context, cfg *config.UserConfig) []CheckResu
 		} else {
 			results = append(results, CheckResult{
 				Category:    "Port Bindings",
-				Name:        fmt.Sprintf("%s (%d)", b.Description, b.Port),
+				Name:        bindingName,
 				Status:      StatusFail,
 				Detail:      fmt.Sprintf("Port is in use by another process: %v", err),
 				Remediation: fmt.Sprintf("Ensure no conflicting daemon is listening on port %d", b.Port),

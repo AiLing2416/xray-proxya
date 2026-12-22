@@ -462,29 +462,50 @@ var runCmd = &cobra.Command{
 	},
 }
 
-// auditConfigPorts checks that the API inbound port and enabled preset ports are free.
-// For hysteria2 (UDP), it verifies using utils.IsUDPPortFree and reallocates with xray.GetFreeUDPPort().
+// auditConfigPorts checks that the API inbound port and enabled preset ports are free
+// on their effective listen address(es).
+// For hysteria2 (UDP), it verifies using utils.IsUDPPortFreeOn and reallocates with xray.GetFreeUDPPort().
 // For shadowsocks (TCP+UDP), it verifies both TCP and UDP availability and reallocates with a dual-stack free port.
-// For other presets and API (TCP), it verifies using utils.IsPortFree and reallocates with xray.GetFreePort().
-// It also tracks claimed ports across presets to prevent intra-configuration collisions.
+// For other presets and API (TCP), it verifies using utils.IsPortFreeOn and reallocates with xray.GetFreePort().
+// It also tracks claimed (listen, proto, port) tuples across presets to prevent intra-configuration collisions
+// while permitting non-overlapping listen addresses to share the same port.
 func auditConfigPorts(cfg *config.UserConfig, runAudit bool) (bool, error) {
 	if cfg == nil {
 		return false, nil
 	}
+	type claimedPort struct {
+		listen string
+		proto  string
+		port   int
+	}
 	changed := false
-	claimed := make(map[string]bool)
+	var claimed []claimedPort
 
-	auditPort := func(label string, current *int, needTCP, needUDP bool) error {
+	hasOverlap := func(proto, listen string, port int) bool {
+		for _, c := range claimed {
+			if c.proto == proto && c.port == port && utils.ListenAddressesOverlap(c.listen, listen) {
+				return true
+			}
+		}
+		return false
+	}
+
+	auditPort := func(label string, listenAddrs []string, current *int, needTCP, needUDP bool) error {
 		if *current <= 0 || (!needTCP && !needUDP) {
 			return nil
 		}
+		if len(listenAddrs) == 0 {
+			listenAddrs = []string{"::"}
+		}
 
 		isAvailable := func(p int) bool {
-			if needTCP && (claimed[fmt.Sprintf("tcp:%d", p)] || !utils.IsPortFree(p)) {
-				return false
-			}
-			if needUDP && (claimed[fmt.Sprintf("udp:%d", p)] || !utils.IsUDPPortFree(p)) {
-				return false
+			for _, addr := range listenAddrs {
+				if needTCP && (hasOverlap("tcp", addr, p) || !utils.IsPortFreeOn(addr, p)) {
+					return false
+				}
+				if needUDP && (hasOverlap("udp", addr, p) || !utils.IsUDPPortFreeOn(addr, p)) {
+					return false
+				}
 			}
 			return true
 		}
@@ -506,23 +527,25 @@ func auditConfigPorts(cfg *config.UserConfig, runAudit bool) (bool, error) {
 						break
 					}
 				}
-				fmt.Printf("▲ Warning: %s Port %d occupied, switched to %d\n", label, *current, newP)
+				fmt.Printf("▲ Warning: %s Port %d (%s) occupied, switched to %d\n", label, *current, strings.Join(listenAddrs, ","), newP)
 				*current = newP
 				changed = true
 			} else {
-				return fmt.Errorf("%s port %d is occupied; use --audit to allow dynamic port selection", label, *current)
+				return fmt.Errorf("%s port %d (%s) is occupied; use --audit to allow dynamic port selection", label, *current, strings.Join(listenAddrs, ","))
 			}
 		}
-		if needTCP {
-			claimed[fmt.Sprintf("tcp:%d", *current)] = true
-		}
-		if needUDP {
-			claimed[fmt.Sprintf("udp:%d", *current)] = true
+		for _, addr := range listenAddrs {
+			if needTCP {
+				claimed = append(claimed, claimedPort{listen: addr, proto: "tcp", port: *current})
+			}
+			if needUDP {
+				claimed = append(claimed, claimedPort{listen: addr, proto: "udp", port: *current})
+			}
 		}
 		return nil
 	}
 
-	if err := auditPort("API", &cfg.APIInbound, true, false); err != nil {
+	if err := auditPort("API", []string{"127.0.0.1"}, &cfg.APIInbound, true, false); err != nil {
 		return false, err
 	}
 	for i := range cfg.Presets {
@@ -534,7 +557,7 @@ func auditConfigPorts(cfg *config.UserConfig, runAudit bool) (bool, error) {
 			case config.ModeShadowsocks:
 				needTCP, needUDP = true, true
 			}
-			if err := auditPort(string(cfg.Presets[i].Mode), &cfg.Presets[i].Port, needTCP, needUDP); err != nil {
+			if err := auditPort(string(cfg.Presets[i].Mode), cfg.Presets[i].EffectiveListenAddrs(), &cfg.Presets[i].Port, needTCP, needUDP); err != nil {
 				return false, err
 			}
 		}

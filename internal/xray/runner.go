@@ -10,13 +10,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 	"xray-proxya/internal/config"
 	"xray-proxya/pkg/utils"
@@ -160,6 +160,29 @@ func StartXrayTempWithOutput(jsonData []byte, stderr io.Writer) (*exec.Cmd, func
 	return cmd, cleanup, nil
 }
 
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+var (
+	runtimeXrayBinaryPathFn  = GetXrayBinaryPath
+	validateRuntimeTimeout   = 3 * time.Second
+	validateRuntimeSettleWin = 300 * time.Millisecond
+)
+
 // ValidateRuntime performs an isolated sandbox runtime test by starting a temporary
 // Xray instance with randomized dynamic ports to ensure the generated config can bind and run.
 func ValidateRuntime(cfg *config.UserConfig) error {
@@ -222,23 +245,91 @@ func ValidateRuntime(cfg *config.UserConfig) error {
 		return fmt.Errorf("generate runtime test json: %w", err)
 	}
 
-	var stderrBuf bytes.Buffer
-	cmd, cleanup, err := StartXrayTempWithOutput(testJSON, &stderrBuf)
+	tmpFile, err := createTempConfigFile(testJSON)
 	if err != nil {
 		return err
 	}
-	defer cleanup()
+	defer os.Remove(tmpFile)
 
-	// Give it a tiny bit of time to start and check if it is still running
-	time.Sleep(100 * time.Millisecond)
-	if err := cmd.Process.Signal(syscall.Signal(0)); err != nil {
-		out := strings.TrimSpace(stderrBuf.String())
-		if out != "" {
-			return fmt.Errorf("temporary xray instance exited prematurely: %s", out)
-		}
-		return fmt.Errorf("temporary xray instance exited prematurely")
+	var outBuf syncBuffer
+	cmd := exec.Command(runtimeXrayBinaryPathFn(), "run", "-c", tmpFile)
+	cmd.Env = append(os.Environ(), "XRAY_LOCATION_ASSET="+GetXrayAssetPath())
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &outBuf
+
+	if err := cmd.Start(); err != nil {
+		return err
 	}
-	return nil
+
+	waitCh := make(chan error, 1)
+	go func() {
+		waitCh <- cmd.Wait()
+	}()
+
+	exited := false
+	defer func() {
+		if !exited {
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+			<-waitCh
+		}
+	}()
+
+	apiAddr := fmt.Sprintf("127.0.0.1:%d", apiPort)
+	deadline := time.Now().Add(validateRuntimeTimeout)
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+
+	var apiReadyAt time.Time
+	for {
+		select {
+		case waitErr := <-waitCh:
+			exited = true
+			out := strings.TrimSpace(outBuf.String())
+			if out != "" {
+				return fmt.Errorf("temporary xray instance exited prematurely: %s", out)
+			}
+			if waitErr != nil {
+				return fmt.Errorf("temporary xray instance exited prematurely: %w", waitErr)
+			}
+			return fmt.Errorf("temporary xray instance exited prematurely")
+
+		case <-ticker.C:
+			out := outBuf.String()
+			// Xray prints "Xray <ver> ... started" only after all inbounds (TCP/UDP/REALITY) have bound.
+			if strings.Contains(out, "started") {
+				select {
+				case waitErr := <-waitCh:
+					exited = true
+					out = strings.TrimSpace(outBuf.String())
+					if out != "" {
+						return fmt.Errorf("temporary xray instance exited prematurely: %s", out)
+					}
+					return fmt.Errorf("temporary xray instance exited prematurely: %v", waitErr)
+				default:
+					return nil
+				}
+			}
+
+			if apiReadyAt.IsZero() {
+				if conn, dialErr := net.DialTimeout("tcp", apiAddr, 50*time.Millisecond); dialErr == nil {
+					_ = conn.Close()
+					apiReadyAt = time.Now()
+				}
+			} else if time.Since(apiReadyAt) >= validateRuntimeSettleWin {
+				return nil
+			}
+
+			if time.Now().After(deadline) {
+				out = strings.TrimSpace(outBuf.String())
+				if out != "" {
+					return fmt.Errorf("temporary xray instance did not become ready within %s: %s", validateRuntimeTimeout, out)
+				}
+				return fmt.Errorf("temporary xray instance did not become ready within %s", validateRuntimeTimeout)
+			}
+		}
+	}
 }
 
 func ValidateConfig(jsonData []byte) error {

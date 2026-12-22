@@ -64,9 +64,16 @@ func (s *StaticValidationStep) Run(ctx *ApplyContext) error {
 	activeCfg := ctx.ActiveCfg
 
 	// Invariant and online validation for changed/newly-enabled REALITY presets
+	hasDynamicV6 := cfg.HasDynamicV6Endpoint()
 	for _, m := range cfg.Presets {
+		if _, err := config.NormalizePresetListen(m.Listen); err != nil {
+			return fmt.Errorf("preset %s listen configuration invalid: %w", m.Mode, err)
+		}
 		if !m.Enabled {
 			continue
+		}
+		if hasDynamicV6 && !m.CoversAllIPv6() {
+			ctx.AppendLine(ui.Warning(fmt.Sprintf("Preset %s listens on %s (does not include ::); dynamic-v6 rotated IPv6 endpoints will not be reachable on this preset.", m.Mode, m.EffectiveListenDisplay())))
 		}
 		if m.Mode == config.ModeVLESSVision || m.Mode == config.ModeVLESSReality {
 			if m.Skin != "" && (m.Settings.MLDSA65Seed != "" || m.Settings.MLDSA65Verify != "") {

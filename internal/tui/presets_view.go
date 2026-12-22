@@ -32,7 +32,7 @@ func RenderPresetsWindow(active *config.UserConfig, staging *config.UserConfig, 
 			indicator = "[R]"
 		} else if active != nil && i < len(active.Presets) {
 			a := active.Presets[i]
-			if m.Port != a.Port || m.Path != a.Path || m.SNI != a.SNI || m.Skin != a.Skin || m.SkinDomain != a.SkinDomain || m.Enabled != a.Enabled || m.Dest != a.Dest || m.Settings.MLDSA65Seed != a.Settings.MLDSA65Seed || m.Settings.MLDSA65Verify != a.Settings.MLDSA65Verify {
+			if m.Port != a.Port || m.EffectiveListenDisplay() != a.EffectiveListenDisplay() || m.Path != a.Path || m.SNI != a.SNI || m.Skin != a.Skin || m.SkinDomain != a.SkinDomain || m.Enabled != a.Enabled || m.Dest != a.Dest || m.Settings.MLDSA65Seed != a.Settings.MLDSA65Seed || m.Settings.MLDSA65Verify != a.Settings.MLDSA65Verify {
 				isMod = true
 			}
 		} else if active == nil {

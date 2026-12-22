@@ -839,8 +839,12 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 		if !m.Enabled {
 			continue
 		}
+		if _, err := config.NormalizePresetListen(m.Listen); err != nil {
+			return nil, fmt.Errorf("invalid listen configuration for preset %s: %w", m.Mode, err)
+		}
+		listenAddrs := m.EffectiveListenAddrs()
 		mPort := getPort(string(m.Mode), m.Port)
-		in := map[string]interface{}{"tag": string(m.Mode), "port": mPort, "listen": "::", "sniffing": buildSniffingConfig(userCfg)}
+		in := map[string]interface{}{"tag": string(m.Mode), "port": mPort, "listen": listenAddrs[0], "sniffing": buildSniffingConfig(userCfg)}
 
 		dest := m.Dest
 
@@ -1047,7 +1051,16 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 			}
 			in["streamSettings"] = streamSettings
 		}
-		inbounds = append(inbounds, in)
+		if len(listenAddrs) == 1 {
+			inbounds = append(inbounds, in)
+		} else {
+			for _, addr := range listenAddrs {
+				entry := deepCopyMap(in)
+				entry["tag"] = fmt.Sprintf("%s@%s", m.Mode, addr)
+				entry["listen"] = addr
+				inbounds = append(inbounds, entry)
+			}
+		}
 	}
 
 	type gatewayRoute struct {

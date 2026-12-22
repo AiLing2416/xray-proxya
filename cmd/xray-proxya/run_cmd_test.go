@@ -306,3 +306,63 @@ func TestAuditConfigPortsShadowsocksRequiresBothTCPAndUDP(t *testing.T) {
 	}
 }
 
+func TestAuditConfigPortsRespectsDistinctListenAddresses(t *testing.T) {
+	ports, err := utils.GetFreePorts(1)
+	if err != nil {
+		t.Fatalf("failed to allocate free port: %v", err)
+	}
+	sharedPort := ports[0]
+
+	apiPort, err := utils.GetFreePort()
+	if err != nil {
+		t.Fatalf("failed to allocate free API port: %v", err)
+	}
+
+	// Two TCP presets sharing the same port on distinct loopback IPs (127.0.0.1 vs 127.0.0.2) must NOT collide.
+	cfgDistinct := &config.UserConfig{
+		Role:       config.RoleServer,
+		APIInbound: apiPort,
+		Presets: []config.ModeInfo{
+			{Mode: config.ModeVLESSVision, Enabled: true, Port: sharedPort, Listen: "127.0.0.1"},
+			{Mode: config.ModeVMessWS, Enabled: true, Port: sharedPort, Listen: "127.0.0.2"},
+		},
+	}
+	changed, err := auditConfigPorts(cfgDistinct, false)
+	if err != nil {
+		t.Fatalf("expected distinct listen IPs sharing port %d to pass audit, got: %v", sharedPort, err)
+	}
+	if changed {
+		t.Fatalf("expected changed=false for distinct listen IPs")
+	}
+
+	// Occupy 127.0.0.1:sharedPort; a preset listening only on 127.0.0.2:sharedPort must still pass.
+	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", sharedPort))
+	if err != nil {
+		t.Fatalf("failed to bind 127.0.0.1:%d: %v", sharedPort, err)
+	}
+	defer ln.Close()
+
+	cfgOtherIP := &config.UserConfig{
+		Role:       config.RoleServer,
+		APIInbound: apiPort,
+		Presets: []config.ModeInfo{
+			{Mode: config.ModeVMessWS, Enabled: true, Port: sharedPort, Listen: "127.0.0.2"},
+		},
+	}
+	if _, err := auditConfigPorts(cfgOtherIP, false); err != nil {
+		t.Fatalf("expected preset on 127.0.0.2:%d not to be blocked by 127.0.0.1:%d, got: %v", sharedPort, sharedPort, err)
+	}
+
+	// Multi-listen preset including the occupied 127.0.0.1 MUST fail without --audit.
+	cfgMultiOccupied := &config.UserConfig{
+		Role:       config.RoleServer,
+		APIInbound: apiPort,
+		Presets: []config.ModeInfo{
+			{Mode: config.ModeVMessWS, Enabled: true, Port: sharedPort, Listen: "127.0.0.2,127.0.0.1"},
+		},
+	}
+	if _, err := auditConfigPorts(cfgMultiOccupied, false); err == nil {
+		t.Fatalf("expected multi-listen preset including occupied 127.0.0.1:%d to fail audit", sharedPort)
+	}
+}
+

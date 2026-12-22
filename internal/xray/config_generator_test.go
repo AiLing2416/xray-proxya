@@ -2901,3 +2901,173 @@ func TestGenerateXrayJSONMigratesLegacyVLESSDecryptionToUserEncryption(t *testin
 		t.Fatalf("expected both outbound-relay-kem and guest-outbound-guest-kem in generated config, got %v", checked)
 	}
 }
+
+func TestGenerateXrayJSONPresetMultiListen(t *testing.T) {
+	t.Run("multi-listen expands to mode@ip inbounds and keeps single-listen tag unchanged", func(t *testing.T) {
+		cfg := &config.UserConfig{
+			Role:        config.RoleServer,
+			UUID:        "11111111-1111-1111-1111-111111111111",
+			APIInbound:  10085,
+			TestInbound: 10086,
+			Presets: []config.ModeInfo{
+				{
+					Mode:    config.ModeVLESSVision,
+					Enabled: true,
+					Port:    443,
+					Listen:  "127.0.0.1,10.10.0.2,fd00:82::20",
+					SNI:     "www.example.com",
+					Dest:    "www.example.com:443",
+					Settings: config.Settings{
+						PrivateKey: "priv",
+						PublicKey:  "pub",
+						ShortID:    "abcd",
+					},
+				},
+				{
+					Mode:    config.ModeVMessWS,
+					Enabled: true,
+					Port:    8081,
+					Listen:  "127.0.0.1",
+					Path:    "/ws",
+				},
+			},
+		}
+
+		parsed := generateAndDecodeXrayConfig(t, cfg, "")
+		inbounds := parsed["inbounds"].([]interface{})
+		got := map[string]string{}
+		for _, raw := range inbounds {
+			inb := raw.(map[string]interface{})
+			tag, _ := inb["tag"].(string)
+			listen, _ := inb["listen"].(string)
+			got[tag] = listen
+		}
+
+		want := map[string]string{
+			"vless-vision-reality-tcp@127.0.0.1":   "127.0.0.1",
+			"vless-vision-reality-tcp@10.10.0.2":   "10.10.0.2",
+			"vless-vision-reality-tcp@fd00:82::20": "fd00:82::20",
+			"vmess-ws":                             "127.0.0.1",
+		}
+		for tag, wantListen := range want {
+			if got[tag] != wantListen {
+				t.Fatalf("inbound %q listen = %q, want %q (all=%v)", tag, got[tag], wantListen, got)
+			}
+		}
+		if _, exists := got["vless-vision-reality-tcp"]; exists {
+			t.Fatalf("unexpected bare tag vless-vision-reality-tcp when multi-listen is set")
+		}
+	})
+
+	t.Run("two TCP presets share same port on distinct non-overlapping listen IPs", func(t *testing.T) {
+		cfg := &config.UserConfig{
+			Role:        config.RoleServer,
+			UUID:        "11111111-1111-1111-1111-111111111111",
+			APIInbound:  10085,
+			TestInbound: 10086,
+			Presets: []config.ModeInfo{
+				{
+					Mode:    config.ModeVLESSVision,
+					Enabled: true,
+					Port:    443,
+					Listen:  "10.10.0.1",
+					SNI:     "www.example.com",
+					Dest:    "www.example.com:443",
+					Settings: config.Settings{
+						PrivateKey: "priv",
+						PublicKey:  "pub",
+						ShortID:    "abcd",
+					},
+				},
+				{
+					Mode:    config.ModeVMessWS,
+					Enabled: true,
+					Port:    443,
+					Listen:  "10.10.0.2",
+					Path:    "/ws",
+				},
+			},
+		}
+
+		if _, err := GenerateXrayJSON(cfg, nil, ""); err != nil {
+			t.Fatalf("expected two TCP presets on distinct IPs sharing port 443 to succeed, got: %v", err)
+		}
+	})
+
+	t.Run("overlapping listen IPs across presets on same port are rejected", func(t *testing.T) {
+		cfg := &config.UserConfig{
+			Role:        config.RoleServer,
+			UUID:        "11111111-1111-1111-1111-111111111111",
+			APIInbound:  10085,
+			TestInbound: 10086,
+			Presets: []config.ModeInfo{
+				{
+					Mode:    config.ModeVLESSVision,
+					Enabled: true,
+					Port:    443,
+					Listen:  "127.0.0.1,10.10.0.2",
+					SNI:     "www.example.com",
+					Dest:    "www.example.com:443",
+					Settings: config.Settings{
+						PrivateKey: "priv",
+						PublicKey:  "pub",
+						ShortID:    "abcd",
+					},
+				},
+				{
+					Mode:    config.ModeVMessWS,
+					Enabled: true,
+					Port:    443,
+					Listen:  "10.10.0.2",
+					Path:    "/ws",
+				},
+			},
+		}
+
+		if _, err := GenerateXrayJSON(cfg, nil, ""); err == nil {
+			t.Fatalf("expected port conflict when presets overlap on 10.10.0.2:443")
+		}
+	})
+
+	t.Run("hysteria2 multi-listen shares identical generated certificate across expanded inbounds", func(t *testing.T) {
+		cfg := &config.UserConfig{
+			Role:        config.RoleServer,
+			UUID:        "11111111-1111-1111-1111-111111111111",
+			APIInbound:  10085,
+			TestInbound: 10086,
+			Presets: []config.ModeInfo{
+				{
+					Mode:    config.ModeHysteria2,
+					Enabled: true,
+					Port:    8443,
+					Listen:  "127.0.0.1,10.10.0.2",
+					SNI:     "www.bing.com",
+				},
+			},
+		}
+
+		parsed := generateAndDecodeXrayConfig(t, cfg, "")
+		var certs []string
+		for _, raw := range parsed["inbounds"].([]interface{}) {
+			inb := raw.(map[string]interface{})
+			tag, _ := inb["tag"].(string)
+			if !strings.HasPrefix(tag, "hysteria2@") {
+				continue
+			}
+			tlsCfg := inb["streamSettings"].(map[string]interface{})["tlsSettings"].(map[string]interface{})
+			certObj := tlsCfg["certificates"].([]interface{})[0].(map[string]interface{})
+			certLines := certObj["certificate"].([]interface{})
+			var sb strings.Builder
+			for _, line := range certLines {
+				sb.WriteString(line.(string))
+			}
+			certs = append(certs, sb.String())
+		}
+		if len(certs) != 2 {
+			t.Fatalf("expected 2 expanded hysteria2 inbounds, got %d", len(certs))
+		}
+		if certs[0] != certs[1] {
+			t.Fatalf("expected expanded hysteria2 inbounds to share the exact same certificate")
+		}
+	})
+}

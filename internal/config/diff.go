@@ -66,6 +66,9 @@ func DiffUserConfig(active, staging *UserConfig) []string {
 		if act.Port != stg.Port {
 			slotChanges = append(slotChanges, fmt.Sprintf("Port %d -> %d", act.Port, stg.Port))
 		}
+		if act.EffectiveListenDisplay() != stg.EffectiveListenDisplay() {
+			slotChanges = append(slotChanges, fmt.Sprintf("Listen %s -> %s", act.EffectiveListenDisplay(), stg.EffectiveListenDisplay()))
+		}
 		if act.SNI != stg.SNI {
 			slotChanges = append(slotChanges, fmt.Sprintf("SNI %q -> %q", act.SNI, stg.SNI))
 		}

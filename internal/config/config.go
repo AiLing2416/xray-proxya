@@ -2484,11 +2484,16 @@ func CheckProxyPortConflict(cfg *UserConfig, alias, listenIP string, socksPort, 
 	// 2. Check conflicts with enabled presets
 	for _, m := range cfg.Presets {
 		if m.Enabled && m.Port > 0 {
-			if socksPort > 0 && socksPort == m.Port {
-				return fmt.Errorf("SOCKS port %d conflicts with enabled preset %s (port %d)", socksPort, m.Mode, m.Port)
-			}
-			if httpPort > 0 && httpPort == m.Port {
-				return fmt.Errorf("HTTP port %d conflicts with enabled preset %s (port %d)", httpPort, m.Mode, m.Port)
+			for _, pListen := range m.EffectiveListenAddrs() {
+				if !utils.ListenAddressesOverlap(listenIP, pListen) {
+					continue
+				}
+				if socksPort > 0 && socksPort == m.Port {
+					return fmt.Errorf("SOCKS port %d conflicts with enabled preset %s (%s:%d)", socksPort, m.Mode, pListen, m.Port)
+				}
+				if httpPort > 0 && httpPort == m.Port {
+					return fmt.Errorf("HTTP port %d conflicts with enabled preset %s (%s:%d)", httpPort, m.Mode, pListen, m.Port)
+				}
 			}
 		}
 	}
@@ -2599,6 +2604,7 @@ type ModeInfo struct {
 	Mode         PresetMode `json:"mode"`
 	Enabled      bool       `json:"enabled"`
 	Port         int        `json:"port"`
+	Listen       string     `json:"listen,omitempty"`
 	SNI          string     `json:"sni,omitempty"`
 	Dest         string     `json:"dest,omitempty"`
 	Path         string     `json:"path,omitempty"`
@@ -2608,6 +2614,120 @@ type ModeInfo struct {
 	Skin         string     `json:"skin,omitempty"`
 	SkinDomain   string     `json:"skin_domain,omitempty"`
 	RegenFlag    bool       `json:"regen_flag,omitempty"`
+}
+
+// NormalizePresetListen parses, validates, and normalizes a preset listen specification.
+// Accepts empty/"default"/"reset"/"-" (cleared to default "::"), a single IP/localhost,
+// or a comma-separated list of non-overlapping IPv4/IPv6 addresses.
+// A single "::" normalizes to "" (implicit default).
+func NormalizePresetListen(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.EqualFold(trimmed, "default") || strings.EqualFold(trimmed, "reset") || trimmed == "-" {
+		return "", nil
+	}
+
+	parts := strings.Split(trimmed, ",")
+	addrs := make([]string, 0, len(parts))
+	seen := make(map[string]bool, len(parts))
+
+	for _, part := range parts {
+		token := strings.TrimSpace(part)
+		if token == "" {
+			return "", fmt.Errorf("invalid listen address list %q: contains empty entry", raw)
+		}
+		if strings.EqualFold(token, "default") || strings.EqualFold(token, "reset") || token == "-" {
+			return "", fmt.Errorf("invalid listen address list %q: cannot combine %q with other addresses", raw, token)
+		}
+		if strings.EqualFold(token, "localhost") {
+			token = "127.0.0.1"
+		}
+		if strings.HasPrefix(token, "[") && strings.HasSuffix(token, "]") {
+			token = token[1 : len(token)-1]
+		}
+		ip := net.ParseIP(token)
+		if ip == nil {
+			return "", fmt.Errorf("invalid listen address %q: must be a valid IPv4/IPv6 address or localhost", part)
+		}
+		norm := ip.String()
+		if seen[norm] {
+			continue
+		}
+		for _, existing := range addrs {
+			if utils.ListenAddressesOverlap(existing, norm) {
+				return "", fmt.Errorf("overlapping listen addresses %q and %q cannot bind the same port together", existing, norm)
+			}
+		}
+		seen[norm] = true
+		addrs = append(addrs, norm)
+	}
+
+	if len(addrs) == 0 || (len(addrs) == 1 && addrs[0] == "::") {
+		return "", nil
+	}
+	return strings.Join(addrs, ","), nil
+}
+
+// EffectiveListenAddrs returns the resolved list of bind IP addresses for a preset.
+// An unset Listen defaults to ["::"].
+func (m ModeInfo) EffectiveListenAddrs() []string {
+	trimmed := strings.TrimSpace(m.Listen)
+	if trimmed == "" {
+		return []string{"::"}
+	}
+	parts := strings.Split(trimmed, ",")
+	addrs := make([]string, 0, len(parts))
+	seen := make(map[string]bool, len(parts))
+	for _, part := range parts {
+		token := strings.TrimSpace(part)
+		if token == "" {
+			continue
+		}
+		if strings.EqualFold(token, "localhost") {
+			token = "127.0.0.1"
+		}
+		if strings.HasPrefix(token, "[") && strings.HasSuffix(token, "]") {
+			token = token[1 : len(token)-1]
+		}
+		if ip := net.ParseIP(token); ip != nil {
+			token = ip.String()
+		}
+		if !seen[token] {
+			seen[token] = true
+			addrs = append(addrs, token)
+		}
+	}
+	if len(addrs) == 0 {
+		return []string{"::"}
+	}
+	return addrs
+}
+
+// EffectiveListenDisplay returns the concise display form of the preset's listen address(es).
+func (m ModeInfo) EffectiveListenDisplay() string {
+	return strings.Join(m.EffectiveListenAddrs(), ",")
+}
+
+// CoversAllIPv6 reports whether the preset's listen binding includes the wildcard IPv6 address ("::").
+func (m ModeInfo) CoversAllIPv6() bool {
+	for _, addr := range m.EffectiveListenAddrs() {
+		if addr == "::" {
+			return true
+		}
+	}
+	return false
+}
+
+// HasDynamicV6Endpoint reports whether the configuration defines any dynamic-v6 endpoint.
+func (cfg *UserConfig) HasDynamicV6Endpoint() bool {
+	if cfg == nil {
+		return false
+	}
+	for _, ep := range cfg.Endpoints {
+		if ep.Type == EndpointTypeDynamicV6 {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *ModeInfo) UnmarshalJSON(data []byte) error {
