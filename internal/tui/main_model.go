@@ -241,6 +241,12 @@ type Model struct {
 	presetConfigIdx       int
 	presetProps           []ServiceProperty
 	presetPropIndex       int
+	presetChoiceOptions   []string
+	presetChoiceIdx       int
+	presetSkinPending     string // non-empty during Step 2 (Skin Domain input) of Skin flow
+	presetProbing         bool
+	presetProbeSeq        int
+	presetProbeLabel      string
 	presetValidationError string
 
 	// Gateway runtime flags
@@ -567,6 +573,30 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case publicIPMsg:
 		if msg.ip != "" {
 			m.cachedIP = msg.ip
+		}
+		return m, nil
+
+	case presetProbeResultMsg:
+		if !m.presetProbing || msg.seq != m.presetProbeSeq {
+			return m, nil
+		}
+		m.presetProbing = false
+		m.presetProbeLabel = ""
+		notice, err := applyPresetProbeResult(m.staging, msg)
+		if err != nil {
+			m.presetValidationError = err.Error()
+			return m, nil
+		}
+		if m.staging != nil {
+			_ = m.staging.SaveEx(true)
+		}
+		m.presetPropEdit = false
+		m.presetSkinPending = ""
+		m.presetValidationError = ""
+		m.textInput.Blur()
+		m.presetProps = loadPresetProperties(m.staging, m.presetConfigIdx)
+		if notice != "" {
+			return m, m.setNotice(notice)
 		}
 		return m, nil
 
@@ -1037,6 +1067,23 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 		// -------------------------------------------------------------
+		// 2g0. PRESET ASYNC PROBE IN-FLIGHT GUARD
+		// -------------------------------------------------------------
+		if m.presetProbing {
+			if s == "ctrl+c" {
+				return m, tea.Quit
+			}
+			if s == "esc" {
+				m.presetProbing = false
+				m.presetProbeSeq++
+				m.presetProbeLabel = ""
+				m.presetValidationError = ""
+				return m, m.setNotice("validation cancelled")
+			}
+			return m, nil
+		}
+
+		// -------------------------------------------------------------
 		// 2g. PRESET PROPERTY EDIT MODE (Level 2)
 		// -------------------------------------------------------------
 		if m.presetPropEdit {
@@ -1045,6 +1092,96 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			if m.presetPropIndex >= 0 && m.presetPropIndex < len(m.presetProps) {
 				prop := m.presetProps[m.presetPropIndex]
+
+				// Two-step Skin flow: Step 1 chooses template; Step 2 inputs Skin Domain.
+				// Pressing Esc in either step cancels the entire Skin change.
+				if prop.Key == "Skin" && m.presetSkinPending == "" {
+					switch s {
+					case "esc":
+						m.presetPropEdit = false
+						m.presetSkinPending = ""
+						m.presetValidationError = ""
+						return m, nil
+					case "up", "k":
+						if m.presetChoiceIdx > 0 {
+							m.presetChoiceIdx--
+							m.presetValidationError = ""
+						}
+						return m, nil
+					case "down", "j":
+						if m.presetChoiceIdx < len(m.presetChoiceOptions)-1 {
+							m.presetChoiceIdx++
+							m.presetValidationError = ""
+						}
+						return m, nil
+					case "enter":
+						if m.presetChoiceIdx < 0 || m.presetChoiceIdx >= len(m.presetChoiceOptions) {
+							return m, nil
+						}
+						chosen := m.presetChoiceOptions[m.presetChoiceIdx]
+						if chosen == "OFF" {
+							if err := applyPresetSkinOff(m.staging, m.presetConfigIdx); err != nil {
+								m.presetValidationError = err.Error()
+								return m, nil
+							}
+							if m.staging != nil {
+								_ = m.staging.SaveEx(true)
+							}
+							m.presetPropEdit = false
+							m.presetSkinPending = ""
+							m.presetValidationError = ""
+							m.presetProps = loadPresetProperties(m.staging, m.presetConfigIdx)
+							return m, m.setNotice("Skin → OFF")
+						}
+						if err := validatePresetSkinChoice(m.staging, m.presetConfigIdx, chosen); err != nil {
+							m.presetValidationError = err.Error()
+							return m, nil
+						}
+						m.presetSkinPending = chosen
+						m.presetValidationError = ""
+						m.textInput.SetValue(defaultPresetSkinDomain(m.staging.Presets[m.presetConfigIdx]))
+						m.textInput.Focus()
+						return m, nil
+					}
+					return m, nil
+				}
+
+				if prop.Key == "Skin" && m.presetSkinPending != "" {
+					switch s {
+					case "esc":
+						// Cancel the entire two-step Skin edit without mutating staging.
+						m.presetPropEdit = false
+						m.presetSkinPending = ""
+						m.presetValidationError = ""
+						m.textInput.Blur()
+						return m, nil
+					case "enter":
+						domain := m.textInput.Value()
+						skin := m.presetSkinPending
+						if err := validateAndApplyPresetSkin(m.staging, m.presetConfigIdx, skin, domain); err != nil {
+							m.presetValidationError = err.Error()
+							return m, nil
+						}
+						if m.staging != nil {
+							_ = m.staging.SaveEx(true)
+						}
+						appliedDomain := m.staging.Presets[m.presetConfigIdx].SkinDomain
+						m.presetPropEdit = false
+						m.presetSkinPending = ""
+						m.presetValidationError = ""
+						m.textInput.Blur()
+						m.presetProps = loadPresetProperties(m.staging, m.presetConfigIdx)
+						return m, m.setNotice(fmt.Sprintf("Skin → %s (%s)", skin, appliedDomain))
+					default:
+						if m.presetValidationError != "" {
+							m.presetValidationError = ""
+						}
+						var cmd tea.Cmd
+						m.textInput, cmd = m.textInput.Update(msg)
+						return m, cmd
+					}
+				}
+
 				switch s {
 				case "esc":
 					m.presetPropEdit = false
@@ -1053,29 +1190,63 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					return m, nil
 				case "enter":
 					val := m.textInput.Value()
-					var notice string
-					var err error
 					switch prop.Key {
 					case "Port":
-						err = validateAndApplyPresetPort(m.staging, m.presetConfigIdx, val)
-					case "Listen":
-						notice, err = validateAndApplyPresetListen(m.staging, m.presetConfigIdx, val)
-					}
-					if err != nil {
-						m.presetValidationError = err.Error()
+						if err := validateAndApplyPresetPort(m.staging, m.presetConfigIdx, val); err != nil {
+							m.presetValidationError = err.Error()
+							return m, nil
+						}
+						if m.staging != nil {
+							_ = m.staging.SaveEx(true)
+						}
+						m.presetPropEdit = false
+						m.presetValidationError = ""
+						m.textInput.Blur()
+						m.presetProps = loadPresetProperties(m.staging, m.presetConfigIdx)
 						return m, nil
+
+					case "Listen":
+						notice, err := validateAndApplyPresetListen(m.staging, m.presetConfigIdx, val)
+						if err != nil {
+							m.presetValidationError = err.Error()
+							return m, nil
+						}
+						if m.staging != nil {
+							_ = m.staging.SaveEx(true)
+						}
+						m.presetPropEdit = false
+						m.presetValidationError = ""
+						m.textInput.Blur()
+						m.presetProps = loadPresetProperties(m.staging, m.presetConfigIdx)
+						if notice != "" {
+							return m, m.setNotice(notice)
+						}
+						return m, nil
+
+					case "SNI":
+						m.presetProbeSeq++
+						label, cmd, err := startPresetSNIProbe(m.staging, m.presetConfigIdx, m.presetProbeSeq, val)
+						if err != nil {
+							m.presetValidationError = err.Error()
+							return m, nil
+						}
+						m.presetProbing = true
+						m.presetProbeLabel = label
+						m.presetValidationError = ""
+						return m, cmd
+
+					case "Dest":
+						m.presetProbeSeq++
+						label, cmd, err := startPresetDestProbe(m.staging, m.presetConfigIdx, m.presetProbeSeq, val)
+						if err != nil {
+							m.presetValidationError = err.Error()
+							return m, nil
+						}
+						m.presetProbing = true
+						m.presetProbeLabel = label
+						m.presetValidationError = ""
+						return m, cmd
 					}
-					if m.staging != nil {
-						_ = m.staging.SaveEx(true)
-					}
-					m.presetPropEdit = false
-					m.presetValidationError = ""
-					m.textInput.Blur()
-					m.presetProps = loadPresetProperties(m.staging, m.presetConfigIdx)
-					if notice != "" {
-						return m, m.setNotice(notice)
-					}
-					return m, nil
 				default:
 					if m.presetValidationError != "" {
 						m.presetValidationError = ""
@@ -1099,6 +1270,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			switch s {
 			case "esc":
 				m.presetPropMode = false
+				m.presetSkinPending = ""
 				m.presetValidationError = ""
 				return m, nil
 			case "up", "k":
@@ -1127,14 +1299,68 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.presetValidationError = ""
 				}
 				return m, nil
+			case " ":
+				if m.presetPropIndex >= 0 && m.presetPropIndex < len(m.presetProps) {
+					prop := m.presetProps[m.presetPropIndex]
+					if prop.Key == "MLDSA65" {
+						return m.togglePresetMLDSA65()
+					}
+				}
+				return m, nil
 			case "enter":
 				if m.presetPropIndex >= 0 && m.presetPropIndex < len(m.presetProps) {
 					prop := m.presetProps[m.presetPropIndex]
-					m.presetPropEdit = true
 					m.presetValidationError = ""
-					m.textInput.SetValue(prop.Value)
-					m.textInput.Focus()
-					return m, nil
+					switch prop.Type {
+					case PropBool:
+						if prop.Key == "MLDSA65" {
+							return m.togglePresetMLDSA65()
+						}
+					case PropChoice:
+						if prop.Key == "Skin" {
+							m.presetPropEdit = true
+							m.presetSkinPending = ""
+							m.presetChoiceOptions = prop.Choices
+							m.presetChoiceIdx = 0
+							curSkin := ""
+							if m.staging != nil && m.presetConfigIdx >= 0 && m.presetConfigIdx < len(m.staging.Presets) {
+								curSkin = m.staging.Presets[m.presetConfigIdx].Skin
+							}
+							if curSkin != "" {
+								for i, c := range m.presetChoiceOptions {
+									if c == curSkin {
+										m.presetChoiceIdx = i
+										break
+									}
+								}
+							}
+							return m, nil
+						}
+					case PropInput:
+						if prop.Key == "SNI" && m.staging != nil && m.presetConfigIdx < len(m.staging.Presets) && m.staging.Presets[m.presetConfigIdx].Skin != "" {
+							m.presetValidationError = "disable Skin before changing SNI"
+							return m, nil
+						}
+						if prop.Key == "Dest" && m.staging != nil && m.presetConfigIdx < len(m.staging.Presets) {
+							p := m.staging.Presets[m.presetConfigIdx]
+							if p.Skin != "" {
+								m.presetValidationError = "disable Skin before changing Dest"
+								return m, nil
+							}
+							if p.SNI == "" {
+								m.presetValidationError = "set SNI before configuring Dest"
+								return m, nil
+							}
+						}
+						m.presetPropEdit = true
+						initialVal := prop.Value
+						if initialVal == "-" {
+							initialVal = ""
+						}
+						m.textInput.SetValue(initialVal)
+						m.textInput.Focus()
+						return m, nil
+					}
 				}
 				return m, nil
 			case "+", "=":
@@ -2218,6 +2444,9 @@ func (m *Model) nextTab() {
 			m.serviceValidationError = ""
 			m.presetPropMode = false
 			m.presetPropEdit = false
+			m.presetSkinPending = ""
+			m.presetProbing = false
+			m.presetProbeLabel = ""
 			m.presetValidationError = ""
 			m.exitGatewayRules()
 			m.overrideMsg = ""
@@ -2242,6 +2471,9 @@ func (m *Model) prevTab() {
 			m.serviceValidationError = ""
 			m.presetPropMode = false
 			m.presetPropEdit = false
+			m.presetSkinPending = ""
+			m.presetProbing = false
+			m.presetProbeLabel = ""
 			m.presetValidationError = ""
 			m.exitGatewayRules()
 			m.overrideMsg = ""
@@ -3087,14 +3319,23 @@ func (m Model) renderDetailPane(detailContent string, height int) string {
 	} else if m.servicePropMode {
 		title = " Select " + m.serviceConfigItem.DisplayName + " "
 		isPromptTitle = true
+	} else if m.presetProbing {
+		title = " " + m.presetProbeLabel + " "
+		isPromptTitle = true
 	} else if m.presetPropEdit {
 		if m.presetPropIndex >= 0 && m.presetPropIndex < len(m.presetProps) {
 			prop := m.presetProps[m.presetPropIndex]
+			editLabel := prop.Label
+			if prop.Key == "Skin" && m.presetSkinPending != "" {
+				editLabel = fmt.Sprintf("Skin Domain (%s)", m.presetSkinPending)
+			} else if prop.Key == "Skin" {
+				editLabel = "Skin Template"
+			}
 			if m.presetValidationError != "" {
-				title = " [" + m.presetValidationError + "] Setting " + prop.Label + " "
+				title = " [" + m.presetValidationError + "] Setting " + editLabel + " "
 				isErrorTitle = true
 			} else {
-				title = " Setting " + prop.Label + " "
+				title = " Setting " + editLabel + " "
 				isPromptTitle = true
 			}
 		}
@@ -3171,7 +3412,7 @@ func (m Model) renderDetailPane(detailContent string, height int) string {
 	}
 
 	var rightBadges []string
-	showShortcuts := !m.servicePropEdit && !m.servicePropMode && !m.presetPropEdit && !m.presetPropMode && !m.relayPropEdit && !m.relayPropMode && !m.relayMenuMode && m.inputMode == inputNone && !m.infoSelectMode && !m.gwRuleMode
+	showShortcuts := !m.servicePropEdit && !m.servicePropMode && !m.presetProbing && !m.presetPropEdit && !m.presetPropMode && !m.relayPropEdit && !m.relayPropMode && !m.relayMenuMode && m.inputMode == inputNone && !m.infoSelectMode && !m.gwRuleMode
 	if showShortcuts {
 		hasStaged := config.StagingExists() ||
 			(m.currentTab == tabService && hasAnyServiceStagedChanges(m.active, m.staging, m.managedServices)) ||
@@ -3241,8 +3482,19 @@ func (m Model) renderDetailPane(detailContent string, height int) string {
 		}
 	} else if m.gwRuleMode {
 		rawLines = append(rawLines, m.renderGatewayRuleLines(lineWidth, maxBodyLines)...)
+	} else if m.presetProbing {
+		rawLines = append(rawLines, wrapVisual("  "+m.presetProbeLabel, lineWidth)...)
 	} else if m.presetPropEdit {
-		rawLines = append(rawLines, "  "+m.textInput.View())
+		if m.presetPropIndex >= 0 && m.presetPropIndex < len(m.presetProps) {
+			prop := m.presetProps[m.presetPropIndex]
+			if prop.Key == "Skin" && m.presetSkinPending == "" {
+				if maxBodyLines > 0 {
+					rawLines = append(rawLines, RenderVerticalChoiceListWidth(m.presetChoiceOptions, m.presetChoiceIdx, maxBodyLines, lineWidth)...)
+				}
+			} else {
+				rawLines = append(rawLines, "  "+m.textInput.View())
+			}
+		}
 	} else if m.presetPropMode {
 		if maxBodyLines > 0 {
 			rawLines = append(rawLines, RenderServicePropertyListWindow(m.presetProps, m.presetPropIndex, lineWidth, maxBodyLines)...)
@@ -3418,10 +3670,24 @@ func (m Model) renderFooter() string {
 		} else {
 			badges = []string{"[↑/↓] Select", "[Enter] Edit", "[Space] Toggle", "[Esc] Back"}
 		}
+	} else if m.presetProbing {
+		badges = []string{"[Esc] Cancel"}
 	} else if m.presetPropEdit {
-		badges = []string{"[Enter] Confirm", "[Esc] Cancel"}
+		if m.presetPropIndex >= 0 && m.presetPropIndex < len(m.presetProps) && m.presetProps[m.presetPropIndex].Key == "Skin" && m.presetSkinPending == "" {
+			confirmLabel := "[Enter] Next"
+			if m.presetChoiceIdx >= 0 && m.presetChoiceIdx < len(m.presetChoiceOptions) && m.presetChoiceOptions[m.presetChoiceIdx] == "OFF" {
+				confirmLabel = "[Enter] Confirm"
+			}
+			badges = []string{"[↑/↓] Select", confirmLabel, "[Esc] Cancel"}
+		} else {
+			badges = []string{"[Enter] Confirm", "[Esc] Cancel"}
+		}
 	} else if m.presetPropMode {
-		badges = []string{"[↑/↓] Select", "[Enter] Edit", "[Esc] Back"}
+		if presetPropsHaveBool(m.presetProps) {
+			badges = []string{"[↑/↓] Select", "[Enter] Edit", "[Space] Toggle", "[Esc] Back"}
+		} else {
+			badges = []string{"[↑/↓] Select", "[Enter] Edit", "[Esc] Back"}
+		}
 	} else if m.relayPropEdit {
 		if m.relayPropIndex >= 0 && m.relayPropIndex < len(m.relayProps) && m.relayProps[m.relayPropIndex].Key == "Token" {
 			badges = []string{"[Enter] Confirm", "[Alt + G] Generate", "[Esc] Cancel"}
