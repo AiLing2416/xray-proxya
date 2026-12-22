@@ -235,6 +235,14 @@ type Model struct {
 	relayPropEdit        bool
 	relayValidationError string
 
+	// Preset configuration management (two-tier in-bar menu: Properties -> Edit)
+	presetPropMode        bool
+	presetPropEdit        bool
+	presetConfigIdx       int
+	presetProps           []ServiceProperty
+	presetPropIndex       int
+	presetValidationError string
+
 	// Gateway runtime flags
 	gwNftables    bool
 	gwTProxy      bool
@@ -1029,6 +1037,117 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 		// -------------------------------------------------------------
+		// 2g. PRESET PROPERTY EDIT MODE (Level 2)
+		// -------------------------------------------------------------
+		if m.presetPropEdit {
+			if s == "ctrl+c" {
+				return m, tea.Quit
+			}
+			if m.presetPropIndex >= 0 && m.presetPropIndex < len(m.presetProps) {
+				prop := m.presetProps[m.presetPropIndex]
+				switch s {
+				case "esc":
+					m.presetPropEdit = false
+					m.presetValidationError = ""
+					m.textInput.Blur()
+					return m, nil
+				case "enter":
+					val := m.textInput.Value()
+					var notice string
+					var err error
+					switch prop.Key {
+					case "Port":
+						err = validateAndApplyPresetPort(m.staging, m.presetConfigIdx, val)
+					case "Listen":
+						notice, err = validateAndApplyPresetListen(m.staging, m.presetConfigIdx, val)
+					}
+					if err != nil {
+						m.presetValidationError = err.Error()
+						return m, nil
+					}
+					if m.staging != nil {
+						_ = m.staging.SaveEx(true)
+					}
+					m.presetPropEdit = false
+					m.presetValidationError = ""
+					m.textInput.Blur()
+					m.presetProps = loadPresetProperties(m.staging, m.presetConfigIdx)
+					if notice != "" {
+						return m, m.setNotice(notice)
+					}
+					return m, nil
+				default:
+					if m.presetValidationError != "" {
+						m.presetValidationError = ""
+					}
+					var cmd tea.Cmd
+					m.textInput, cmd = m.textInput.Update(msg)
+					return m, cmd
+				}
+			}
+			m.presetPropEdit = false
+			return m, nil
+		}
+
+		// -------------------------------------------------------------
+		// 2h. PRESET PROPERTY LIST MODE (Level 1)
+		// -------------------------------------------------------------
+		if m.presetPropMode {
+			if s == "ctrl+c" {
+				return m, tea.Quit
+			}
+			switch s {
+			case "esc":
+				m.presetPropMode = false
+				m.presetValidationError = ""
+				return m, nil
+			case "up", "k":
+				if m.presetPropIndex > 0 {
+					m.presetPropIndex--
+					m.presetValidationError = ""
+				}
+				return m, nil
+			case "down", "j":
+				if m.presetPropIndex < len(m.presetProps)-1 {
+					m.presetPropIndex++
+					m.presetValidationError = ""
+				}
+				return m, nil
+			case "pgup":
+				if len(m.presetProps) > 0 {
+					step := max(1, m.detailPaneHeightForFooter(m.footerLineCount())-1)
+					m.presetPropIndex = max(0, m.presetPropIndex-step)
+					m.presetValidationError = ""
+				}
+				return m, nil
+			case "pgdown":
+				if len(m.presetProps) > 0 {
+					step := max(1, m.detailPaneHeightForFooter(m.footerLineCount())-1)
+					m.presetPropIndex = min(len(m.presetProps)-1, m.presetPropIndex+step)
+					m.presetValidationError = ""
+				}
+				return m, nil
+			case "enter":
+				if m.presetPropIndex >= 0 && m.presetPropIndex < len(m.presetProps) {
+					prop := m.presetProps[m.presetPropIndex]
+					m.presetPropEdit = true
+					m.presetValidationError = ""
+					m.textInput.SetValue(prop.Value)
+					m.textInput.Focus()
+					return m, nil
+				}
+				return m, nil
+			case "+", "=":
+				m.largeInfo = true
+				return m, nil
+			case "-":
+				m.largeInfo = false
+				return m, nil
+			}
+			return m, nil
+		}
+
+		// -------------------------------------------------------------
 		// 2d. RELAY PROPERTY EDIT MODE (Level 3)
 		// -------------------------------------------------------------
 		if m.relayPropEdit {
@@ -1213,7 +1332,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 
 		case "a", "A":
-			if m.servicePropMode || m.servicePropEdit || m.inputMode != inputNone || m.infoSelectMode || m.gwSearchMode || m.gwRuleMode {
+			if m.servicePropMode || m.servicePropEdit || m.presetPropMode || m.presetPropEdit || m.inputMode != inputNone || m.infoSelectMode || m.gwSearchMode || m.gwRuleMode {
 				return m, nil
 			}
 			if m.currentTab == tabService {
@@ -1230,7 +1349,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, m.performApply()
 
 		case "u", "U":
-			if m.servicePropMode || m.servicePropEdit || m.inputMode != inputNone || m.infoSelectMode || m.gwRuleMode {
+			if m.servicePropMode || m.servicePropEdit || m.presetPropMode || m.presetPropEdit || m.inputMode != inputNone || m.infoSelectMode || m.gwRuleMode {
 				return m, nil
 			}
 			if m.currentTab == tabService {
@@ -1499,6 +1618,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 			case "end":
 				if m.jumpListCursor(presetCount-1, presetCount) {
+					m.overrideMsg = ""
+				}
+				return m, nil
+
+			case "enter":
+				if m.staging != nil && m.cursor >= 0 && m.cursor < len(m.staging.Presets) {
+					m.presetConfigIdx = m.cursor
+					m.presetProps = loadPresetProperties(m.staging, m.cursor)
+					m.presetPropIndex = 0
+					m.presetPropMode = true
+					m.presetPropEdit = false
+					m.presetValidationError = ""
 					m.overrideMsg = ""
 				}
 				return m, nil
@@ -2085,6 +2216,9 @@ func (m *Model) nextTab() {
 			m.servicePropMode = false
 			m.servicePropEdit = false
 			m.serviceValidationError = ""
+			m.presetPropMode = false
+			m.presetPropEdit = false
+			m.presetValidationError = ""
 			m.exitGatewayRules()
 			m.overrideMsg = ""
 			return
@@ -2106,6 +2240,9 @@ func (m *Model) prevTab() {
 			m.servicePropMode = false
 			m.servicePropEdit = false
 			m.serviceValidationError = ""
+			m.presetPropMode = false
+			m.presetPropEdit = false
+			m.presetValidationError = ""
 			m.exitGatewayRules()
 			m.overrideMsg = ""
 			return
@@ -2950,6 +3087,29 @@ func (m Model) renderDetailPane(detailContent string, height int) string {
 	} else if m.servicePropMode {
 		title = " Select " + m.serviceConfigItem.DisplayName + " "
 		isPromptTitle = true
+	} else if m.presetPropEdit {
+		if m.presetPropIndex >= 0 && m.presetPropIndex < len(m.presetProps) {
+			prop := m.presetProps[m.presetPropIndex]
+			if m.presetValidationError != "" {
+				title = " [" + m.presetValidationError + "] Setting " + prop.Label + " "
+				isErrorTitle = true
+			} else {
+				title = " Setting " + prop.Label + " "
+				isPromptTitle = true
+			}
+		}
+	} else if m.presetPropMode {
+		modeName := "Preset"
+		if m.staging != nil && m.presetConfigIdx >= 0 && m.presetConfigIdx < len(m.staging.Presets) {
+			modeName = string(m.staging.Presets[m.presetConfigIdx].Mode)
+		}
+		if m.presetValidationError != "" {
+			title = " [" + m.presetValidationError + "] Preset " + modeName + " "
+			isErrorTitle = true
+		} else {
+			title = " Preset " + modeName + " "
+			isPromptTitle = true
+		}
 	} else if m.relayPropEdit {
 		if m.relayPropIndex >= 0 && m.relayPropIndex < len(m.relayProps) {
 			prop := m.relayProps[m.relayPropIndex]
@@ -3011,7 +3171,7 @@ func (m Model) renderDetailPane(detailContent string, height int) string {
 	}
 
 	var rightBadges []string
-	showShortcuts := !m.servicePropEdit && !m.servicePropMode && !m.relayPropEdit && !m.relayPropMode && !m.relayMenuMode && m.inputMode == inputNone && !m.infoSelectMode && !m.gwRuleMode
+	showShortcuts := !m.servicePropEdit && !m.servicePropMode && !m.presetPropEdit && !m.presetPropMode && !m.relayPropEdit && !m.relayPropMode && !m.relayMenuMode && m.inputMode == inputNone && !m.infoSelectMode && !m.gwRuleMode
 	if showShortcuts {
 		hasStaged := config.StagingExists() ||
 			(m.currentTab == tabService && hasAnyServiceStagedChanges(m.active, m.staging, m.managedServices)) ||
@@ -3081,6 +3241,12 @@ func (m Model) renderDetailPane(detailContent string, height int) string {
 		}
 	} else if m.gwRuleMode {
 		rawLines = append(rawLines, m.renderGatewayRuleLines(lineWidth, maxBodyLines)...)
+	} else if m.presetPropEdit {
+		rawLines = append(rawLines, "  "+m.textInput.View())
+	} else if m.presetPropMode {
+		if maxBodyLines > 0 {
+			rawLines = append(rawLines, RenderServicePropertyListWindow(m.presetProps, m.presetPropIndex, lineWidth, maxBodyLines)...)
+		}
 	} else if m.relayPropEdit {
 		rawLines = append(rawLines, "  "+m.textInput.View())
 	} else if m.relayPropMode {
@@ -3252,6 +3418,10 @@ func (m Model) renderFooter() string {
 		} else {
 			badges = []string{"[↑/↓] Select", "[Enter] Edit", "[Space] Toggle", "[Esc] Back"}
 		}
+	} else if m.presetPropEdit {
+		badges = []string{"[Enter] Confirm", "[Esc] Cancel"}
+	} else if m.presetPropMode {
+		badges = []string{"[↑/↓] Select", "[Enter] Edit", "[Esc] Back"}
 	} else if m.relayPropEdit {
 		if m.relayPropIndex >= 0 && m.relayPropIndex < len(m.relayProps) && m.relayProps[m.relayPropIndex].Key == "Token" {
 			badges = []string{"[Enter] Confirm", "[Alt + G] Generate", "[Esc] Cancel"}
@@ -3287,7 +3457,7 @@ func (m Model) renderFooter() string {
 		case tabService:
 			badges = append(badges, "[Enter] Config", "[Space/S] Toggle", "[R] Restart", "[E] Enable", "[D] Disable", "[L] Logs", "[F] Follow")
 		case tabPresets:
-			badges = append(badges, "[Space] Toggle", "[R] Regen", "[C] Copy")
+			badges = append(badges, "[Enter] Config", "[Space] Toggle", "[R] Regen", "[C] Copy")
 		case tabRelays:
 			badges = append(badges, "[Enter] Config", "[T] Test", "[I] Info", "[S] Speed", "[V] Private", "[P] Pull Subs", "[N] New", "[X] Remove", "[C] Copy", "[PgUp/PgDn] Page")
 		case tabGuests:
