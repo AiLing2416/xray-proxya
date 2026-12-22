@@ -174,7 +174,6 @@ type Model struct {
 	relaySpeedMap   map[string]string
 	relayViewMode   map[string]string
 	relayLoading    string
-	portBuffer      string
 	detailScroll    int
 	cachedIP        string
 	localIP         string
@@ -1470,42 +1469,36 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			switch s {
 			case "up", "k":
 				if m.moveListCursor(-1, presetCount) {
-					m.portBuffer = ""
 					m.overrideMsg = ""
 				}
 				return m, nil
 
 			case "down", "j":
 				if m.moveListCursor(1, presetCount) {
-					m.portBuffer = ""
 					m.overrideMsg = ""
 				}
 				return m, nil
 
 			case "pgup":
 				if m.pageListCursor(-1, presetCount) {
-					m.portBuffer = ""
 					m.overrideMsg = ""
 				}
 				return m, nil
 
 			case "pgdown":
 				if m.pageListCursor(1, presetCount) {
-					m.portBuffer = ""
 					m.overrideMsg = ""
 				}
 				return m, nil
 
 			case "home":
 				if m.jumpListCursor(0, presetCount) {
-					m.portBuffer = ""
 					m.overrideMsg = ""
 				}
 				return m, nil
 
 			case "end":
 				if m.jumpListCursor(presetCount-1, presetCount) {
-					m.portBuffer = ""
 					m.overrideMsg = ""
 				}
 				return m, nil
@@ -1527,38 +1520,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					return m, m.setNotice(fmt.Sprintf("regen flag toggled for %s", m.staging.Presets[m.cursor].Mode))
 				}
 				return m, nil
-
-			case "backspace":
-				if m.staging != nil && m.cursor < len(m.staging.Presets) && len(m.portBuffer) > 0 {
-					m.portBuffer = m.portBuffer[:len(m.portBuffer)-1]
-					var port int
-					if m.portBuffer != "" {
-						fmt.Sscanf(m.portBuffer, "%d", &port)
-					}
-					m.staging.Presets[m.cursor].Port = port
-					m.staging.SaveEx(true)
-					m.overrideMsg = ""
-					return m, m.setNotice(fmt.Sprintf("port => %d", port))
-				}
-				return m, nil
-
-			default:
-				if s >= "0" && s <= "9" && m.staging != nil && m.cursor < len(m.staging.Presets) {
-					if len(m.portBuffer) >= 5 {
-						m.portBuffer = ""
-					}
-					m.portBuffer += s
-					var port int
-					fmt.Sscanf(m.portBuffer, "%d", &port)
-					if port > 65535 {
-						port = 65535
-						m.portBuffer = "65535"
-					}
-					m.staging.Presets[m.cursor].Port = port
-					m.staging.SaveEx(true)
-					m.overrideMsg = ""
-					return m, m.setNotice(fmt.Sprintf("port => %d", port))
-				}
 			}
 
 		// =============================================================
@@ -2898,21 +2859,7 @@ func (m Model) getSelectedDetailContent() string {
 		return ""
 	}
 	if m.currentTab == tabPresets && m.staging != nil && m.cursor >= 0 && m.cursor < len(m.staging.Presets) {
-		p := m.staging.Presets[m.cursor]
-		link := m.getSelectedLink()
-		if p.Skin != "" {
-			var b strings.Builder
-			domain := p.SkinDomain
-			if domain == "" {
-				domain = "-"
-			}
-			b.WriteString(fmt.Sprintf("Camouflage Skin: %s (Domain: %s)\n", p.Skin, domain))
-			if link != "" {
-				b.WriteString(fmt.Sprintf("Link: %s", link))
-			}
-			return strings.TrimSpace(b.String())
-		}
-		return link
+		return BuildPresetReport(m.active, m.staging, m.cursor)
 	}
 	if m.currentTab == tabRelays && m.staging != nil && m.cursor >= 0 && m.cursor < len(m.staging.CustomOutbounds) {
 		co := m.staging.CustomOutbounds[m.cursor]
@@ -3340,7 +3287,7 @@ func (m Model) renderFooter() string {
 		case tabService:
 			badges = append(badges, "[Enter] Config", "[Space/S] Toggle", "[R] Restart", "[E] Enable", "[D] Disable", "[L] Logs", "[F] Follow")
 		case tabPresets:
-			badges = append(badges, "[Space] Toggle", "[0-9] Port", "[R] Regen", "[C] Copy")
+			badges = append(badges, "[Space] Toggle", "[R] Regen", "[C] Copy")
 		case tabRelays:
 			badges = append(badges, "[Enter] Config", "[T] Test", "[I] Info", "[S] Speed", "[V] Private", "[P] Pull Subs", "[N] New", "[X] Remove", "[C] Copy", "[PgUp/PgDn] Page")
 		case tabGuests:
