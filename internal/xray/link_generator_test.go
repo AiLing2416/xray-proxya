@@ -363,3 +363,31 @@ func TestGenerateLinks_RealityMLDSA65Verify(t *testing.T) {
 	}
 }
 
+func TestGenerateLinks_Shadowsocks(t *testing.T) {
+	cfg := &config.UserConfig{
+		UUID: "11111111-2222-3333-4444-555555555555",
+		Presets: []config.ModeInfo{
+			{
+				Mode:    config.ModeShadowsocks,
+				Enabled: true,
+				Port:    8082,
+				Settings: config.Settings{
+					Cipher:   "aes-256-gcm",
+					Password: "test-ss-password",
+				},
+			},
+		},
+	}
+
+	links := GenerateLinks(cfg, "203.0.113.1")
+	if len(links) != 1 {
+		t.Fatalf("expected 1 shadowsocks link, got %d", len(links))
+	}
+	if !strings.HasPrefix(links[0], "ss://") || !strings.HasSuffix(links[0], "@203.0.113.1:8082#SS-8082") {
+		t.Errorf("unexpected shadowsocks link: %q", links[0])
+	}
+	if guestLinks := GenerateGuestLinks(cfg, "203.0.113.1", "guest-uuid", "alice"); len(guestLinks) != 0 {
+		t.Errorf("expected no shadowsocks links for guest, got %v", guestLinks)
+	}
+}
+

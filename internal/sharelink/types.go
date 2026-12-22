@@ -95,7 +95,9 @@ func (n *NodeSpec) TransportSummary() string {
 	transport := n.Transport
 	if transport == "" {
 		switch n.Protocol {
-		case ProtoShadowsocks, ProtoSocks, ProtoHTTP, ProtoFreedom:
+		case ProtoShadowsocks:
+			transport = "tcp/udp"
+		case ProtoSocks, ProtoHTTP, ProtoFreedom:
 			transport = "tcp"
 		case ProtoHysteria2, ProtoWireGuard:
 			transport = "udp"

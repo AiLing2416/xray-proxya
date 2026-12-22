@@ -1779,6 +1779,72 @@ func TestGenerateXrayJSON_Hysteria2AndVisionCoexist(t *testing.T) {
 	}
 }
 
+func TestGenerateXrayJSON_ShadowsocksTCPUDP(t *testing.T) {
+	cfg := &config.UserConfig{
+		Role:       config.RoleServer,
+		UUID:       "11111111-2222-3333-4444-555555555555",
+		APIInbound: 10085,
+		Presets: []config.ModeInfo{
+			{
+				Mode:    config.ModeShadowsocks,
+				Enabled: true,
+				Port:    8082,
+				Settings: config.Settings{
+					Cipher:   "aes-256-gcm",
+					Password: "ss-test-password",
+				},
+			},
+		},
+	}
+
+	parsed := generateAndDecodeXrayConfig(t, cfg, "")
+	var ssInb map[string]interface{}
+	for _, raw := range parsed["inbounds"].([]interface{}) {
+		inb := raw.(map[string]interface{})
+		if inb["tag"] == string(config.ModeShadowsocks) {
+			ssInb = inb
+			break
+		}
+	}
+	if ssInb == nil {
+		t.Fatalf("shadowsocks inbound not found in generated config")
+	}
+	if ssInb["protocol"] != "shadowsocks" {
+		t.Errorf("protocol = %v, want shadowsocks", ssInb["protocol"])
+	}
+	settings := ssInb["settings"].(map[string]interface{})
+	if settings["network"] != "tcp,udp" {
+		t.Errorf("settings.network = %v, want tcp,udp", settings["network"])
+	}
+	if settings["method"] != "aes-256-gcm" || settings["password"] != "ss-test-password" {
+		t.Errorf("unexpected shadowsocks settings: %+v", settings)
+	}
+
+	// Shadowsocks (tcp,udp) must conflict with Hysteria2 (udp) on the same port
+	inboundsUDPConflict := []interface{}{
+		ssInb,
+		map[string]interface{}{"tag": "hysteria2", "protocol": "hysteria", "port": 8082, "listen": "::"},
+	}
+	if err := validateInboundsPortConflicts(inboundsUDPConflict); err == nil {
+		t.Errorf("expected UDP port conflict between shadowsocks(tcp,udp) and hysteria2 on 8082, got nil")
+	}
+
+	// Shadowsocks (tcp only) should NOT conflict with Hysteria2 (udp) on the same port
+	ssTCPOnly := map[string]interface{}{
+		"tag":      "ss-tcp",
+		"protocol": "shadowsocks",
+		"port":     8082,
+		"listen":   "::",
+		"settings": map[string]interface{}{"network": "tcp"},
+	}
+	if err := validateInboundsPortConflicts([]interface{}{
+		ssTCPOnly,
+		map[string]interface{}{"tag": "hysteria2", "protocol": "hysteria", "port": 8082, "listen": "::"},
+	}); err != nil {
+		t.Errorf("expected no conflict between shadowsocks(tcp) and hysteria2(udp), got %v", err)
+	}
+}
+
 func containsInboundPortRule(rules []interface{}, inboundTag string, port string, outboundTag string) bool {
 	for _, rawRule := range rules {
 		rule, ok := rawRule.(map[string]interface{})

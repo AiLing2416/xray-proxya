@@ -464,6 +464,7 @@ var runCmd = &cobra.Command{
 
 // auditConfigPorts checks that the API inbound port and enabled preset ports are free.
 // For hysteria2 (UDP), it verifies using utils.IsUDPPortFree and reallocates with xray.GetFreeUDPPort().
+// For shadowsocks (TCP+UDP), it verifies both TCP and UDP availability and reallocates with a dual-stack free port.
 // For other presets and API (TCP), it verifies using utils.IsPortFree and reallocates with xray.GetFreePort().
 // It also tracks claimed ports across presets to prevent intra-configuration collisions.
 func auditConfigPorts(cfg *config.UserConfig, runAudit bool) (bool, error) {
@@ -473,31 +474,27 @@ func auditConfigPorts(cfg *config.UserConfig, runAudit bool) (bool, error) {
 	changed := false
 	claimed := make(map[string]bool)
 
-	auditPort := func(label string, current *int, isUDP bool) error {
-		if *current <= 0 {
+	auditPort := func(label string, current *int, needTCP, needUDP bool) error {
+		if *current <= 0 || (!needTCP && !needUDP) {
 			return nil
 		}
-		proto := "tcp"
-		if isUDP {
-			proto = "udp"
-		}
-		key := fmt.Sprintf("%s:%d", proto, *current)
 
-		free := false
-		if !claimed[key] {
-			if isUDP {
-				free = utils.IsUDPPortFree(*current)
-			} else {
-				free = utils.IsPortFree(*current)
+		isAvailable := func(p int) bool {
+			if needTCP && (claimed[fmt.Sprintf("tcp:%d", p)] || !utils.IsPortFree(p)) {
+				return false
 			}
+			if needUDP && (claimed[fmt.Sprintf("udp:%d", p)] || !utils.IsUDPPortFree(p)) {
+				return false
+			}
+			return true
 		}
 
-		if !free {
+		if !isAvailable(*current) {
 			if runAudit {
 				var newP int
 				var err error
 				for {
-					if isUDP {
+					if needUDP && !needTCP {
 						newP, err = xray.GetFreeUDPPort()
 					} else {
 						newP, err = xray.GetFreePort()
@@ -505,8 +502,7 @@ func auditConfigPorts(cfg *config.UserConfig, runAudit bool) (bool, error) {
 					if err != nil {
 						return fmt.Errorf("failed to allocate free port for %s: %w", label, err)
 					}
-					newKey := fmt.Sprintf("%s:%d", proto, newP)
-					if !claimed[newKey] {
+					if isAvailable(newP) {
 						break
 					}
 				}
@@ -517,17 +513,28 @@ func auditConfigPorts(cfg *config.UserConfig, runAudit bool) (bool, error) {
 				return fmt.Errorf("%s port %d is occupied; use --audit to allow dynamic port selection", label, *current)
 			}
 		}
-		claimed[fmt.Sprintf("%s:%d", proto, *current)] = true
+		if needTCP {
+			claimed[fmt.Sprintf("tcp:%d", *current)] = true
+		}
+		if needUDP {
+			claimed[fmt.Sprintf("udp:%d", *current)] = true
+		}
 		return nil
 	}
 
-	if err := auditPort("API", &cfg.APIInbound, false); err != nil {
+	if err := auditPort("API", &cfg.APIInbound, true, false); err != nil {
 		return false, err
 	}
 	for i := range cfg.Presets {
 		if cfg.Presets[i].Enabled {
-			isUDP := cfg.Presets[i].Mode == config.ModeHysteria2
-			if err := auditPort(string(cfg.Presets[i].Mode), &cfg.Presets[i].Port, isUDP); err != nil {
+			needTCP, needUDP := true, false
+			switch cfg.Presets[i].Mode {
+			case config.ModeHysteria2:
+				needTCP, needUDP = false, true
+			case config.ModeShadowsocks:
+				needTCP, needUDP = true, true
+			}
+			if err := auditPort(string(cfg.Presets[i].Mode), &cfg.Presets[i].Port, needTCP, needUDP); err != nil {
 				return false, err
 			}
 		}

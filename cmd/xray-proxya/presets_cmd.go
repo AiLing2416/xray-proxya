@@ -260,6 +260,9 @@ func runPresetsSet(cmd *cobra.Command, args []string) error {
 		idx = id - 1
 	} else {
 		target := strings.ToLower(strings.TrimSpace(args[0]))
+		if target == string(config.LegacyModeShadowsocksTCP) {
+			target = string(config.ModeShadowsocks)
+		}
 		for i, p := range cfg.Presets {
 			if strings.ToLower(string(p.Mode)) == target {
 				idx = i

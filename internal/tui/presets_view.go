@@ -62,7 +62,7 @@ func RenderPresetsWindow(active *config.UserConfig, staging *config.UserConfig, 
 		disabled = append(disabled, !m.Enabled)
 	}
 
-	widths := fitTableWidths(headers, rows, []int{3, 10, 4, 3, 17, 8, 4}, width)
+	widths := fitTableWidths(headers, rows, []int{3, 10, 4, 7, 14, 4, 4}, width)
 	headerBlock := renderRow(headers, widths, true)
 	return renderTableBody(headerBlock, rows, widths, disabled, selectedIdx, width, maxHeight, scrollOffset)
 }
@@ -87,7 +87,7 @@ func getSecurityName(m config.ModeInfo) string {
 			return m.Settings.Cipher
 		}
 		return "chacha20-poly1305"
-	case config.ModeShadowsocksTCP:
+	case config.ModeShadowsocks:
 		if m.Settings.Cipher != "" {
 			return m.Settings.Cipher
 		}
@@ -100,8 +100,10 @@ func getSecurityName(m config.ModeInfo) string {
 
 func getNetworkName(m config.PresetMode) string {
 	switch m {
-	case config.ModeVLESSVision, config.ModeShadowsocksTCP:
+	case config.ModeVLESSVision:
 		return "TCP"
+	case config.ModeShadowsocks:
+		return "TCP/UDP"
 	case config.ModeVLESSReality, config.ModeVLESSXHTTP:
 		return "XHTTP"
 	case config.ModeVMessWS:

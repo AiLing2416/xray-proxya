@@ -189,10 +189,10 @@ func generateAllLinks(cfg *config.UserConfig, ip string, userUUID string, suffix
 			data, _ := json.Marshal(vmessObj)
 			link = "vmess://" + base64.StdEncoding.EncodeToString(data)
 
-		case config.ModeShadowsocksTCP:
+		case config.ModeShadowsocks:
 			// Shadowsocks usually doesn't support the same user-UUID routing in this context
 			if !strings.HasPrefix(suffix, "Guest-") && !strings.HasPrefix(suffix, "Relay-") {
-				ps := fmt.Sprintf("SS-TCP-%d%s", mode.Port, psSuffix)
+				ps := fmt.Sprintf("SS-%d%s", mode.Port, psSuffix)
 				auth := base64.StdEncoding.EncodeToString([]byte(fmt.Sprintf("%s:%s", mode.Settings.Cipher, mode.Settings.Password)))
 				link = fmt.Sprintf("ss://%s@%s:%d#%s", auth, formattedIP, mode.Port, url.PathEscape(ps))
 			}

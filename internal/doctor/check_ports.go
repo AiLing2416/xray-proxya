@@ -64,9 +64,13 @@ func CheckPortConflicts(ctx context.Context, cfg *config.UserConfig) []CheckResu
 	}
 	for _, m := range cfg.Presets {
 		if m.Enabled && m.Port > 0 {
-			if m.Mode == config.ModeHysteria2 {
+			switch m.Mode {
+			case config.ModeHysteria2:
 				addPortWithProto(m.Port, fmt.Sprintf("Preset UDP Port (%s)", m.Mode), "udp")
-			} else {
+			case config.ModeShadowsocks:
+				addPortWithProto(m.Port, fmt.Sprintf("Preset TCP Port (%s)", m.Mode), "tcp")
+				addPortWithProto(m.Port, fmt.Sprintf("Preset UDP Port (%s)", m.Mode), "udp")
+			default:
 				addPort(m.Port, fmt.Sprintf("Preset Port (%s)", m.Mode))
 			}
 		}

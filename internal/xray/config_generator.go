@@ -931,9 +931,14 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 			settings := map[string]interface{}{"clients": clients}
 			in["settings"] = settings
 			in["streamSettings"] = map[string]interface{}{"network": "ws", "wsSettings": map[string]interface{}{"path": m.Path}}
-		case config.ModeShadowsocksTCP:
+		case config.ModeShadowsocks:
 			in["protocol"] = "shadowsocks"
-			in["settings"] = map[string]interface{}{"method": m.Settings.Cipher, "password": m.Settings.Password, "email": "service-user"}
+			in["settings"] = map[string]interface{}{
+				"method":   m.Settings.Cipher,
+				"password": m.Settings.Password,
+				"email":    "service-user",
+				"network":  "tcp,udp",
+			}
 		case config.ModeHysteria2:
 			in["protocol"] = "hysteria"
 			hyClients := make([]interface{}, 0, len(clients))
@@ -2103,6 +2108,23 @@ func validateInboundsPortConflicts(inbounds []interface{}) error {
 		if proto == "hysteria" {
 			hasTCP = false
 			hasUDP = true
+		} else if proto == "shadowsocks" {
+			hasTCP = true
+			hasUDP = false
+			if settings, ok := inb["settings"].(map[string]interface{}); ok {
+				if netStr, ok := settings["network"].(string); ok && strings.TrimSpace(netStr) != "" {
+					hasTCP = false
+					hasUDP = false
+					for _, part := range strings.Split(strings.ToLower(netStr), ",") {
+						switch strings.TrimSpace(part) {
+						case "tcp":
+							hasTCP = true
+						case "udp":
+							hasUDP = true
+						}
+					}
+				}
+			}
 		} else if proto == "socks" {
 			if settings, ok := inb["settings"].(map[string]interface{}); ok {
 				if udp, ok := settings["udp"].(bool); ok && udp {

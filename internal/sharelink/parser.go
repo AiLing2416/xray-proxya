@@ -187,6 +187,10 @@ func parseSS(link string) (*NodeSpec, error) {
 
 	auth := parts[0]
 	hostPortPart := parts[1]
+	if qIdx := strings.Index(hostPortPart, "?"); qIdx != -1 {
+		hostPortPart = hostPortPart[:qIdx]
+	}
+	hostPortPart = strings.TrimSuffix(hostPortPart, "/")
 
 	decoded, err := DecodeBase64Flexible(auth)
 	if err != nil {
@@ -208,7 +212,7 @@ func parseSS(link string) (*NodeSpec, error) {
 		host = h
 		port, _ = strconv.Atoi(pStr)
 	} else {
-		host = hostPortPart
+		host = strings.Trim(hostPortPart, "[]")
 		port = 8388
 	}
 	if port == 0 {
@@ -221,7 +225,7 @@ func parseSS(link string) (*NodeSpec, error) {
 		Port:      port,
 		Method:    authParts[0],
 		Password:  authParts[1],
-		Transport: "tcp",
+		Transport: "tcp/udp",
 		Remark:    remark,
 		RawLink:   link,
 	}, nil

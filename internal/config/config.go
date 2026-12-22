@@ -53,9 +53,10 @@ const (
 	ModeVLESSReality   PresetMode = "vless-reality-xhttp"
 	ModeVLESSVision    PresetMode = "vless-vision-reality-tcp"
 	ModeVLESSXHTTP     PresetMode = "vless-xhttp-kem768"
-	ModeVMessWS        PresetMode = "vmess-ws"
-	ModeShadowsocksTCP PresetMode = "shadowsocks-tcp"
-	ModeHysteria2      PresetMode = "hysteria2"
+	ModeVMessWS              PresetMode = "vmess-ws"
+	ModeShadowsocks          PresetMode = "shadowsocks"
+	LegacyModeShadowsocksTCP PresetMode = "shadowsocks-tcp"
+	ModeHysteria2            PresetMode = "hysteria2"
 )
 
 const (
@@ -142,7 +143,7 @@ var PresetOrder = []PresetMode{
 	ModeVLESSReality,
 	ModeVLESSXHTTP,
 	ModeVMessWS,
-	ModeShadowsocksTCP,
+	ModeShadowsocks,
 	ModeHysteria2,
 }
 
@@ -2629,6 +2630,9 @@ func (m *ModeInfo) UnmarshalJSON(data []byte) error {
 			m.Skin = ""
 		}
 	}
+	if m.Mode == LegacyModeShadowsocksTCP {
+		m.Mode = ModeShadowsocks
+	}
 	return nil
 }
 
@@ -2855,7 +2859,8 @@ func (cfg *UserConfig) Normalize() {
 	for _, target := range PresetOrder {
 		found := false
 		for _, m := range cfg.Presets {
-			if m.Mode == target {
+			if m.Mode == target || (target == ModeShadowsocks && m.Mode == LegacyModeShadowsocksTCP) {
+				m.Mode = target
 				newModes = append(newModes, m)
 				found = true
 				break
@@ -3356,6 +3361,10 @@ func (cfg *UserConfig) BackfillDefaults() []string {
 
 	for i := range cfg.Presets {
 		m := &cfg.Presets[i]
+		if m.Mode == LegacyModeShadowsocksTCP {
+			m.Mode = ModeShadowsocks
+			changes = append(changes, "migrated preset mode shadowsocks-tcp to shadowsocks")
+		}
 		if m.Skin != "" && !IsValidSkin(m.Skin) {
 			m.Skin = ""
 			m.SkinDomain = ""

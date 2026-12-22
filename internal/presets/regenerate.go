@@ -76,7 +76,7 @@ func RegenerateMarkedModes(cfg *config.UserConfig) error {
 		case config.ModeVMessWS:
 			mode.Path = xray.GetRandomPath()
 
-		case config.ModeShadowsocksTCP:
+		case config.ModeShadowsocks:
 			mode.Settings.Password = utils.GenerateRandomString(16)
 
 		case config.ModeHysteria2:

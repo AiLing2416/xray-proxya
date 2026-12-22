@@ -30,7 +30,7 @@ func TestAuditConfigPortsBothPresetsSharePort(t *testing.T) {
 			{Mode: config.ModeVLESSReality, Enabled: false, Port: 8443},
 			{Mode: config.ModeVLESSXHTTP, Enabled: false, Port: 8080},
 			{Mode: config.ModeVMessWS, Enabled: false, Port: 8081},
-			{Mode: config.ModeShadowsocksTCP, Enabled: false, Port: 8082},
+			{Mode: config.ModeShadowsocks, Enabled: false, Port: 8082},
 			{Mode: config.ModeHysteria2, Enabled: true, Port: sharedPort},
 		},
 	}
@@ -235,6 +235,74 @@ func TestAuditConfigPortsTwoTCPPresetsSharePortCollides(t *testing.T) {
 	}
 	if cfg.Presets[0].Port == cfg.Presets[1].Port {
 		t.Fatalf("both TCP presets still have the same port: %d", cfg.Presets[0].Port)
+	}
+}
+
+func TestAuditConfigPortsShadowsocksRequiresBothTCPAndUDP(t *testing.T) {
+	ports, err := utils.GetFreePorts(1)
+	if err != nil {
+		t.Fatalf("failed to allocate free port: %v", err)
+	}
+	targetPort := ports[0]
+
+	apiPort, err := utils.GetFreePort()
+	if err != nil {
+		t.Fatalf("failed to allocate free API port: %v", err)
+	}
+
+	// 1. UDP-only occupancy must block shadowsocks without --audit, and drift with --audit
+	udpConn, err := net.ListenPacket("udp", fmt.Sprintf(":%d", targetPort))
+	if err != nil {
+		t.Fatalf("failed to listen on UDP port %d: %v", targetPort, err)
+	}
+	defer udpConn.Close()
+
+	cfgSS := &config.UserConfig{
+		Role:       config.RoleServer,
+		APIInbound: apiPort,
+		Presets: []config.ModeInfo{
+			{Mode: config.ModeShadowsocks, Enabled: true, Port: targetPort},
+		},
+	}
+
+	if _, err := auditConfigPorts(cfgSS, false); err == nil {
+		t.Fatalf("expected error for shadowsocks when UDP port %d is occupied, got nil", targetPort)
+	}
+
+	changed, err := auditConfigPorts(cfgSS, true)
+	if err != nil {
+		t.Fatalf("expected audit to succeed for shadowsocks with runAudit=true: %v", err)
+	}
+	if !changed || cfgSS.Presets[0].Port == targetPort {
+		t.Fatalf("expected shadowsocks port to drift away from UDP-occupied port %d, got %d (changed=%v)", targetPort, cfgSS.Presets[0].Port, changed)
+	}
+	if !utils.IsPortFree(cfgSS.Presets[0].Port) || !utils.IsUDPPortFree(cfgSS.Presets[0].Port) {
+		t.Fatalf("shadowsocks drifted to port %d which is not free on both TCP and UDP", cfgSS.Presets[0].Port)
+	}
+
+	// 2. Shadowsocks and Hysteria2 sharing the same port must collide on UDP
+	freePort, err := utils.GetFreePort()
+	if err != nil {
+		t.Fatalf("failed to allocate free port: %v", err)
+	}
+	cfgCollision := &config.UserConfig{
+		Role:       config.RoleServer,
+		APIInbound: apiPort,
+		Presets: []config.ModeInfo{
+			{Mode: config.ModeShadowsocks, Enabled: true, Port: freePort},
+			{Mode: config.ModeHysteria2, Enabled: true, Port: freePort},
+		},
+	}
+	if _, err := auditConfigPorts(cfgCollision, false); err == nil {
+		t.Fatalf("expected UDP port collision between shadowsocks and hysteria2 on port %d, got nil", freePort)
+	}
+	changed, err = auditConfigPorts(cfgCollision, true)
+	if err != nil {
+		t.Fatalf("expected audit to resolve shadowsocks/hysteria2 collision: %v", err)
+	}
+	if !changed || cfgCollision.Presets[0].Port == cfgCollision.Presets[1].Port {
+		t.Fatalf("expected shadowsocks and hysteria2 to have distinct ports after audit: ss=%d, hy2=%d",
+			cfgCollision.Presets[0].Port, cfgCollision.Presets[1].Port)
 	}
 }
 

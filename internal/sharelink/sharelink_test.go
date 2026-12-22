@@ -76,6 +76,19 @@ func TestParseShadowsocks(t *testing.T) {
 	if extracted.Protocol != ProtoShadowsocks || extracted.Port != 8388 || extracted.Method != "chacha20-poly1305" {
 		t.Fatalf("SS Extracted = %+v", extracted)
 	}
+	if got := extracted.TransportSummary(); got != "tcp/udp" {
+		t.Errorf("SS TransportSummary = %q, want tcp/udp", got)
+	}
+
+	// SIP002 link with trailing slash and query params
+	queryLink := "ss://" + auth + "@[2001:db8::1]:8082/?uot=1#SS-IPv6"
+	qSpec, err := Parse(queryLink)
+	if err != nil {
+		t.Fatalf("Parse SS with query failed: %v", err)
+	}
+	if qSpec.Address != "2001:db8::1" || qSpec.Port != 8082 || qSpec.Remark != "SS-IPv6" {
+		t.Fatalf("SS query Spec = %+v", qSpec)
+	}
 }
 
 func TestParseVMessWS(t *testing.T) {

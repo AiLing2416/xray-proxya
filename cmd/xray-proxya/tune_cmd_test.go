@@ -27,7 +27,7 @@ func TestDiscoverXrayTCPPortsFromConfig(t *testing.T) {
 			{Mode: config.ModeVLESSVision, Enabled: true, Port: 443},
 			{Mode: config.ModeVLESSReality, Enabled: true, Port: 7701},
 			{Mode: config.ModeVLESSXHTTP, Enabled: true, Port: 443},     // duplicate
-			{Mode: config.ModeShadowsocksTCP, Enabled: false, Port: 9999}, // disabled
+			{Mode: config.ModeShadowsocks, Enabled: false, Port: 9999}, // disabled
 			{Mode: config.ModeHysteria2, Enabled: true, Port: 8445},    // UDP-only
 			{Mode: config.ModeVMessWS, Enabled: true, Port: 10085},     // collides with APIInbound helper
 		},
@@ -54,12 +54,13 @@ func TestDiscoverXrayPortsFromConfig(t *testing.T) {
 			{Mode: config.ModeHysteria2, Enabled: false, Port: 9443},    // disabled UDP
 			{Mode: config.ModeVLESSReality, Enabled: true, Port: 7701},
 			{Mode: config.ModeHysteria2, Enabled: true, Port: 8080},     // collides with SkinPort helper
+			{Mode: config.ModeShadowsocks, Enabled: true, Port: 8082},   // dual TCP+UDP
 		},
 	}
 
 	gotTCP, gotUDP := discoverXrayPortsFromConfig(cfg)
-	wantTCP := []uint16{443, 7701}
-	wantUDP := []uint16{443, 8445}
+	wantTCP := []uint16{443, 7701, 8082}
+	wantUDP := []uint16{443, 8082, 8445}
 	if !slices.Equal(gotTCP, wantTCP) {
 		t.Fatalf("discoverXrayPortsFromConfig() TCP = %v, want %v", gotTCP, wantTCP)
 	}

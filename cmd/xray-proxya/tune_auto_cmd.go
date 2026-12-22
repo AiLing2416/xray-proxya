@@ -852,16 +852,26 @@ func discoverXrayPortsFromConfig(cfg *config.UserConfig) (tcpPorts []uint16, udp
 			continue
 		}
 		p := uint16(m.Port)
-		if m.Mode == config.ModeHysteria2 {
+		switch m.Mode {
+		case config.ModeHysteria2:
 			if !seenUDP[p] {
 				seenUDP[p] = true
 				udpPorts = append(udpPorts, p)
 			}
-			continue
-		}
-		if !seenTCP[p] {
-			seenTCP[p] = true
-			tcpPorts = append(tcpPorts, p)
+		case config.ModeShadowsocks:
+			if !seenTCP[p] {
+				seenTCP[p] = true
+				tcpPorts = append(tcpPorts, p)
+			}
+			if !seenUDP[p] {
+				seenUDP[p] = true
+				udpPorts = append(udpPorts, p)
+			}
+		default:
+			if !seenTCP[p] {
+				seenTCP[p] = true
+				tcpPorts = append(tcpPorts, p)
+			}
 		}
 	}
 	sort.Slice(tcpPorts, func(i, j int) bool { return tcpPorts[i] < tcpPorts[j] })

@@ -57,8 +57,8 @@ func TestSupportsRealityAndSkin(t *testing.T) {
 	if supportsReality(config.ModeVMessWS) {
 		t.Errorf("expected ModeVMessWS not to support reality")
 	}
-	if supportsReality(config.ModeShadowsocksTCP) {
-		t.Errorf("expected ModeShadowsocksTCP not to support reality")
+	if supportsReality(config.ModeShadowsocks) {
+		t.Errorf("expected ModeShadowsocks not to support reality")
 	}
 	if supportsReality(config.ModeHysteria2) {
 		t.Errorf("expected ModeHysteria2 not to support reality")
@@ -92,8 +92,8 @@ func TestSupportsRealityAndSkin(t *testing.T) {
 	if supportsSkin(config.ModeVMessWS) {
 		t.Errorf("expected ModeVMessWS not to support skin")
 	}
-	if supportsSkin(config.ModeShadowsocksTCP) {
-		t.Errorf("expected ModeShadowsocksTCP not to support skin")
+	if supportsSkin(config.ModeShadowsocks) {
+		t.Errorf("expected ModeShadowsocks not to support skin")
 	}
 }
 
@@ -780,7 +780,7 @@ func TestPresetsSetMLDSA65(t *testing.T) {
 			{Mode: config.ModeVLESSReality, Enabled: false, Port: 8443, SNI: "pkg.go.dev", Dest: "pkg.go.dev:443"},
 			{Mode: config.ModeVLESSXHTTP, Enabled: false, Port: 2053},
 			{Mode: config.ModeVMessWS, Enabled: false, Port: 8080},
-			{Mode: config.ModeShadowsocksTCP, Enabled: false, Port: 8388},
+			{Mode: config.ModeShadowsocks, Enabled: false, Port: 8388},
 			{Mode: config.ModeHysteria2, Enabled: false, Port: 443},
 		},
 	}
@@ -1118,5 +1118,54 @@ func TestPresetsSetMLDSA65TargetCertSizeGuard(t *testing.T) {
 	loaded, _ := config.LoadConfigEx(true)
 	if loaded.Presets[0].SNI != "large.example.com" {
 		t.Errorf("expected SNI unchanged (large.example.com), got %q", loaded.Presets[0].SNI)
+	}
+}
+
+func TestPresetsSetLegacyShadowsocksAlias(t *testing.T) {
+	setupTestConfigDir(t)
+
+	cfg := &config.UserConfig{
+		Role: config.RoleServer,
+		Presets: []config.ModeInfo{
+			{Mode: config.ModeShadowsocks, Enabled: false, Port: 8082},
+		},
+	}
+	if err := cfg.SaveEx(true); err != nil {
+		t.Fatalf("SaveEx failed: %v", err)
+	}
+
+	t.Cleanup(func() {
+		presetOn = false
+		presetOff = false
+		presetPort = 0
+		presetsSetCmd.Flags().VisitAll(func(f *pflag.Flag) {
+			_ = f.Value.Set(f.DefValue)
+			f.Changed = false
+		})
+	})
+
+	if err := presetsSetCmd.ParseFlags([]string{"--on", "--port", "8388"}); err != nil {
+		t.Fatalf("ParseFlags error: %v", err)
+	}
+	if err := presetsSetCmd.RunE(presetsSetCmd, []string{"shadowsocks-tcp"}); err != nil {
+		t.Fatalf("expected legacy alias 'shadowsocks-tcp' to match ModeShadowsocks, got: %v", err)
+	}
+
+	loaded, err := config.LoadConfigEx(true)
+	if err != nil {
+		t.Fatalf("LoadConfigEx failed: %v", err)
+	}
+	var ss *config.ModeInfo
+	for i := range loaded.Presets {
+		if loaded.Presets[i].Mode == config.ModeShadowsocks {
+			ss = &loaded.Presets[i]
+			break
+		}
+	}
+	if ss == nil {
+		t.Fatalf("shadowsocks preset not found in %+v", loaded.Presets)
+	}
+	if !ss.Enabled || ss.Port != 8388 {
+		t.Fatalf("expected shadowsocks preset enabled on 8388, got %+v", *ss)
 	}
 }

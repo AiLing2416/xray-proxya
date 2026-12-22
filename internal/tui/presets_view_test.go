@@ -79,11 +79,11 @@ func TestGetSecurityName(t *testing.T) {
 			expected: "ML-KEM768",
 		},
 		{
-			mode:     config.ModeInfo{Mode: config.ModeShadowsocksTCP},
+			mode:     config.ModeInfo{Mode: config.ModeShadowsocks},
 			expected: "aes-256-gcm",
 		},
 		{
-			mode:     config.ModeInfo{Mode: config.ModeShadowsocksTCP, Settings: config.Settings{Cipher: "chacha20-poly1305"}},
+			mode:     config.ModeInfo{Mode: config.ModeShadowsocks, Settings: config.Settings{Cipher: "chacha20-poly1305"}},
 			expected: "chacha20-poly1305",
 		},
 		{
@@ -99,7 +99,30 @@ func TestGetSecurityName(t *testing.T) {
 		}
 	}
 
+	if netName := getNetworkName(config.ModeShadowsocks); netName != "TCP/UDP" {
+		t.Errorf("getNetworkName(ModeShadowsocks) = %q, want TCP/UDP", netName)
+	}
 	if netName := getNetworkName(config.ModeHysteria2); netName != "UDP" {
 		t.Errorf("getNetworkName(ModeHysteria2) = %q, want UDP", netName)
+	}
+}
+
+func TestRenderPresetsShadowsocksNarrowWidth(t *testing.T) {
+	cfg := &config.UserConfig{
+		Role: config.RoleServer,
+		Presets: []config.ModeInfo{
+			{Mode: config.ModeVLESSVision, Port: 443, Enabled: true},
+			{Mode: config.ModeShadowsocks, Port: 8082, Enabled: true, Settings: config.Settings{Cipher: "aes-256-gcm"}},
+			{Mode: config.ModeHysteria2, Port: 443, Enabled: false},
+		},
+	}
+	out := RenderPresetsWindow(cfg, cfg, 1, 68, 10, 0)
+	if !strings.Contains(out, "TCP/UDP") {
+		t.Errorf("expected RenderPresetsWindow to contain TCP/UDP for shadowsocks, got:\n%s", out)
+	}
+	for i, line := range strings.Split(out, "\n") {
+		if w := visualWidth(line); w > 68 {
+			t.Errorf("line %d exceeds width 68 (got %d): %q", i, w, line)
+		}
 	}
 }

@@ -177,26 +177,46 @@ func runInit(cmd *cobra.Command, args []string) error {
 		{config.ModeVLESSReality, 8443},
 		{config.ModeVLESSXHTTP, 8080},
 		{config.ModeVMessWS, 8081},
-		{config.ModeShadowsocksTCP, 8082},
+		{config.ModeShadowsocks, 8082},
 		{config.ModeHysteria2, 443},
 	}
 
 	for _, s := range specs {
 		actualPort := s.base + offset
-		if s.mode == config.ModeHysteria2 {
+		switch s.mode {
+		case config.ModeHysteria2:
 			if !utils.IsUDPPortFree(actualPort) {
 				for {
-					p, _ := xray.GetFreeUDPPort()
+					p, err := xray.GetFreeUDPPort()
+					if err != nil {
+						break
+					}
 					if p >= 10000 {
 						actualPort = p
 						break
 					}
 				}
 			}
-		} else {
+		case config.ModeShadowsocks:
+			if !utils.IsPortFree(actualPort) || !utils.IsUDPPortFree(actualPort) {
+				for {
+					p, err := xray.GetFreePort()
+					if err != nil {
+						break
+					}
+					if p >= 10000 && utils.IsPortFree(p) && utils.IsUDPPortFree(p) {
+						actualPort = p
+						break
+					}
+				}
+			}
+		default:
 			if !utils.IsPortFree(actualPort) {
 				for {
-					p, _ := xray.GetFreePort()
+					p, err := xray.GetFreePort()
+					if err != nil {
+						break
+					}
 					if p >= 10000 {
 						actualPort = p
 						break
@@ -239,7 +259,7 @@ func runInit(cmd *cobra.Command, args []string) error {
 			m.Settings.Password, m.Settings.PrivateKey = enc, dec
 		case config.ModeVMessWS:
 			m.Path = "/" + utils.GenerateRandomString(8)
-		case config.ModeShadowsocksTCP:
+		case config.ModeShadowsocks:
 			m.Settings.Cipher, m.Settings.Password = "aes-256-gcm", utils.GenerateRandomString(16)
 		case config.ModeHysteria2:
 			m.SNI = selectedSNI

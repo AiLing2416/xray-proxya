@@ -187,6 +187,35 @@ func TestCheckPortConflicts_Hysteria2AndTCP443(t *testing.T) {
 	}
 }
 
+func TestCheckPortConflicts_ShadowsocksTCPAndUDP(t *testing.T) {
+	cfg := &config.UserConfig{
+		Role: config.RoleServer,
+		Presets: []config.ModeInfo{
+			{Mode: config.ModeShadowsocks, Port: 8082, Enabled: true},
+		},
+	}
+	results := CheckPortConflicts(context.Background(), cfg)
+	if len(results) != 2 {
+		t.Fatalf("expected 2 port check results (TCP:8082 and UDP:8082), got %d: %+v", len(results), results)
+	}
+	foundTCP := false
+	foundUDP := false
+	for _, r := range results {
+		if strings.Contains(r.Name, "Preset TCP Port (shadowsocks) (8082)") {
+			foundTCP = true
+		}
+		if strings.Contains(r.Name, "Preset UDP Port (shadowsocks) (8082)") {
+			foundUDP = true
+		}
+	}
+	if !foundTCP {
+		t.Errorf("missing TCP 8082 check in results: %+v", results)
+	}
+	if !foundUDP {
+		t.Errorf("missing UDP 8082 check in results: %+v", results)
+	}
+}
+
 func TestCheckKernel_GatewayToolsLookPath(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 

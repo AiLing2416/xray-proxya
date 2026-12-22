@@ -1520,6 +1520,67 @@ func TestBackfillDefaultsHysteria2(t *testing.T) {
 	})
 }
 
+func TestLegacyShadowsocksTCPMigration(t *testing.T) {
+	t.Run("UnmarshalJSON migrates shadowsocks-tcp to shadowsocks preserving fields", func(t *testing.T) {
+		raw := `{"role":"server","presets":[{"mode":"shadowsocks-tcp","enabled":true,"port":8388,"settings":{"cipher":"aes-256-gcm","password":"secret-ss-password"}}]}`
+		var cfg UserConfig
+		if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+			t.Fatalf("json.Unmarshal failed: %v", err)
+		}
+		if len(cfg.Presets) != 1 {
+			t.Fatalf("expected 1 preset, got %d", len(cfg.Presets))
+		}
+		p := cfg.Presets[0]
+		if p.Mode != ModeShadowsocks {
+			t.Errorf("Mode = %q, want %q", p.Mode, ModeShadowsocks)
+		}
+		if !p.Enabled || p.Port != 8388 || p.Settings.Cipher != "aes-256-gcm" || p.Settings.Password != "secret-ss-password" {
+			t.Errorf("migrated preset lost fields: %+v", p)
+		}
+	})
+
+	t.Run("BackfillDefaults and Normalize migrate in-memory legacy mode", func(t *testing.T) {
+		cfg := &UserConfig{
+			Role: RoleServer,
+			Presets: []ModeInfo{
+				{
+					Mode:    LegacyModeShadowsocksTCP,
+					Enabled: true,
+					Port:    8082,
+					Settings: Settings{
+						Cipher:   "chacha20-poly1305",
+						Password: "keep-password",
+					},
+				},
+			},
+		}
+		changes := cfg.BackfillDefaults()
+		foundMigrationChange := false
+		for _, ch := range changes {
+			if strings.Contains(ch, "shadowsocks-tcp") && strings.Contains(ch, "shadowsocks") {
+				foundMigrationChange = true
+				break
+			}
+		}
+		if !foundMigrationChange {
+			t.Errorf("expected migration change note in BackfillDefaults, got %v", changes)
+		}
+		var found *ModeInfo
+		for i := range cfg.Presets {
+			if cfg.Presets[i].Mode == ModeShadowsocks {
+				found = &cfg.Presets[i]
+				break
+			}
+		}
+		if found == nil {
+			t.Fatal("ModeShadowsocks preset missing after BackfillDefaults")
+		}
+		if !found.Enabled || found.Port != 8082 || found.Settings.Password != "keep-password" {
+			t.Errorf("migrated preset lost fields after Normalize: %+v", *found)
+		}
+	})
+}
+
 func TestValidatePortForwardRule(t *testing.T) {
 	tests := []struct {
 		name    string
