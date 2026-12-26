@@ -8,6 +8,7 @@ import (
 
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
+	"xray-proxya/internal/buildinfo"
 	"xray-proxya/internal/config"
 )
 
@@ -31,6 +32,17 @@ func propKeys(props []ServiceProperty) []string {
 	return keys
 }
 
+func findPropIndex(t *testing.T, props []ServiceProperty, key string) int {
+	t.Helper()
+	for i, p := range props {
+		if p.Key == key {
+			return i
+		}
+	}
+	t.Fatalf("property %q not found in %+v", key, propKeys(props))
+	return -1
+}
+
 func TestLoadPresetPropertiesOrderAndHiding(t *testing.T) {
 	cfg := &config.UserConfig{
 		Role: config.RoleServer,
@@ -51,6 +63,11 @@ func TestLoadPresetPropertiesOrderAndHiding(t *testing.T) {
 		3: {"Port", "Listen"},
 		4: {"Port", "Listen"},
 		5: {"Port", "Listen"},
+	}
+	if buildinfo.IsSlim {
+		want[0] = []string{"Port", "SNI", "Dest", "Listen", "MLDSA65"}
+		want[1] = []string{"Port", "SNI", "Dest", "Listen", "MLDSA65"}
+		want[2] = []string{"Port", "SNI", "Dest", "Listen"}
 	}
 
 	for idx, expected := range want {
@@ -78,8 +95,12 @@ func TestPresetConfigPortEditAndValidation(t *testing.T) {
 	if !m.presetPropMode {
 		t.Fatal("expected Enter on PRESETS tab to open presetPropMode")
 	}
-	if len(m.presetProps) != 6 || m.presetProps[0].Key != "Port" || m.presetProps[4].Key != "Listen" {
-		t.Fatalf("unexpected presetProps: %+v", propKeys(m.presetProps))
+	wantKeys := []string{"Port", "Skin", "SNI", "Dest", "Listen", "MLDSA65"}
+	if buildinfo.IsSlim {
+		wantKeys = []string{"Port", "SNI", "Dest", "Listen", "MLDSA65"}
+	}
+	if got := propKeys(m.presetProps); strings.Join(got, ",") != strings.Join(wantKeys, ",") {
+		t.Fatalf("unexpected presetProps: got %+v, want %+v", got, wantKeys)
 	}
 
 	// Open Port editor
@@ -166,6 +187,9 @@ func TestPresetConfigListenMultiAndSamePortCoexistence(t *testing.T) {
 }
 
 func TestPresetConfigSkinTwoStepFlowAndCancel(t *testing.T) {
+	if buildinfo.IsSlim {
+		t.Skip("Skin configuration is disabled in slim build")
+	}
 	t.Setenv("HOME", t.TempDir())
 	cfg := &config.UserConfig{
 		Role: config.RoleServer,
@@ -310,8 +334,8 @@ func TestPresetConfigAsyncSNIDestAndHysteria2Dest(t *testing.T) {
 	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	m = next.(Model)
 
-	// Navigate to Dest (index 3: Port=0, Skin=1, SNI=2, Dest=3)
-	m.presetPropIndex = 3
+	// Navigate to Dest
+	m.presetPropIndex = findPropIndex(t, m.presetProps, "Dest")
 	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	m = next.(Model)
 
@@ -341,7 +365,7 @@ func TestPresetConfigAsyncSNIDestAndHysteria2Dest(t *testing.T) {
 	}
 
 	// Test Esc cancelling in-flight SNI probe ignores late callback
-	m.presetPropIndex = 2 // SNI
+	m.presetPropIndex = findPropIndex(t, m.presetProps, "SNI")
 	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	m = next.(Model)
 	m.textInput.SetValue("www.microsoft.com")
@@ -398,8 +422,8 @@ func TestPresetConfigMLDSA65ToggleAndSkinExclusion(t *testing.T) {
 	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	m = next.(Model)
 
-	// Move to ML-DSA-65 (index 5) and press Space to enable asynchronously
-	m.presetPropIndex = 5
+	// Move to ML-DSA-65 and press Space to enable asynchronously
+	m.presetPropIndex = findPropIndex(t, m.presetProps, "MLDSA65")
 	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{' '}})
 	m = next.(Model)
 	if !m.presetProbing || cmd == nil {
@@ -411,21 +435,25 @@ func TestPresetConfigMLDSA65ToggleAndSkinExclusion(t *testing.T) {
 		t.Fatalf("expected ML-DSA-65 enabled after probe, err=%q", m.presetValidationError)
 	}
 
-	// Attempting to pick a Skin while ML-DSA-65 is ON must be blocked
-	m.presetPropIndex = 1 // Skin
-	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	m = next.(Model)
-	m.presetChoiceIdx = 1 // nextcloud
-	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	m = next.(Model)
-	if m.presetSkinPending != "" || !strings.Contains(m.presetValidationError, "disable ML-DSA-65") {
-		t.Fatalf("expected mutual exclusion error when enabling Skin with ML-DSA-65 ON, pending=%q err=%q", m.presetSkinPending, m.presetValidationError)
+	if !buildinfo.IsSlim {
+		// Attempting to pick a Skin while ML-DSA-65 is ON must be blocked
+		m.presetPropIndex = findPropIndex(t, m.presetProps, "Skin")
+		next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+		m = next.(Model)
+		m.presetChoiceIdx = 1 // nextcloud
+		next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+		m = next.(Model)
+		if m.presetSkinPending != "" || !strings.Contains(m.presetValidationError, "disable ML-DSA-65") {
+			t.Fatalf("expected mutual exclusion error when enabling Skin with ML-DSA-65 ON, pending=%q err=%q", m.presetSkinPending, m.presetValidationError)
+		}
+
+		// Cancel Skin, move back to ML-DSA-65
+		next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+		m = next.(Model)
+		m.presetPropIndex = findPropIndex(t, m.presetProps, "MLDSA65")
 	}
 
-	// Cancel Skin, move back to ML-DSA-65, Space disables immediately without probe
-	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
-	m = next.(Model)
-	m.presetPropIndex = 5
+	// Space disables ML-DSA-65 immediately without probe
 	next, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{' '}})
 	m = next.(Model)
 	if m.presetProbing || m.staging.Presets[0].HasMLDSA65() {

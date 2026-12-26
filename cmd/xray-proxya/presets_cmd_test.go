@@ -1008,11 +1008,19 @@ func TestPresetsSetMLDSA65SkinMutualExclusion(t *testing.T) {
 	}
 
 	// 3. Preset now has ML-DSA-65 enabled -> enabling --skin seafile is rejected
+	// (in Slim build, --skin is rejected earlier as disabled in Slim)
 	resetFlags()
 	if err := presetsSetCmd.ParseFlags([]string{"--skin", "seafile", "--skin-domain", "sea.example.com"}); err != nil {
 		t.Fatalf("ParseFlags error: %v", err)
 	}
-	if err := presetsSetCmd.RunE(presetsSetCmd, []string{"1"}); err == nil || !strings.Contains(err.Error(), "Cannot enable both Web camouflage skin") {
+	err := presetsSetCmd.RunE(presetsSetCmd, []string{"1"})
+	if buildinfo.IsSlim {
+		if err == nil || !strings.Contains(err.Error(), "Web camouflage skin feature is disabled in Slim build") {
+			t.Fatalf("expected slim error for --skin seafile, got: %v", err)
+		}
+		return
+	}
+	if err == nil || !strings.Contains(err.Error(), "Cannot enable both Web camouflage skin") {
 		t.Fatalf("expected ML-DSA-65+Skin rejection, got: %v", err)
 	}
 

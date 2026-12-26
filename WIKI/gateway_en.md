@@ -141,6 +141,12 @@ Both paradigms are fully interoperable under the hood; `gateway export -w` can e
    ```
    `apply` automatically compiles `gateway.conf`, validates outbound targets, port forwards, and interface definitions, commits staged changes, and hot-reloads Xray multi-inbound processes and nftables firewall/policy routing rules.
 
+#### 3. `AUTO-CONFIG` Managed Block & Hand-Written Coexistence
+When modifying gateway settings via CLI (`gateway set`, etc.) or TUI, `gateway.conf` supports an `AUTO-CONFIG` managed block delimited by `# >>> AUTO-CONFIG` and `# <<< AUTO-CONFIG` so programmatic edits coexist cleanly with hand-written configuration:
+- **Inside the Managed Block**: Stores CLI/TUI-owned global scalar `set <key> <value>` directives (such as `state`, `mode`, `relay`, `relay_fallback`, `failover`, `dns_mode`, etc.; `wan` and `lan_interfaces` are managed via `def zone` lines instead) as well as TUI-managed `local -> ...` and `zone <name> -> ...` route lines. Scalar keys matching built-in defaults are omitted (except `local` and `lan`, which are always emitted).
+- **Outside Content Preserved**: All comments, `def zone`/`def device`/`def group` declarations, client/domain/dest/forward/DNS/hosts rules, and hand-written `local -> ...` / `zone ... -> ...` lines outside the block are preserved verbatim (hand-written `local`/`zone` routes outside the block are read-only in the TUI).
+- **Adoption & Conflict Blocking**: Files without an `AUTO-CONFIG` block retain legacy in-place update behavior; once the block is adopted (e.g., on the first TUI gateway field edit), subsequent CLI/TUI scalar writes only modify lines inside the block. If any managed `set <key>` line appears *outside* the block after adoption (which would make the effective value order-dependent), `xray-proxya apply` (including `--force` and `--dry-run`) blocks applying until you move the line into the block or delete it.
+
 ---
 
 ### Approach 2: Interactive CLI Configuration
@@ -293,7 +299,7 @@ Additionally, when DNS hijacking is active (`intercept` / `local`):
 Without FakeIP or GeoSite databases, the gateway can route HTTP/TLS/QUIC connections by destination domain to a specific relay, `direct`, or `block`. When domain rules are configured, Xray automatically enables `routeOnly: true` payload sniffing on gateway inbounds, preserving authentic DNS resolution while routing by domain in declaration order:
 
 ```text
-# Syntax: domain <pattern> -> <target>
+# Syntax: domain <pattern> -> <target> [fallback=[random:|order:]<t1>[,<t2>...]]
 # 1. Suffix match (matches example.com and *.example.com; domain:example.com is normalized to bare form)
 domain example.com -> hk-relay
 
@@ -311,7 +317,7 @@ domain ads.example.net -> block
 ```
 
 > [!NOTE]
-> Only bare suffix domains, `domain:`, `full:`, `keyword:`, and `regexp:` patterns are supported. `geosite:`, `ext:`, IP literals, and wildcards (such as `*.example.com`) are explicitly rejected. Updating domain rules only regenerates Xray configuration without reloading nftables.
+> Only bare suffix domains, `domain:`, `full:`, `keyword:`, and `regexp:` patterns are supported. `geosite:`, `ext:`, IP literals, and wildcards (such as `*.example.com`) are explicitly rejected. Optional `fallback=...` is supported (without inheriting global `set relay_fallback`), while `tcp=`/`udp=`/`quic=` are not. Updating domain rules only regenerates Xray configuration without reloading nftables.
 
 Equivalent CLI commands (staged; run `xray-proxya apply` to commit):
 ```bash
@@ -326,7 +332,7 @@ xray-proxya gateway domain clear
 Route traffic by destination IP/CIDR, optionally narrowed by protocol and port (range), for **every LAN client and the gateway host itself**. Unlike `ip <cidr> -> ...` (which matches the *source* address of a client), `dest` matches where traffic is going. Works for any protocol, including WireGuard/UDP, because it needs no payload sniffing. Rules are matched in declaration order and take precedence over per-client, zone, and default policies, as well as sniffed destination-domain (`domain`) rules:
 
 ```text
-# Syntax: dest [tcp:|udp:]<ip|cidr>[:port|:lo-hi] -> <target>
+# Syntax: dest [tcp:|udp:]<ip|cidr>[:port|:lo-hi] -> <target> [fallback=[random:|order:]<t1>[,<t2>...]]
 dest udp:13.192.127.108:51820 -> tky-relay      # one UDP port via a relay
 dest tcp:[2406:da14::1]:443   -> tky-relay      # IPv6 needs brackets with a port
 dest udp:198.51.100.0/24:51820-51830 -> block   # port range
@@ -339,7 +345,7 @@ dest 203.0.113.0/24           -> direct         # all protocols, bypass relays
 > - Without a protocol, relay rules intercept TCP and UDP only; other protocols (such as ICMP) fall through to the normal client policy.
 > - A `dest` rule for an address the relay itself reaches is evaluated before the local outbound-endpoint bypass, so it also applies to gateway-host traffic.
 > - `dest` rules apply only while the gateway is in proxy state: nft marking decides in tproxy mode, Xray routing by destination IP decides in tun mode. A disabled or forward-only gateway intercepts nothing, so `dest` rules are inert then too.
-> - If the target relay is disabled or missing, matching traffic is dropped (fail-closed), never sent direct. The same applies during a proxy-outage fail-closed period, except that `-> direct` rules stay direct.
+> - If the target relay is disabled or missing, matching traffic is dropped (fail-closed), never sent direct. The same applies during a proxy-outage fail-closed period, except that `-> direct` rules stay direct. Explicit `fallback=...` is supported to specify multi-candidate fallback or a `,direct` terminal (`dest` rules also do not inherit global `set relay_fallback`).
 > - Adding, removing or retargeting a rule triggers a gateway runtime reload (nftables refresh in tproxy mode, Xray routing reload in tun mode). Rule-level `from=` scoping is not available yet.
 
 Equivalent CLI commands (staged; run `xray-proxya apply` to commit):
@@ -412,26 +418,45 @@ To control HTTP/3 / QUIC traffic independently of generic UDP (for example, forc
   - `quic=block` / `quic=direct` / `quic=<relay>`: Automatically enables Xray `routeOnly: true` payload sniffing (`protocol: ["quic"]`) for that profile—even when the primary target is `direct` (such as `zone guest -> direct quic=block`).
   - **Restrictions**: Destination-domain (`domain`) rules do **not** support `quic=`; `local -> block quic=direct` is still rejected because the effective `local` TCP target is `block`.
 
-### 10. Passive Failover (`set failover` / `failover_probe_url`)
-When TCP/UDP split (`tcp=`/`udp=`) or rule-level QUIC overrides (`quic=<relay>`) route traffic through an override relay distinct from the primary target, the gateway emits single-selector balancers and manages them with a **zero-background-probe** passive failover controller:
+### 10. Passive Failover (`set failover` / `failover_probe_url` / `relay_fallback`)
+When the gateway is in `proxy` state with `failover` set to `passive` (the default), it emits single-selector balancers for active relay paths (default, `local`, `zone`, client rules, internal DNS, plus `domain`/`dest` rules with explicit `fallback=`) and manages multi-candidate failover with a **zero-background-probe** passive controller:
 
-- **Declarative Parameters**:
+- **Declarative Parameters & Multi-Candidate Fallback DSL**:
   ```text
   # Failover mode: passive (default when omitted) | off (aliases: on/auto -> passive, none/disabled -> off)
   set failover passive
 
   # Optional HTTP/HTTPS URL for confirmation & recovery probes (default: https://www.gstatic.com/generate_204; set off/none/"" to reset)
   set failover_probe_url https://www.gstatic.com/generate_204
+
+  # Global fallback chain: set relay_fallback [random:|order:]<target1>[,<target2>...]
+  set relay hk-relay
+  set relay_fallback order:jp-relay,sg-relay,direct
+
+  # Rule-level explicit fallback (all 8 source rule kinds plus domain / dest; omitted strategy defaults to random)
+  local -> hk-relay fallback=jp-relay,sg-relay
+  zone lan -> hk-relay udp=hy2-relay fallback=order:jp-relay,direct
+  mac 52:54:00:84:00:11 -> us-relay fallback=hk-relay,block
+  domain full:api.example.com -> hk-relay fallback=order:jp-relay,direct
+  dest udp:13.192.127.108:51820 -> tky-relay fallback=hk-relay,sg-relay
   ```
+  - **Strategy & Terminal Action**: `order:` tries candidates sequentially; `random:` (the default when no prefix is given) shuffles the remaining pool after any strictly ordered prefix. A single terminal action (`block` or `direct`) may appear only as the last element; when omitted, the terminal defaults to **fail-closed `block`**. Single-item `fallback=block` or `fallback=direct` is also valid, and duplicate relay candidates are deduplicated preserving first-seen order.
+  - **Fallback Chain Resolution Order**:
+    - **Source rules (`local`, `zone`, `device`, `group`, `mac`, `interface`, `ip`, `rule`)**: `protocol override (tcp=/udp=/quic=)` → `rule primary target` → if the rule sets explicit `fallback=`, its candidates and terminal are appended and **block implicit upward inheritance**; otherwise **implicit hierarchical inheritance** resolves `parent zone/interface target` (for interface-scoped MAC/IP rules) → `global set relay` → `global set relay_fallback` → `block`. Reaching `direct` or `block` at any step truncates the chain immediately at that terminal. Leading relays from protocol override, primary target, and implicit upward parents form an ordered prefix before applying `order` or `random` to the fallback pool.
+    - **`domain` and `dest` rules**: Do **not** participate in implicit hierarchical inheritance. Without `fallback=`, they are single-target fail-closed (`block`); with explicit `fallback=`, they resolve `primary -> fallback candidates -> terminal`.
 
 - **State Machine & Behavior**:
   1. **Normal State (`active`) — Zero Background Probes**: Omits Xray `observatory` / `fallbackTag` and runs zero periodic timers or background health checks. The controller passively inspects Xray's log stream in-process for genuine tunnel/dial/handshake failures (filtering out normal access logs, DNS NXDOMAIN, client cancellations, and remote HTTP 4xx/5xx responses, while suppressing noisy Xray `[Info]` lines from stdout/syslog).
-  2. **Confirming State (`confirming`) — 3 Failures in 15s**: When a watched override outbound records **3 tunnel/dial/handshake failures within a 15-second sliding window**, the controller triggers **1** active confirmation probe against `failover_probe_url` (5s timeout). If the probe succeeds (false-positive guard), the balancer returns immediately to `active`.
-  3. **Fallback State (`fallback`) — `RoutingService` Hot-Switch**: If the confirmation probe fails, the controller invokes Xray's local gRPC `RoutingService` (`OverrideBalancerTarget`) to hot-switch affected balancer(s) to the fallback target (`direct`, primary relay, or fail-closed `blocked` if primary is `block` or inactive) **without restarting Xray or disrupting unrelated flows**.
-  4. **Exponential Backoff & Active-Traffic-Gated Recovery**: While in `fallback`, recovery probes follow an exponential backoff schedule of **`1m → 2m → 5m → 10m`**. Before probing, the controller queries Xray `StatsService` (`statsquery`); if total non-API traffic has not increased since the previous check (gateway is idle), the probe is skipped and rescheduled for the current backoff interval. Once a probe succeeds during active traffic, `ClearOverride` restores the override outbound and stops all recovery timers.
+  2. **Confirming State (`confirming`) — 3 Failures in 15s**: When the currently active outbound of a watched balancer records **3 tunnel/dial/handshake failures within a 15-second sliding window**, the controller triggers **1** active confirmation probe against `failover_probe_url` (**5s** timeout). If the probe succeeds (false-positive guard), the balancer returns immediately to its previous state (`active` or `fallback`).
+  3. **Fallback State (`fallback`) — Candidate Chain & `RoutingService` Hot-Switch**: When confirmation fails, the controller initializes a round queue from the resolved candidate chain (strict ordered prefix followed by `order` or Fisher-Yates shuffled `random` pool), waits a randomized **`1s–5s` switch jitter**, and invokes Xray's local gRPC `RoutingService` (`OverrideBalancerTarget`) to hot-switch to the next candidate **without restarting Xray or disrupting unrelated flows**. If a candidate subsequently hits 3 failures in 15s and fails confirmation, the controller advances through the remaining queue.
+  4. **Exponential Backoff & Active-Traffic-Gated Recovery**: While in `fallback`, recovery probes targeting the primary relay follow an exponential backoff schedule of **`1m → 2m → 5m → 10m`** with **`±15%` symmetric jitter**. Before probing, the controller queries Xray `StatsService`; if total traffic has not increased since the baseline (gateway is idle), the probe is skipped and rescheduled for the current backoff interval. Once a probe succeeds during active traffic, `ClearOverride` restores the primary outbound, resets queue/backoff state, and returns to `active`.
+  5. **Exhausted Cooldown State (`cooldown`) — 1h Cooldown**: When the primary and all relay candidates fail, the controller switches (after **`1s–5s` switch jitter**) to the terminal outbound (`blocked` or `direct`) and enters `cooldown` for **`1h` (`±10%` jitter)**. Recovery probes pause during cooldown; upon expiration, `ClearOverride` restores the primary outbound and returns to `active` (retrying after `1m` if `ClearOverride` fails).
 
-- **Status Inspection**:
-  Run `xray-proxya gateway status` (or `--json`) to inspect the `Failover Balancers` table showing each balancer's protocol, state (`active`, `confirming`, `fallback`, `inactive`), current target, transition timestamp/reason, and recovery probe status.
+- **Status Inspection (Rule-Centric View)**:
+  `xray-proxya gateway status` renders a **rule-centric** status view:
+  - **`Gateway Overview`**: Summarizes `Runtime` (state/mode, `nftables`, `IPv4 forward`, and `TUN` when applicable), `Topology` (WAN/NAT, Local, LAN and isolated interfaces), `DNS`, `Failover` (mode and summary, e.g., `passive │ ● all healthy` or `passive │ ▲ 1 confirming, 1 fallback, 2 cooldown`), `Staging` (when pending changes exist), and `Health`.
+  - **`Routing Rules`** & **`Domain & Dest Rules`**: Shows each `default`, `local`, `zone`, client rule, and `domain`/`dest` rule with its `Configured` target, live `Effective` target (e.g., `→ jp-relay (udp)` or `→ block` during failover), and `State` (`active`, `confirming`, `fallback (<elapsed>)`, `cooldown (<remaining>)`, `direct`, `block`, or `inactive`).
+  - Rule tables exceeding 15 rows keep abnormal rules visible and collapse extra healthy rows; pass **`--all`** to display every rule, or **`--json`** to inspect the full `runtime.failover` per-balancer snapshot.
 
 ### 11. Graceful TProxy Handover (`reload_drain`)
 In default `tproxy` mode, a standard `apply` restarts Xray and interrupts active long-lived connections. Configuring `reload_drain` enables in-process **A/B slot draining** inside `xray-proxya run` for zero-drop TProxy handovers:
@@ -536,6 +561,8 @@ xray-proxya gateway check
 
 ```bash
 xray-proxya gateway status
+xray-proxya gateway status --all
+xray-proxya gateway status --json
 xray-proxya gateway check
 ip addr show proxya-tun
 ip rule show
@@ -709,14 +736,15 @@ xray-proxya gateway export -w         # Write active/staged configuration back t
 xray-proxya apply                     # Compile gateway.conf and hot-reload runtime
 xray-proxya apply --hard              # Bypass reload_drain graceful handover and force hard restart
 
-# Advanced gateway.conf directives (TCP/UDP split, QUIC, passive failover, graceful reload)
+# Advanced gateway.conf directives (TCP/UDP split, QUIC, hierarchical failover, graceful reload)
 # set tcp_relay hk-relay              # Global default TCP target
 # set udp_relay hy2-relay             # Global default UDP target
 # set quic block                      # Global split QUIC policy (udp | tcp | block)
+# set relay_fallback order:jp-relay,sg-relay,direct  # Global fallback candidate chain
 # set failover passive                # Passive failover mode (passive | off)
 # set failover_probe_url https://www.gstatic.com/generate_204
 # set reload_drain 300                # TProxy A/B slot drain timeout in seconds (0..86400)
-# mac 52:54:00:84:00:11 -> hk-relay tcp=hk-relay udp=hy2-relay quic=block
+# mac 52:54:00:84:00:11 -> hk-relay tcp=hk-relay udp=hy2-relay quic=block fallback=jp-relay,direct
 
 # DNS & Static Record Management (STAGING)
 xray-proxya gateway dns set --mode local --off
@@ -747,5 +775,7 @@ xray-proxya apply
 xray-proxya gateway up
 xray-proxya gateway check
 xray-proxya gateway status
+xray-proxya gateway status --all
+xray-proxya gateway status --json
 xray-proxya gateway down
 ```

@@ -141,6 +141,12 @@ Xray-Proxya 支持两种透明网关配置方式：
    ```
    `apply` 会自动检测并编译 `gateway.conf`，校验所有出站目标、端口映射与接口有效性，提交至 Staging，并热重载 Xray 多入站服务及 nftables 防火墙/策略路由规则。
 
+#### 3. `AUTO-CONFIG` 托管块与手写规则共存
+当通过 CLI（`gateway set` 等）或 TUI 修改网关设置时，`gateway.conf` 支持使用 `# >>> AUTO-CONFIG` 与 `# <<< AUTO-CONFIG` 界定的托管块实现程序化更新与手写配置的共存：
+- **托管块内部**：存放由 CLI/TUI 管理的全局标量 `set <key> <value>` 指令（如 `state`、`mode`、`relay`、`relay_fallback`、`failover`、`dns_mode` 等；`wan` 与 `lan_interfaces` 则通过 `def zone` 维护），以及 TUI 路由编辑器管理的 `local -> ...` / `zone <name> -> ...` 行。默认值的标量键会自动省略（`local` 与 `lan` 除外）。
+- **块外内容保留**：托管块之外的所有注释、`def zone`/`def device`/`def group`、客户端/域名/目的地址/端口映射/DNS/hosts 规则以及手写的 `local -> ...` / `zone ... -> ...` 均原样保留（块外手写的 `local`/`zone` 路由在 TUI 中为只读）。
+- **接管与冲突拦截**：尚未引入 `AUTO-CONFIG` 块的配置文件保持原有就地更新逻辑；一旦文件包含托管块（例如首次在 TUI 中编辑网关字段时自动接管），后续 CLI/TUI 标量写入只会修改块内指令。若此时块外仍出现受管 `set <key>` 指令（会导致生效值依赖行序），`xray-proxya apply`（含 `--force` 与 `--dry-run`）会直接阻断并报错，需将该行移入托管块内或删除后重试。
+
 ---
 
 ### 方式二：通过 CLI 命令行配置
@@ -293,7 +299,7 @@ hosts upstream-c.internal -> 10.0.82.21
 无需 FakeIP 与 GeoSite 数据库，网关支持直接按目的域名将 HTTP/TLS/QUIC 流量分流至指定 Relay、`direct` 或 `block`。启用域名规则后，Xray 会在网关入站自动开启 `routeOnly: true` 的流量嗅探（Sniffing），从而在不破坏真实 DNS 解析结果的前提下完成按域名路由。规则按声明顺序匹配：
 
 ```text
-# 语法：domain <pattern> -> <target>
+# 语法：domain <pattern> -> <target> [fallback=[random:|order:]<t1>[,<t2>...]]
 # 1. 后缀匹配（匹配 example.com 及 *.example.com；domain:example.com 会归一化为裸域名）
 domain example.com -> hk-relay
 
@@ -311,7 +317,7 @@ domain ads.example.net -> block
 ```
 
 > [!NOTE]
-> 仅支持裸域名（后缀）、`domain:`、`full:`、`keyword:`、`regexp:` 五种形式；明确拒绝 `geosite:`、`ext:`、纯 IP 字面量与通配符（如 `*.example.com`）。修改域名规则仅触发 Xray 配置重载，无需刷新 nftables。
+> 仅支持裸域名（后缀）、`domain:`、`full:`、`keyword:`、`regexp:` 五种形式；明确拒绝 `geosite:`、`ext:`、纯 IP 字面量与通配符（如 `*.example.com`）。支持附加 `fallback=...` 指定显式故障转移链（不继承全局 `set relay_fallback`），但不支持 `tcp=`/`udp=`/`quic=`。修改域名规则仅触发 Xray 配置重载，无需刷新 nftables。
 
 对应 CLI 命令（写入 STAGING，需 `xray-proxya apply` 生效）：
 ```bash
@@ -326,7 +332,7 @@ xray-proxya gateway domain clear
 按目的 IP/CIDR（可选协议及端口/端口范围）对**所有 LAN 客户端以及网关本机**的流量分流。与匹配客户端*源地址*的 `ip <cidr> -> ...` 不同，`dest` 匹配的是流量要去往的地方；无需嗅探载荷，因此适用于 WireGuard/UDP 等任意协议。规则按声明顺序匹配，优先级高于按设备、区域、默认策略以及按域名嗅探的 `domain` 规则：
 
 ```text
-# 语法：dest [tcp:|udp:]<ip|cidr>[:port|:lo-hi] -> <target>
+# 语法：dest [tcp:|udp:]<ip|cidr>[:port|:lo-hi] -> <target> [fallback=[random:|order:]<t1>[,<t2>...]]
 dest udp:13.192.127.108:51820 -> tky-relay      # 指定 UDP 端口走某个 Relay
 dest tcp:[2406:da14::1]:443   -> tky-relay      # IPv6 带端口时需加方括号
 dest udp:198.51.100.0/24:51820-51830 -> block   # 端口范围
@@ -339,7 +345,7 @@ dest 203.0.113.0/24           -> direct         # 所有协议，绕过 Relay
 > - 不写协议时，Relay 规则只拦截 TCP 与 UDP；ICMP 等其他协议仍按客户端原有策略处理。
 > - `dest` 规则在本机出站端点放行（outbound-endpoint bypass）之前判定，因此对网关本机流量同样生效。
 > - `dest` 仅在网关处于代理状态时生效：tproxy 模式由 nft 标记判定，tun 模式由 Xray 路由按目的 IP 判定；网关停用或处于 forward-only 时不拦截流量，`dest` 规则同样不生效。
-> - 目标 Relay 被禁用或不存在时，匹配流量会被丢弃（fail-closed），绝不会直连；代理故障的保护期间同样如此，但 `-> direct` 的规则仍保持直连。
+> - 目标 Relay 被禁用或不存在时，匹配流量会被丢弃（fail-closed），绝不会直连；代理故障的保护期间同样如此，但 `-> direct` 的规则仍保持直连。可通过 `fallback=...` 显式配置多候选故障转移链或 `,direct` 终结动作（`dest` 规则同样不继承全局 `set relay_fallback`）。
 > - 增删或修改规则会触发网关运行时重载（tproxy 模式刷新 nftables，tun 模式重载 Xray 路由）。暂不支持按规则的 `from=` 作用域。
 
 对应 CLI 命令（写入 STAGING，需 `xray-proxya apply` 生效）：
@@ -413,25 +419,44 @@ xray-proxya gateway dest clear
   - **限制**：`domain` 目的域名规则**不支持** `quic=` 选项；`local -> block quic=direct` 仍因 TCP 为 `block` 而被拒绝。
 
 ### 10. 被动故障转移 (Passive Failover)
-当网关使用 TCP/UDP 分流（`tcp=`/`udp=`）或规则级 QUIC 分流（`quic=<relay>`）时，系统为覆盖目标与主目标不同的路径生成单选择器均衡器（Balancer），并内置**零后台探测开销**的被动故障转移控制器：
+当网关处于 `proxy` 状态且 `failover` 为 `passive`（默认）时，系统为所有活跃的 Relay 路径（包括全局默认、`local`、`zone`、客户端规则、DNS 内部解析以及显式配置了 `fallback=` 的 `domain`/`dest` 规则）生成单选择器均衡器（Balancer），并由内置的**零后台探测**被动故障转移控制器按多候选链进行热切换管理：
 
-- **声明式参数配置**：
+- **全局参数与多候选回退链 DSL**：
   ```text
   # 故障转移模式：passive（默认，未配置时即启用）| off（关闭；on/auto 归一化为 passive，none/disabled 归一化为 off）
   set failover passive
 
   # 自定义确认与恢复探测 URL（默认 https://www.gstatic.com/generate_204；设为 off/none/"" 可恢复默认）
   set failover_probe_url https://www.gstatic.com/generate_204
+
+  # 全局默认故障转移链：set relay_fallback [random:|order:]<target1>[,<target2>...]
+  set relay hk-relay
+  set relay_fallback order:jp-relay,sg-relay,direct
+
+  # 规则级显式回退链（支持全部 8 种源规则以及 domain / dest 规则；省略策略前缀时默认为 random）
+  local -> hk-relay fallback=jp-relay,sg-relay
+  zone lan -> hk-relay udp=hy2-relay fallback=order:jp-relay,direct
+  mac 52:54:00:84:00:11 -> us-relay fallback=hk-relay,block
+  domain full:api.example.com -> hk-relay fallback=order:jp-relay,direct
+  dest udp:13.192.127.108:51820 -> tky-relay fallback=hk-relay,sg-relay
   ```
+  - **策略与终结动作**：`order:` 按声明顺序依次尝试候选节点；`random:`（省略策略前缀时的默认值）在严格有序前缀之后对剩余候选池随机洗牌尝试。列表末尾可附加单个终结动作 `block` 或 `direct`（不能出现在列表中间）；省略终结动作时默认 **Fail-Closed 为 `block`**。单值 `fallback=block` 或 `fallback=direct` 同样合法，重复的 Relay 别名会按首次出现顺序自动去重。
+  - **回退链解析顺序**：
+    - **源规则（`local` / `zone` / `device` / `group` / `mac` / `interface` / `ip` / `rule`）**：`协议覆盖 (tcp=/udp=/quic=)` → `规则主目标` → 若规则设置了显式 `fallback=`，则直接追加其候选链与终结动作并**阻断向上继承**；否则执行**层级向上隐式继承**：`所属 zone/interface 默认目标`（仅绑定了接口的 MAC/IP 客户端规则适用）→ `全局 set relay` → `全局 set relay_fallback` → `block`。其中在任意一层遇到 `direct` 或 `block` 时，回退链立即在此截断并以此作为终结动作。由协议覆盖、主目标及隐式上游层级继承得到的引导节点组成**严格有序前缀**，之后再按 `order`/`random` 策略消费 `fallback` 池。
+    - **`domain` 与 `dest` 规则**：**不参与**层级向上隐式继承。未写 `fallback=` 时仅使用自身目标并以 `block` 终结（Fail-Closed）；显式设置 `fallback=` 后按 `主目标 -> fallback 候选 -> 终结动作` 执行。
 
 - **工作原理与状态机**：
   1. **正常态 (`active`) — 零后台探测**：不配置 Xray `observatory` / `fallbackTag`，也不启动任何定时探测或后台轮询；仅在内存中旁路解析 Xray 运行日志中的真实隧道/拨号/握手错误（自动屏蔽普通访问日志、DNS NXDOMAIN、客户端主动取消及远端 HTTP 4xx/5xx 响应，并抑制冗余 `[Info]` 日志输出至标准输出/syslog）。
-  2. **确认态 (`confirming`) — 15s 内 3 次失败触发确认**：当受监控的覆盖出站（Override Outbound）在 **15 秒滑动窗口内累计 3 次**隧道/拨号/握手失败时，立即触发 **1 次**针对 `failover_probe_url` 的主动确认探测（超时 5 秒）。若确认探测成功（防误判），直接回到 `active` 状态。
-  3. **回退态 (`fallback`) — `RoutingService` 热切换**：确认探测失败后，控制器通过 Xray 本地 gRPC `RoutingService`（`OverrideBalancerTarget`）将受影响均衡器热切换至主目标（若主目标为 `direct` 则切至 `direct`，若主目标为 `block` 或失效节点则 Fail-Closed 切至 `blocked`），**全程不重启 Xray 进程**，也不中断其他正常连接。
-  4. **指数退避与有流量门控恢复**：进入 `fallback` 后，按 **`1 分钟 → 2 分钟 → 5 分钟 → 10 分钟`** 的指数退避周期安排恢复探测；每次到期前先查询 Xray `StatsService` 累计流量，若网关处于完全空闲状态则跳过探测并等待下一周期。一旦在活跃流量下恢复探测成功，立即通过 gRPC 清除覆盖（`ClearOverride`）切回原覆盖出站并停止所有恢复定时器。
+  2. **确认态 (`confirming`) — 15s 内 3 次失败触发确认**：当受监控均衡器当前正在使用的出站在 **15 秒滑动窗口内累计 3 次**隧道/拨号/握手失败时，立即触发 **1 次**针对 `failover_probe_url` 的主动确认探测（超时 **5 秒**）。若确认探测成功（防误判），立即回到原状态（`active` 或 `fallback`）。
+  3. **回退态 (`fallback`) — 候选链与 `RoutingService` 热切换**：确认探测失败后，控制器根据解析好的回退链初始化本轮候选队列（先按顺序排入有序前缀，再按 `order` 或 `random` 策略排入候选池），经过 **`1s–5s` 随机切换抖动（Jitter）** 后通过 Xray 本地 gRPC `RoutingService`（`OverrideBalancerTarget`）将受影响均衡器热切换至下一个可用候选节点，**全程不重启 Xray 进程**，也不中断其他正常连接。若当前候选节点后续再次在 15s 内失败 3 次且确认探测失败，控制器会沿队列继续顺延切换至下一候选节点。
+  4. **指数退避与有流量门控恢复**：处于 `fallback` 状态时，按 **`1 分钟 → 2 分钟 → 5 分钟 → 10 分钟`**（附带 **±15%** 随机抖动）的指数退避周期安排针对主目标的恢复探测；每次到期前先查询 Xray `StatsService` 累计流量，若网关处于完全空闲状态则跳过探测并按当前退避周期重新调度。一旦在活跃流量下主目标恢复探测成功，立即通过 gRPC `ClearOverride` 切回主出站、重置候选队列与退避计数，并停止恢复定时器回到 `active`。
+  5. **耗尽冷却态 (`cooldown`) — 1 小时冷却**：当主目标与候选队列中的所有 Relay 均失败耗尽后，控制器经 **`1s–5s` 随机抖动**将均衡器切换至终结目标（`blocked` 或 `direct`），并进入 **`1 小时`（±10% 抖动）** 的 `cooldown` 冷却期。冷却期间暂停恢复探测；冷却计时到期后，控制器自动调用 `ClearOverride` 将均衡器重置回主出站并恢复为 `active` 状态（若清除失败则按首个退避间隔 `1m` 重试）。
 
-- **状态查看**：
-  运行 `xray-proxya gateway status`（或 `--json`）可在底部的 `Failover Balancers` 表格中查看每个均衡器的协议、状态（`active` / `confirming` / `fallback` / `inactive`）、当前目标、切换时间、原因及恢复探测状态。
+- **状态查看（以规则为中心的视图）**：
+  运行 `xray-proxya gateway status` 时，输出采用**以规则为中心**的汇总视图：
+  - **`Gateway Overview`**：展示 `Runtime`（状态/模式、`nftables`、`IPv4 forward` 以及适用时的 `TUN`）、`Topology`（WAN/NAT、Local、LAN 与隔离接口）、`DNS`、`Failover`（运行模式与异常汇总，如 `passive │ ● all healthy` 或 `passive │ ▲ 1 confirming, 1 fallback, 2 cooldown`）、`Staging`（存在未提交变更时显示）与 `Health` 检查结果。
+  - **`Routing Rules`** 与 **`Domain & Dest Rules`**：逐条列出 `default`、`local`、`zone`、客户端规则以及 `domain`/`dest` 规则的 `Configured` 配置目标、`Effective` 当前实时生效目标（例如故障切换时显示 `→ jp-relay (udp)` 或 `→ block`）以及实时状态（`active`、`confirming`、`fallback (<已持续>)`、`cooldown (<剩余>)`、`direct`、`block`、`inactive`）。
+  - 规则总数超过 15 条时默认折叠多余的健康规则（始终保留异常规则），可加 **`--all`** 展开全部；如需查看每个底层均衡器的完整运行时快照，可运行 `xray-proxya gateway status --json`。
 
 ### 11. TProxy 平滑热重载 (`reload_drain`)
 在默认 `tproxy` 模式下，普通 `apply` 会重启 Xray 并短暂中断既有长连接。启用 `reload_drain` 后，`xray-proxya run` 进程内托管的双槽位（A/B Slot）监督器可实现**零断流热切换**：
@@ -536,6 +561,8 @@ xray-proxya gateway check
 
 ```bash
 xray-proxya gateway status
+xray-proxya gateway status --all
+xray-proxya gateway status --json
 xray-proxya gateway check
 ip addr show proxya-tun
 ip rule show
@@ -709,14 +736,15 @@ xray-proxya gateway export -w         # 将当前活跃/暂存配置写回 gatew
 xray-proxya apply                     # 自动编译 gateway.conf 并热重载运行态
 xray-proxya apply --hard              # 跳过 reload_drain 平滑移交，强制常规重启
 
-# gateway.conf 高级指令示例（协议分流 / QUIC / 被动故障转移 / 平滑热重载）
+# gateway.conf 高级指令示例（协议分流 / QUIC / 多级故障转移 / 平滑热重载）
 # set tcp_relay hk-relay              # 全局默认 TCP 节点
 # set udp_relay hy2-relay             # 全局默认 UDP 节点
 # set quic block                      # 全局分流 QUIC 策略 (udp | tcp | block)
+# set relay_fallback order:jp-relay,sg-relay,direct  # 全局故障转移候选链
 # set failover passive                # 被动故障转移模式 (passive | off)
 # set failover_probe_url https://www.gstatic.com/generate_204
 # set reload_drain 300                # TProxy A/B 槽位平滑排空秒数 (0..86400)
-# mac 52:54:00:84:00:11 -> hk-relay tcp=hk-relay udp=hy2-relay quic=block
+# mac 52:54:00:84:00:11 -> hk-relay tcp=hk-relay udp=hy2-relay quic=block fallback=jp-relay,direct
 
 # DNS & 静态解析管理 (STAGING)
 xray-proxya gateway dns set --mode local --off
@@ -747,5 +775,7 @@ xray-proxya apply
 xray-proxya gateway up
 xray-proxya gateway check
 xray-proxya gateway status
+xray-proxya gateway status --all
+xray-proxya gateway status --json
 xray-proxya gateway down
 ```
