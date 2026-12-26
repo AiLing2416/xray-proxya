@@ -1,6 +1,6 @@
 package buildinfo
 
-const Version = "0.5.8"
+const Version = "0.5.9"
 
 // GetVersion returns the application version string.
 // In slim builds, it appends the "-slim" suffix.
