@@ -300,8 +300,8 @@ func parseSet(line string, lineNum int, ast *ConfigAST) error {
 		return &ParseError{Line: lineNum, Msg: fmt.Sprintf("incomplete set directive %q: expected 'set <key> <value>'", line)}
 	}
 	key := strings.ToLower(fields[1])
-	idx := strings.Index(line, fields[1])
-	val := strings.TrimSpace(line[idx+len(fields[1]):])
+	afterSet := strings.TrimSpace(line[len(fields[0]):])
+	val := strings.TrimSpace(afterSet[len(fields[1]):])
 	ast.Sets = append(ast.Sets, SetAST{
 		Key:   key,
 		Value: val,

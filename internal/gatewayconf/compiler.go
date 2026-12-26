@@ -248,6 +248,11 @@ func Compile(ast *ConfigAST, opts ...CompileOption) (*config.GatewayConfig, erro
 	}
 
 	// 4. Process Global Settings (set ...)
+	type seenSetEntry struct {
+		key  string
+		line int
+	}
+	seenSets := make(map[string]seenSetEntry, len(ast.Sets))
 	var localExplicit *bool
 	var lanExplicit *bool
 	setRelayExplicit := false
@@ -256,6 +261,15 @@ func Compile(ast *ConfigAST, opts ...CompileOption) (*config.GatewayConfig, erro
 	for _, s := range ast.Sets {
 		k := strings.ToLower(strings.TrimSpace(s.Key))
 		v := strings.TrimSpace(s.Value)
+		canonKey := canonicalSetKey(k)
+		if prev, dup := seenSets[canonKey]; dup {
+			msg := fmt.Sprintf("duplicate set directive %q (previously defined at line %d)", k, prev.line)
+			if k != prev.key {
+				msg = fmt.Sprintf("duplicate set directive %q (conflicts with %q previously defined at line %d)", k, prev.key, prev.line)
+			}
+			return nil, &CompileError{Line: s.Line, Msg: msg}
+		}
+		seenSets[canonKey] = seenSetEntry{key: k, line: s.Line}
 		switch k {
 		case "state":
 			vLower := strings.ToLower(v)

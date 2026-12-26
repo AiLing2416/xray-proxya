@@ -73,10 +73,13 @@ func TestDeleteSetManagedKeyOnlyInsideBlock(t *testing.T) {
 	if c := DetectConflicts(out); len(c) != 1 {
 		t.Fatalf("expected remaining outside conflict, got %v", c)
 	}
-	// Unmanaged key still deletes everywhere (legacy).
+	// Unmanaged key outside AUTO-CONFIG is commented out (never deleted).
 	out2 := DeleteSet("set wan eth0\nset state proxy\n", "wan")
-	if strings.Contains(out2, "set wan") {
-		t.Fatalf("unmanaged wan line should be deleted:\n%s", out2)
+	if !strings.Contains(out2, "# set wan eth0") {
+		t.Fatalf("unmanaged wan line outside AUTO-CONFIG should be commented out:\n%s", out2)
+	}
+	if ast, err := Parse(out2); err != nil || len(ast.Sets) != 1 || ast.Sets[0].Key != "state" {
+		t.Fatalf("expected commented-out wan line to be inactive on parse, err=%v sets=%+v", err, ast)
 	}
 }
 

@@ -27,8 +27,14 @@ func TestCompileFailoverDirectives(t *testing.T) {
 			wantProbe: "http://10.0.82.1:18080/ip/plain",
 		},
 		{
-			name:      "aliases_on_and_auto",
-			conf:      "set failover on\nset failover auto\n",
+			name:      "alias_on",
+			conf:      "set failover on\n",
+			wantMode:  config.FailoverModePassive,
+			wantProbe: "",
+		},
+		{
+			name:      "alias_auto",
+			conf:      "set failover auto\n",
 			wantMode:  config.FailoverModePassive,
 			wantProbe: "",
 		},
@@ -40,13 +46,13 @@ func TestCompileFailoverDirectives(t *testing.T) {
 		},
 		{
 			name:      "reset_probe_url_quoted_empty",
-			conf:      "set failover_probe_url https://example.com/204\nset failover_probe_url \"\"\n",
+			conf:      "set failover_probe_url \"\"\n",
 			wantMode:  "",
 			wantProbe: "",
 		},
 		{
 			name:      "reset_probe_url_none",
-			conf:      "set failover_probe_url https://example.com/204\nset failover_probe_url none\n",
+			conf:      "set failover_probe_url none\n",
 			wantMode:  "",
 			wantProbe: "",
 		},
@@ -156,7 +162,10 @@ func TestUpdaterFailoverSetKeyAliases(t *testing.T) {
 	}
 
 	deleted := DeleteSet(updated, "failover")
-	if strings.Contains(deleted, "failover_mode") {
-		t.Fatalf("expected failover_mode to be deleted via alias 'failover', got:\n%s", deleted)
+	if !strings.Contains(deleted, "# set failover_mode off") {
+		t.Fatalf("expected failover_mode outside AUTO-CONFIG to be commented out via alias 'failover', got:\n%s", deleted)
+	}
+	if ast, err := Parse(deleted); err != nil || len(ast.Sets) != 1 || ast.Sets[0].Key != "failover_probe_url" {
+		t.Fatalf("expected commented-out failover_mode to be inactive on parse, err=%v sets=%+v", err, ast)
 	}
 }

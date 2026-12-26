@@ -41,10 +41,19 @@ local -> direct
 		t.Fatalf("expected newly added set to be at the end, got last line: %q", lastLine)
 	}
 
-	// 3. Delete key
+	// 3. Delete key outside AUTO-CONFIG comments it out instead of deleting
 	res3 := DeleteSet(res2, "wan")
-	if strings.Contains(res3, "set wan") {
-		t.Fatalf("expected 'set wan' to be deleted, got:\n%s", res3)
+	if !strings.Contains(res3, "# set wan eth0") {
+		t.Fatalf("expected 'set wan eth0' outside AUTO-CONFIG to be commented out, got:\n%s", res3)
+	}
+	if ast, err := Parse(res3); err != nil {
+		t.Fatalf("Parse failed after DeleteSet: %v", err)
+	} else {
+		for _, s := range ast.Sets {
+			if matchSetKey(s.Key, "wan") {
+				t.Fatalf("expected 'set wan' to be inactive after DeleteSet, still active: %+v", s)
+			}
+		}
 	}
 	if !strings.Contains(res3, "def zone wan eth0") {
 		t.Fatalf("def zone wan eth0 should remain untouched")
@@ -81,10 +90,13 @@ dns test.lan -> 10.0.0.1
 		t.Fatalf("expected router.lan to remain")
 	}
 
-	// 4. Clear records
+	// 4. Clear records outside AUTO-CONFIG comments them out
 	res4 := ClearDNSRecords(res3)
-	if strings.Contains(res4, "dns router.lan") {
-		t.Fatalf("expected all records to be cleared, got:\n%s", res4)
+	if !strings.Contains(res4, "# dns router.lan -> 10.0.82.1") {
+		t.Fatalf("expected dns record outside AUTO-CONFIG to be commented out, got:\n%s", res4)
+	}
+	if ast, err := Parse(res4); err != nil || len(ast.DNSRecords) != 0 {
+		t.Fatalf("expected zero active DNS records after clear, err=%v records=%+v", err, ast)
 	}
 	if !strings.Contains(res4, "def zone wan eth0") {
 		t.Fatalf("def zone should remain")
@@ -202,8 +214,8 @@ interface eth1 -> proxy
 		t.Fatalf("defs or local were unexpectedly removed:\n%s", res)
 	}
 
-	// Verify alias and client rules are cleared
-	for _, removed := range []string{
+	// Verify alias and client rules outside AUTO-CONFIG are commented out (never deleted)
+	for _, cleared := range []string{
 		"zone guest -> direct",
 		"device tv -> proxy",
 		"group streaming -> proxy",
@@ -211,9 +223,12 @@ interface eth1 -> proxy
 		"ip 10.0.0.0/24 -> direct",
 		"interface eth1 -> proxy",
 	} {
-		if strings.Contains(res, removed) {
-			t.Errorf("expected %q to be cleared from config, but it remains:\n%s", removed, res)
+		if !strings.Contains(res, "# "+cleared) {
+			t.Errorf("expected %q to be commented out, got:\n%s", cleared, res)
 		}
+	}
+	if ast, err := Parse(res); err != nil || len(ast.Rules) != 1 || ast.Rules[0].Kind != SubjectLocal {
+		t.Fatalf("expected only local rule to remain active, err=%v rules=%+v", err, ast)
 	}
 }
 
@@ -350,8 +365,19 @@ local -> direct
 	if !strings.Contains(updated, "set fail_open true") {
 		t.Errorf("expected fail_open updated to true:\n%s", updated)
 	}
-	if strings.Contains(updated, "bypass_countries") || strings.Contains(updated, "dns_servers") {
-		t.Errorf("expected cleared bypass_countries and dns_servers to be removed:\n%s", updated)
+	if !strings.Contains(updated, "# set bypass_countries CN") || !strings.Contains(updated, "# set dns_servers 1.1.1.1") {
+		t.Errorf("expected cleared bypass_countries and dns_servers outside AUTO-CONFIG to be commented out:\n%s", updated)
+	}
+	ast, err := Parse(updated)
+	if err != nil {
+		t.Fatalf("Parse(updated) failed: %v\n%s", err, updated)
+	}
+	compiled, err := Compile(ast)
+	if err != nil {
+		t.Fatalf("Compile(updated) failed: %v\n%s", err, updated)
+	}
+	if len(compiled.BypassCountries) != 0 || len(compiled.DNSServers) != 0 || !compiled.NATDisabled || !compiled.FailOpen || compiled.TProxyPort != 12345 {
+		t.Fatalf("compiled values mismatch after legacy update: %+v", compiled)
 	}
 }
 

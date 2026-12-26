@@ -124,7 +124,10 @@ func TestUpdater_DestRules(t *testing.T) {
 		t.Fatalf("delete failed:\n%s", deleted)
 	}
 	cleared := ClearDestRules(updated)
-	if strings.Contains(cleared, "dest ") || !strings.Contains(cleared, "zone lan -> direct") {
-		t.Fatalf("clear failed:\n%s", cleared)
+	if !strings.Contains(cleared, "# dest udp:13.192.127.108:51820 -> b") || !strings.Contains(cleared, "# dest 8.8.8.8:443 -> direct") || !strings.Contains(cleared, "zone lan -> direct") {
+		t.Fatalf("clear outside AUTO-CONFIG should comment out dest lines:\n%s", cleared)
+	}
+	if ast, err := Parse(cleared); err != nil || len(ast.DestRules) != 0 {
+		t.Fatalf("expected zero active dest rules after clear, err=%v rules=%+v", err, ast)
 	}
 }

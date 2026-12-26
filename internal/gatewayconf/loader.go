@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -13,9 +14,9 @@ import (
 func updateGatewayContent(content string, gw *config.GatewayConfig) string {
 	// Stage 1: scalar `set` keys are owned by the AUTO-CONFIG managed block.
 	// Files without a block keep the legacy in-place semantics (existing
-	// lines updated, missing lines appended) so published configs and other
-	// writers are unaffected; the TUI gateway editor adopts the block
-	// explicitly via AdoptAutoConfig on first edit.
+	// lines updated, cleared lines commented out outside AUTO-CONFIG) so
+	// published configs and other writers are unaffected; the TUI gateway
+	// editor adopts the block explicitly via AdoptAutoConfig on first edit.
 	if HasAutoConfig(content) {
 		content = SyncAutoConfig(content, gw)
 		content = UpsertZoneInterfaces(content, gw)
@@ -27,26 +28,34 @@ func updateGatewayContent(content string, gw *config.GatewayConfig) string {
 	// gateway.conf directly. The compiled GatewayConfig expands them
 	// (device/group -> mac rules), so writing them back unconditionally
 	// would duplicate lines. Only rewrite them when the caller actually changed them.
-	curRules, curDNS, curDomainRules, curDestRules := compiledDeclaratives(content)
-	if !reflect.DeepEqual(curRules, gw.Rules) {
+	curRules, curDNS, curDomainRules, curDestRules, ok := compiledDeclaratives(content)
+	if !ok {
+		return content
+	}
+	if !slicesEqual(curRules, gw.Rules) {
 		content = ClearRules(content)
 		for _, r := range gw.Rules {
 			content = UpdateRule(content, r)
 		}
 	}
-	if !reflect.DeepEqual(curDNS, gw.DNSRecords) {
+	if !dnsMapsEqual(curDNS, gw.DNSRecords) {
 		content = ClearDNSRecords(content)
-		for d, ips := range gw.DNSRecords {
-			content = UpdateDNSRecord(content, d, ips)
+		domains := make([]string, 0, len(gw.DNSRecords))
+		for d := range gw.DNSRecords {
+			domains = append(domains, d)
+		}
+		sort.Strings(domains)
+		for _, d := range domains {
+			content = UpdateDNSRecord(content, d, gw.DNSRecords[d])
 		}
 	}
-	if !reflect.DeepEqual(curDomainRules, gw.DomainRules) {
+	if !slicesEqual(curDomainRules, gw.DomainRules) {
 		content = ClearDomainRules(content)
 		for _, dr := range gw.DomainRules {
 			content = UpdateDomainRule(content, dr)
 		}
 	}
-	if !reflect.DeepEqual(curDestRules, gw.DestRules) {
+	if !slicesEqual(curDestRules, gw.DestRules) {
 		content = ClearDestRules(content)
 		for _, dr := range gw.DestRules {
 			content = UpdateDestRule(content, dr)
@@ -89,10 +98,8 @@ func updateGatewayContentLegacy(content string, gw *config.GatewayConfig) string
 	}
 	if gw.NATDisabled {
 		content = UpdateSetIfExists(content, "nat", "false")
-		content = UpdateSetIfExists(content, "nat_disabled", "true")
 	} else {
 		content = UpdateSetIfExists(content, "nat", "true")
-		content = UpdateSetIfExists(content, "nat_disabled", "false")
 	}
 	if gw.TProxyPort > 0 {
 		content = UpdateSetIfExists(content, "tproxy_port", strconv.Itoa(gw.TProxyPort))
@@ -262,16 +269,30 @@ func init() {
 }
 
 // compiledDeclaratives compiles content and returns its effective rules, DNS
-// records, and domain rules. On any error it returns nils, which makes callers
-// treat the content as changed.
-func compiledDeclaratives(content string) ([]config.GatewayRule, map[string][]string, []config.GatewayDomainRule, []config.GatewayDestRule) {
+// records, domain rules, and dest rules. On any parse/compile error it returns
+// ok=false so callers do not wipe or comment out existing declaratives.
+func compiledDeclaratives(content string) ([]config.GatewayRule, map[string][]string, []config.GatewayDomainRule, []config.GatewayDestRule, bool) {
 	ast, err := Parse(content)
 	if err != nil {
-		return nil, nil, nil, nil
+		return nil, nil, nil, nil, false
 	}
 	gw, err := Compile(ast)
 	if err != nil || gw == nil {
-		return nil, nil, nil, nil
+		return nil, nil, nil, nil, false
 	}
-	return gw.Rules, gw.DNSRecords, gw.DomainRules, gw.DestRules
+	return gw.Rules, gw.DNSRecords, gw.DomainRules, gw.DestRules, true
+}
+
+func slicesEqual[T any](a, b []T) bool {
+	if len(a) == 0 && len(b) == 0 {
+		return true
+	}
+	return reflect.DeepEqual(a, b)
+}
+
+func dnsMapsEqual(a, b map[string][]string) bool {
+	if len(a) == 0 && len(b) == 0 {
+		return true
+	}
+	return reflect.DeepEqual(a, b)
 }

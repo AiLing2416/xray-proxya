@@ -200,8 +200,11 @@ domain full:api.example.com -> direct
 		!strings.Contains(afterClearRules, "domain openai.com -> relay-c") {
 		t.Fatalf("ClearRules unexpectedly removed domain rules:\n%s", afterClearRules)
 	}
-	if strings.Contains(afterClearRules, "mac 52:54:00:83:00:11") {
-		t.Fatalf("ClearRules should have removed mac rule:\n%s", afterClearRules)
+	if !strings.Contains(afterClearRules, "# mac 52:54:00:83:00:11 -> direct") {
+		t.Fatalf("ClearRules should have commented out mac rule outside AUTO-CONFIG:\n%s", afterClearRules)
+	}
+	if ast, err := Parse(afterClearRules); err != nil || len(ast.Rules) != 1 || ast.Rules[0].Kind != SubjectLocal {
+		t.Fatalf("ClearRules should leave only local rule active, err=%v rules=%+v", err, ast)
 	}
 
 	// DeleteDomainRule canonical matching
@@ -213,10 +216,15 @@ domain full:api.example.com -> direct
 		t.Fatalf("DeleteDomainRule unexpectedly removed full:api.example.com:\n%s", afterDel)
 	}
 
-	// ClearDomainRules removes only domain rules, preserving defs, sets, dns, client rules
+	// ClearDomainRules comments out domain rules outside AUTO-CONFIG, preserving defs, sets, dns, client rules
 	afterClearDom := ClearDomainRules(updated)
-	if strings.Contains(afterClearDom, "domain ") {
-		t.Fatalf("ClearDomainRules left domain lines:\n%s", afterClearDom)
+	if !strings.Contains(afterClearDom, "# domain example.com -> relay-c") ||
+		!strings.Contains(afterClearDom, "# domain full:api.example.com -> direct") ||
+		!strings.Contains(afterClearDom, "# domain openai.com -> relay-c") {
+		t.Fatalf("ClearDomainRules should comment out domain lines outside AUTO-CONFIG:\n%s", afterClearDom)
+	}
+	if ast, err := Parse(afterClearDom); err != nil || len(ast.DomainRules) != 0 {
+		t.Fatalf("ClearDomainRules left active domain rules, err=%v rules=%+v", err, ast)
 	}
 	for _, keep := range []string{
 		"# Gateway config",

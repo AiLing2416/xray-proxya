@@ -2,6 +2,7 @@ package gatewayconf
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 
 	"xray-proxya/internal/config"
@@ -247,7 +248,11 @@ func DetectConflicts(content string) []string {
 		}
 		canon := canonicalManagedKey(key)
 		if _, dup := seen[canon]; !dup {
-			out = append(out, fmt.Sprintf("line %d: set %s outside AUTO-CONFIG block", i+1, canon))
+			if key != canon {
+				out = append(out, fmt.Sprintf("line %d: set %s (via %s) outside AUTO-CONFIG block", i+1, canon, key))
+			} else {
+				out = append(out, fmt.Sprintf("line %d: set %s outside AUTO-CONFIG block", i+1, canon))
+			}
 			seen[canon] = i + 1
 		}
 	}
@@ -302,71 +307,264 @@ func SyncAutoConfig(content string, gw *config.GatewayConfig) string {
 	return joinLines(out)
 }
 
-// UpsertZoneInterfaces rewrites (or creates) `def zone <name> <ifaces...>`
-// lines for the wan/lan zones, preserving other zone options (subnet=) and
-// isolating the guest zone when isolate holds. It never touches `set wan` /
-// `set lan_interfaces` lines (those remain read-compat shims).
+// UpsertZoneInterfaces updates `def zone <name> <ifaces...>` lines for the
+// wan/lan/guest zones when gw's zone interfaces actually changed, preserving
+// extra zone options (e.g. subnet=), indentation, inline comments, and any
+// custom zones. Hand-written `def zone` lines outside AUTO-CONFIG are never
+// deleted: when a zone's interfaces are cleared, the line is commented out
+// outside AUTO-CONFIG (and deleted only when strictly inside AUTO-CONFIG).
+// It never touches `set wan` / `set lan_interfaces` lines (read-compat shims).
 func UpsertZoneInterfaces(content string, gw *config.GatewayConfig) string {
 	if gw == nil {
 		return content
 	}
-	lines := splitLines(content)
 
 	lanIfaces := gw.EffectiveLANInterfaces()
-	isoSet := map[string]bool{}
-	for _, s := range gw.EffectiveIsolatedInterfaces() {
-		isoSet[s] = true
-	}
-	var normalLAN, isoLAN []string
-	for _, iface := range lanIfaces {
-		if isoSet[iface] {
-			isoLAN = append(isoLAN, iface)
-		} else {
-			normalLAN = append(normalLAN, iface)
+	isoIfaces := gw.EffectiveIsolatedInterfaces()
+
+	// Fast no-op: if the existing def zone lines in content already express the
+	// exact WAN, LAN, and isolated interface sets of gw, leave all def zone
+	// lines completely untouched (preserving custom zones, subnet=, comments).
+	var existingAST *ConfigAST
+	if ast, err := Parse(content); err == nil && ast != nil {
+		existingAST = ast
+		if zoneDefsMatchConfig(ast.Zones, gw.WANInterface, lanIfaces, isoIfaces) {
+			return content
 		}
 	}
 
-	setZone := func(name string, rendered string) {
-		for i, line := range lines {
-			t := strings.TrimSpace(line)
-			if strings.HasPrefix(t, "#") || t == "" {
+	lines := splitLines(content)
+
+	isoSet := map[string]bool{}
+	for _, s := range isoIfaces {
+		isoSet[s] = true
+	}
+
+	// Interfaces already covered by custom non-wan/non-lan/non-guest zones
+	// should not be duplicated into def zone lan / def zone guest.
+	customNormal := map[string]bool{}
+	customIso := map[string]bool{}
+	if existingAST != nil {
+		for _, z := range existingAST.Zones {
+			zLow := strings.ToLower(z.Name)
+			if zLow == "wan" || zLow == "lan" || zLow == "guest" {
 				continue
 			}
-			f := strings.Fields(t)
-			if len(f) >= 3 && strings.EqualFold(f[0], "def") && strings.EqualFold(f[1], "zone") && strings.EqualFold(f[2], name) {
-				lines[i] = rendered
+			for _, iface := range z.Interfaces {
+				if z.Isolate {
+					customIso[iface] = true
+				} else {
+					customNormal[iface] = true
+				}
+			}
+		}
+	}
+
+	var normalLAN, isoLAN []string
+	for _, iface := range lanIfaces {
+		if isoSet[iface] {
+			if !customIso[iface] {
+				isoLAN = append(isoLAN, iface)
+			}
+		} else {
+			if !customNormal[iface] {
+				normalLAN = append(normalLAN, iface)
+			}
+		}
+	}
+
+	upsertZone := func(name string, ifaces []string, wantIsolate *bool) {
+		for i, line := range lines {
+			if matchDefZoneLine(line, name) {
+				lines[i] = rewriteZoneLine(line, ifaces, wantIsolate)
 				return
 			}
+		}
+		rendered := "def zone " + name + " " + strings.Join(ifaces, ", ")
+		if wantIsolate != nil && *wantIsolate {
+			rendered += " isolate=true"
 		}
 		lines = appendNonEmptyLine(lines, rendered)
 	}
 
 	if gw.WANInterface != "" {
-		setZone("wan", "def zone wan "+gw.WANInterface)
+		upsertZone("wan", []string{gw.WANInterface}, nil)
 	} else {
-		lines = deleteZoneLine(lines, "wan")
+		lines = invalidateZoneLine(lines, "wan")
 	}
-	if len(normalLAN) > 0 {
-		setZone("lan", "def zone lan "+strings.Join(normalLAN, ", "))
-	} else {
-		lines = deleteZoneLine(lines, "lan")
-	}
-	if len(isoLAN) > 0 {
-		zoneName := "guest"
-		if len(normalLAN) == 0 {
-			zoneName = "lan"
+
+	boolFalse := false
+	boolTrue := true
+	switch {
+	case len(normalLAN) > 0:
+		upsertZone("lan", normalLAN, &boolFalse)
+		if len(isoLAN) > 0 {
+			upsertZone("guest", isoLAN, &boolTrue)
+		} else if len(isoIfaces) == 0 {
+			lines = invalidateZoneLine(lines, "guest")
 		}
-		setZone(zoneName, "def zone "+zoneName+" "+strings.Join(isoLAN, ", ")+" isolate=true")
+	case len(isoLAN) > 0:
+		// If a guest zone already exists and lan doesn't, keep using guest;
+		// otherwise update lan in place (preserving subnet= etc.) without
+		// deleting and re-appending.
+		hasLAN := hasActiveDefZoneLine(lines, "lan")
+		hasGuest := hasActiveDefZoneLine(lines, "guest")
+		if hasGuest && !hasLAN {
+			upsertZone("guest", isoLAN, &boolTrue)
+		} else {
+			upsertZone("lan", isoLAN, &boolTrue)
+			if hasGuest {
+				lines = invalidateZoneLine(lines, "guest")
+			}
+		}
+	default:
+		if len(lanIfaces) == 0 {
+			lines = invalidateZoneLine(lines, "lan")
+			lines = invalidateZoneLine(lines, "guest")
+		}
 	}
+
 	return joinLines(lines)
 }
 
-func deleteZoneLine(lines []string, name string) []string {
-	var out []string
+func zoneDefsMatchConfig(zones []ZoneDef, wan string, lanIfaces, isoIfaces []string) bool {
+	var curWAN string
+	var curLAN []string
+	seenLAN := map[string]bool{}
+	var curIso []string
+	seenIso := map[string]bool{}
+
+	for _, z := range zones {
+		if strings.EqualFold(z.Name, "wan") {
+			if len(z.Interfaces) > 0 {
+				curWAN = z.Interfaces[0]
+			}
+			continue
+		}
+		for _, iface := range z.Interfaces {
+			if !seenLAN[iface] {
+				seenLAN[iface] = true
+				curLAN = append(curLAN, iface)
+			}
+			if z.Isolate && !seenIso[iface] {
+				seenIso[iface] = true
+				curIso = append(curIso, iface)
+			}
+		}
+	}
+	if curWAN != wan {
+		return false
+	}
+	return equalStringSets(curLAN, lanIfaces) && equalStringSets(curIso, isoIfaces)
+}
+
+func equalStringSets(a, b []string) bool {
+	sa := append([]string(nil), a...)
+	sb := append([]string(nil), b...)
+	sort.Strings(sa)
+	sort.Strings(sb)
+	if len(sa) != len(sb) {
+		return false
+	}
+	for i := range sa {
+		if sa[i] != sb[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func matchDefZoneLine(line, name string) bool {
+	t := strings.TrimSpace(line)
+	if t == "" || strings.HasPrefix(t, "#") {
+		return false
+	}
+	if idx := strings.Index(t, "#"); idx >= 0 {
+		t = strings.TrimSpace(t[:idx])
+	}
+	f := strings.Fields(t)
+	return len(f) >= 3 && strings.EqualFold(f[0], "def") && strings.EqualFold(f[1], "zone") && strings.EqualFold(f[2], name)
+}
+
+func hasActiveDefZoneLine(lines []string, name string) bool {
 	for _, line := range lines {
-		t := strings.TrimSpace(line)
-		f := strings.Fields(t)
-		if len(f) >= 3 && strings.EqualFold(f[0], "def") && strings.EqualFold(f[1], "zone") && strings.EqualFold(f[2], name) {
+		if matchDefZoneLine(line, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// rewriteZoneLine updates the interface list (and optionally isolate=) of an
+// existing `def zone <name> ...` line while preserving indentation, extra zone
+// options such as `subnet=`, and any trailing inline `# comment`.
+func rewriteZoneLine(line string, ifaces []string, wantIsolate *bool) string {
+	leadingWS := getLeadingWhitespace(line)
+	rest := line[len(leadingWS):]
+
+	codeStr := strings.TrimSpace(rest)
+	commentPart := ""
+	if idx := strings.Index(rest, "#"); idx >= 0 {
+		trimmedCode := strings.TrimRight(rest[:idx], " \t")
+		codeStr = trimmedCode
+		commentPart = rest[len(trimmedCode):]
+	}
+
+	fields := strings.Fields(codeStr)
+	if len(fields) < 3 {
+		return line
+	}
+	zoneName := fields[2]
+	normArgs := normalizeKeyValueTokens(fields[3:])
+
+	var extraOpts []string
+	hasIsolate := false
+	for _, arg := range normArgs {
+		low := strings.ToLower(arg)
+		if low == "isolate" || strings.HasPrefix(low, "isolate=") {
+			if wantIsolate == nil {
+				extraOpts = append(extraOpts, arg)
+			} else if *wantIsolate {
+				if !hasIsolate {
+					extraOpts = append(extraOpts, "isolate=true")
+					hasIsolate = true
+				}
+			}
+			continue
+		}
+		if strings.Contains(arg, "=") {
+			extraOpts = append(extraOpts, arg)
+		}
+	}
+	if wantIsolate != nil && *wantIsolate && !hasIsolate {
+		extraOpts = append(extraOpts, "isolate=true")
+	}
+
+	var b strings.Builder
+	b.WriteString(leadingWS)
+	b.WriteString("def zone ")
+	b.WriteString(zoneName)
+	b.WriteString(" ")
+	b.WriteString(strings.Join(ifaces, ", "))
+	for _, opt := range extraOpts {
+		b.WriteString(" ")
+		b.WriteString(opt)
+	}
+	b.WriteString(commentPart)
+	return b.String()
+}
+
+// invalidateZoneLine comments out matching `def zone <name>` lines outside the
+// AUTO-CONFIG block and deletes them only when strictly inside AUTO-CONFIG.
+func invalidateZoneLine(lines []string, name string) []string {
+	begin, end := autoConfigSpan(lines)
+	var out []string
+	for i, line := range lines {
+		if matchDefZoneLine(line, name) {
+			if isInsideAutoConfig(lines, i, begin, end) {
+				continue
+			}
+			out = append(out, commentOutLine(line))
 			continue
 		}
 		out = append(out, line)

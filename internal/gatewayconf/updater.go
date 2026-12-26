@@ -14,45 +14,81 @@ import (
 // prioritizing in-place replacement of existing directives, appending new items
 // at the end, and strictly preserving all comments, blank lines, and 'def' directives.
 
-func matchSetKey(field, targetKey string) bool {
-	f := strings.ToLower(strings.TrimSpace(field))
-	t := strings.ToLower(strings.TrimSpace(targetKey))
-	if f == t {
-		return true
+func canonicalSetKey(key string) string {
+	k := strings.ToLower(strings.TrimSpace(key))
+	switch k {
+	case "nat", "nat_disabled":
+		return "nat"
+	case "tun", "tun_enabled":
+		return "tun"
+	case "wan", "wan_interface":
+		return "wan"
+	case "tproxy_port", "tproxy":
+		return "tproxy_port"
+	case "relay", "relay_alias":
+		return "relay"
+	case "tcp_relay", "tcp_relay_alias":
+		return "tcp_relay"
+	case "udp_relay", "udp_relay_alias":
+		return "udp_relay"
+	case "quic", "quic_policy":
+		return "quic"
+	case "failover", "failover_mode":
+		return "failover"
+	case "local", "local_enabled":
+		return "local"
+	case "lan", "lan_enabled":
+		return "lan"
+	case "lan_interfaces", "lan_interface":
+		return "lan_interfaces"
+	case "fail_open", "failopen":
+		return "fail_open"
+	case "bootstrap_dns", "dns_bootstrap":
+		return "bootstrap_dns"
+	default:
+		return k
 	}
-	canon := func(k string) string {
-		switch k {
-		case "tun", "tun_enabled":
-			return "tun"
-		case "wan", "wan_interface":
-			return "wan"
-		case "tproxy_port", "tproxy":
-			return "tproxy_port"
-		case "relay", "relay_alias":
-			return "relay"
-		case "tcp_relay", "tcp_relay_alias":
-			return "tcp_relay"
-		case "udp_relay", "udp_relay_alias":
-			return "udp_relay"
-		case "quic", "quic_policy":
-			return "quic"
-		case "failover", "failover_mode":
-			return "failover"
-		case "local", "local_enabled":
-			return "local"
-		case "lan", "lan_enabled":
-			return "lan"
-		case "lan_interfaces", "lan_interface":
-			return "lan_interfaces"
-		case "fail_open", "failopen":
-			return "fail_open"
-		case "bootstrap_dns", "dns_bootstrap":
-			return "bootstrap_dns"
-		default:
-			return k
+}
+
+func matchSetKey(field, targetKey string) bool {
+	return canonicalSetKey(field) == canonicalSetKey(targetKey)
+}
+
+// adaptSetValue adjusts val when writing a set directive under destKey when the
+// caller supplied val for srcKey (inverting boolean values between "nat" and
+// "nat_disabled").
+func adaptSetValue(srcKey, destKey, val string) string {
+	s := strings.ToLower(strings.TrimSpace(srcKey))
+	d := strings.ToLower(strings.TrimSpace(destKey))
+	if (s == "nat" && d == "nat_disabled") || (s == "nat_disabled" && d == "nat") {
+		if b, err := parseBoolValue(val); err == nil {
+			return boolStr(!b)
 		}
 	}
-	return canon(f) == canon(t)
+	return val
+}
+
+// commentOutLine converts an active directive line into a comment, preserving
+// leading whitespace and original directive text.
+func commentOutLine(line string) string {
+	leadingWS := getLeadingWhitespace(line)
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+		return line
+	}
+	return leadingWS + "# " + trimmed
+}
+
+// isInsideAutoConfig reports whether line index i lies strictly inside the
+// AUTO-CONFIG managed block (excluding the begin/end marker lines themselves).
+func isInsideAutoConfig(lines []string, i, begin, end int) bool {
+	if begin < 0 || i <= begin || i > end {
+		return false
+	}
+	if i == end && strings.HasPrefix(strings.TrimSpace(lines[end]), AutoConfigEnd) {
+		return false
+	}
+	return true
 }
 
 // UpdateSet updates or appends a 'set <key> <value>' directive.
@@ -63,7 +99,8 @@ func matchSetKey(field, targetKey string) bool {
 // hand-written lines outside the block are never touched, so CLI writers
 // can no longer create outside-block conflicts. Files without a block keep
 // the legacy first-match/append behaviour, and unmanaged keys (e.g. wan,
-// lan_interfaces) behave exactly as before.
+// lan_interfaces) behave exactly as before. Any extra duplicate matching lines
+// are deleted if strictly inside AUTO-CONFIG or commented out if outside.
 func UpdateSet(content string, key string, value string) string {
 	if strings.ContainsAny(key, "\r\n") || strings.ContainsAny(value, "\r\n") {
 		return content
@@ -74,55 +111,76 @@ func UpdateSet(content string, key string, value string) string {
 		return DeleteSet(content, targetKey)
 	}
 	lines := splitLines(content)
-	if begin, end := autoConfigSpan(lines); begin >= 0 && IsManagedSetKey(targetKey) {
+	begin, end := autoConfigSpan(lines)
+	if begin >= 0 && IsManagedSetKey(targetKey) {
 		canon := canonicalManagedKey(targetKey)
-		for i := begin + 1; i < end; i++ {
-			line := lines[i]
-			trimmed := strings.TrimSpace(line)
-			if trimmed == "" || strings.HasPrefix(trimmed, "#") || isDefLine(trimmed) {
-				continue
+		writeVal := adaptSetValue(targetKey, canon, targetVal)
+		rendered := fmt.Sprintf("set %s %s", canon, writeVal)
+		var out []string
+		found := false
+		for i, line := range lines {
+			if isInsideAutoConfig(lines, i, begin, end) {
+				trimmed := strings.TrimSpace(line)
+				if trimmed != "" && !strings.HasPrefix(trimmed, "#") && !isDefLine(trimmed) {
+					fields := strings.Fields(trimmed)
+					if len(fields) >= 2 && strings.EqualFold(fields[0], "set") && matchSetKey(fields[1], canon) {
+						if !found {
+							out = append(out, rendered)
+							found = true
+						}
+						continue
+					}
+				}
 			}
-			fields := strings.Fields(trimmed)
-			if len(fields) >= 2 && strings.EqualFold(fields[0], "set") && matchSetKey(fields[1], canon) {
-				lines[i] = fmt.Sprintf("set %s %s", canon, targetVal)
-				return joinLines(lines)
+			if !found && i == end && strings.HasPrefix(strings.TrimSpace(lines[end]), AutoConfigEnd) {
+				out = append(out, rendered)
+				found = true
 			}
+			out = append(out, line)
 		}
-		newLine := fmt.Sprintf("set %s %s", canon, targetVal)
-		out := append([]string{}, lines[:end]...)
-		out = append(out, newLine)
-		out = append(out, lines[end:]...)
+		if !found {
+			out = append(out, rendered)
+		}
 		return joinLines(out)
 	}
 	newLine := fmt.Sprintf("set %s %s", targetKey, targetVal)
 	found := false
+	var out []string
 	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "#") || trimmed == "" {
-			continue
-		}
-		// CLI/TUI must never touch any def directives
-		if isDefLine(trimmed) {
+		if strings.HasPrefix(trimmed, "#") || trimmed == "" || isDefLine(trimmed) {
+			out = append(out, line)
 			continue
 		}
 		fields := strings.Fields(trimmed)
 		if len(fields) >= 2 && strings.EqualFold(fields[0], "set") && matchSetKey(fields[1], targetKey) {
-			leadingWS := getLeadingWhitespace(line)
-			lines[i] = leadingWS + fmt.Sprintf("set %s %s", strings.ToLower(fields[1]), targetVal)
-			found = true
-			break
+			if !found {
+				leadingWS := getLeadingWhitespace(line)
+				existingKey := strings.ToLower(fields[1])
+				writeVal := adaptSetValue(targetKey, existingKey, targetVal)
+				out = append(out, leadingWS+fmt.Sprintf("set %s %s", existingKey, writeVal))
+				found = true
+			} else if isInsideAutoConfig(lines, i, begin, end) {
+				continue
+			} else {
+				out = append(out, commentOutLine(line))
+			}
+			continue
 		}
+		out = append(out, line)
 	}
 
 	if !found {
-		lines = appendNonEmptyLine(lines, newLine)
+		out = appendNonEmptyLine(out, newLine)
 	}
 
-	return joinLines(lines)
+	return joinLines(out)
 }
 
 // UpdateSetIfExists updates an existing 'set <key> <value>' directive in-place.
-// If the directive does not already exist, it returns content untouched without appending.
+// If the directive does not already exist, it returns content untouched without
+// appending. Any extra duplicate matching lines are deleted if strictly inside
+// AUTO-CONFIG or commented out if outside.
 func UpdateSetIfExists(content string, key string, value string) string {
 	if strings.ContainsAny(key, "\r\n") || strings.ContainsAny(value, "\r\n") {
 		return content
@@ -134,30 +192,49 @@ func UpdateSetIfExists(content string, key string, value string) string {
 	}
 
 	lines := splitLines(content)
+	begin, end := autoConfigSpan(lines)
+	inBlockOnly := begin >= 0 && IsManagedSetKey(targetKey)
 	found := false
+	var out []string
 	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "#") || trimmed == "" || isDefLine(trimmed) {
+			out = append(out, line)
 			continue
 		}
 		fields := strings.Fields(trimmed)
 		if len(fields) >= 2 && strings.EqualFold(fields[0], "set") && matchSetKey(fields[1], targetKey) {
-			leadingWS := getLeadingWhitespace(line)
-			lines[i] = leadingWS + fmt.Sprintf("set %s %s", strings.ToLower(fields[1]), targetVal)
-			found = true
-			break
+			if inBlockOnly && !isInsideAutoConfig(lines, i, begin, end) {
+				out = append(out, line)
+				continue
+			}
+			if !found {
+				leadingWS := getLeadingWhitespace(line)
+				existingKey := strings.ToLower(fields[1])
+				writeVal := adaptSetValue(targetKey, existingKey, targetVal)
+				out = append(out, leadingWS+fmt.Sprintf("set %s %s", existingKey, writeVal))
+				found = true
+			} else if isInsideAutoConfig(lines, i, begin, end) {
+				continue
+			} else {
+				out = append(out, commentOutLine(line))
+			}
+			continue
 		}
+		out = append(out, line)
 	}
 	if !found {
 		return content
 	}
-	return joinLines(lines)
+	return joinLines(out)
 }
 
-// DeleteSet removes any active 'set <key> ...' directive. For AUTO-CONFIG
-// managed keys in an adopted file only the block-internal line is removed;
-// outside lines stay verbatim (and remain apply-blocking conflicts until the
-// user resolves them). Unadopted files and unmanaged keys delete as before.
+// DeleteSet invalidates any active 'set <key> ...' directive.
+//   - Strictly inside the AUTO-CONFIG managed block: the line is deleted.
+//   - Outside AUTO-CONFIG for a managed key in an adopted file: preserved
+//     verbatim so DetectConflicts continues to report the conflict.
+//   - Outside AUTO-CONFIG in unadopted files or for unmanaged keys: commented
+//     out (preserving the original directive text as a comment, never deleted).
 func DeleteSet(content string, key string) string {
 	targetKey := strings.ToLower(strings.TrimSpace(key))
 	lines := splitLines(content)
@@ -172,10 +249,14 @@ func DeleteSet(content string, key string) string {
 		}
 		fields := strings.Fields(trimmed)
 		if len(fields) >= 2 && strings.EqualFold(fields[0], "set") && matchSetKey(fields[1], targetKey) {
-			if inBlockOnly && (i < begin || i > end) {
+			if isInsideAutoConfig(lines, i, begin, end) {
+				continue
+			}
+			if inBlockOnly {
 				result = append(result, line)
 				continue
 			}
+			result = append(result, commentOutLine(line))
 			continue
 		}
 		result = append(result, line)
@@ -324,28 +405,37 @@ func DeleteDNSRecord(content string, domain string) string {
 	return joinLines(result)
 }
 
-// ClearDNSRecords removes all active static DNS record lines.
+// ClearDNSRecords clears all active static DNS record lines. Lines strictly
+// inside AUTO-CONFIG are deleted; lines outside AUTO-CONFIG are commented out.
 func ClearDNSRecords(content string) string {
 	lines := splitLines(content)
+	begin, end := autoConfigSpan(lines)
 	var result []string
-	for _, line := range lines {
+	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "#") || trimmed == "" || isDefLine(trimmed) {
 			result = append(result, line)
 			continue
 		}
-		if strings.HasPrefix(strings.ToLower(trimmed), "dns ") || strings.HasPrefix(strings.ToLower(trimmed), "dns\t") {
+		isRecord := false
+		lowerTrimmed := strings.ToLower(trimmed)
+		if strings.HasPrefix(lowerTrimmed, "dns ") || strings.HasPrefix(lowerTrimmed, "dns\t") {
 			arrowIdx := strings.Index(trimmed, "->")
 			if arrowIdx < 0 {
 				arrowIdx = strings.Index(trimmed, "=>")
 			}
 			if arrowIdx >= 0 {
+				isRecord = true
+			}
+		} else if strings.HasPrefix(lowerTrimmed, "hosts ") || strings.HasPrefix(lowerTrimmed, "hosts\t") ||
+			strings.HasPrefix(lowerTrimmed, "host ") || strings.HasPrefix(lowerTrimmed, "host\t") {
+			isRecord = true
+		}
+		if isRecord {
+			if isInsideAutoConfig(lines, i, begin, end) {
 				continue
 			}
-		}
-		lowerTrimmed := strings.ToLower(trimmed)
-		if strings.HasPrefix(lowerTrimmed, "hosts ") || strings.HasPrefix(lowerTrimmed, "hosts\t") ||
-			strings.HasPrefix(lowerTrimmed, "host ") || strings.HasPrefix(lowerTrimmed, "host\t") {
+			result = append(result, commentOutLine(line))
 			continue
 		}
 		result = append(result, line)
@@ -450,13 +540,20 @@ func DeleteDomainRule(content string, domain string) string {
 	return joinLines(result)
 }
 
-// ClearDomainRules removes all active destination-domain routing lines, preserving comments,
-// defs, global settings, DNS records, client rules, and port forwards.
+// ClearDomainRules clears all active destination-domain routing lines,
+// preserving comments, defs, global settings, DNS records, client rules, and
+// port forwards. Lines strictly inside AUTO-CONFIG are deleted; lines outside
+// AUTO-CONFIG are commented out.
 func ClearDomainRules(content string) string {
 	lines := splitLines(content)
+	begin, end := autoConfigSpan(lines)
 	var result []string
-	for _, line := range lines {
+	for i, line := range lines {
 		if _, ok := isDomainRuleLine(line); ok {
+			if isInsideAutoConfig(lines, i, begin, end) {
+				continue
+			}
+			result = append(result, commentOutLine(line))
 			continue
 		}
 		result = append(result, line)
@@ -549,11 +646,19 @@ func DeleteDestRule(content string, spec string) string {
 	return joinLines(result)
 }
 
-// ClearDestRules removes all active dest directives, preserving everything else.
+// ClearDestRules clears all active dest directives, preserving everything else.
+// Lines strictly inside AUTO-CONFIG are deleted; lines outside AUTO-CONFIG are
+// commented out.
 func ClearDestRules(content string) string {
+	lines := splitLines(content)
+	begin, end := autoConfigSpan(lines)
 	var result []string
-	for _, line := range splitLines(content) {
+	for i, line := range lines {
 		if _, ok := isDestRuleLine(line); ok {
+			if isInsideAutoConfig(lines, i, begin, end) {
+				continue
+			}
+			result = append(result, commentOutLine(line))
 			continue
 		}
 		result = append(result, line)
@@ -641,12 +746,15 @@ func DeleteRule(content string, rule config.GatewayRule) string {
 	return joinLines(result)
 }
 
-// ClearRules removes all client rule lines (mac, ip, interface, rule, device, group, zone), preserving local rules and defs.
+// ClearRules clears all client rule lines (mac, ip, interface, rule, device,
+// group, zone), preserving local rules and defs. Lines strictly inside
+// AUTO-CONFIG are deleted; lines outside AUTO-CONFIG are commented out.
 func ClearRules(content string) string {
 	ctx := buildRuleParseContext(content)
 	lines := splitLines(content)
+	begin, end := autoConfigSpan(lines)
 	var result []string
-	for _, line := range lines {
+	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "#") || trimmed == "" || isDefLine(trimmed) {
 			result = append(result, line)
@@ -654,6 +762,10 @@ func ClearRules(content string) string {
 		}
 		_, isClient := parseRuleMatchCriteria(trimmed, ctx)
 		if isClient {
+			if isInsideAutoConfig(lines, i, begin, end) {
+				continue
+			}
+			result = append(result, commentOutLine(line))
 			continue
 		}
 		result = append(result, line)
@@ -664,10 +776,15 @@ func ClearRules(content string) string {
 // InPlaceUpdateFile reads path, applies updater function, and writes back safely and atomically.
 func InPlaceUpdateFile(path string, fn func(string) string) error {
 	var content string
+	existed := false
 	if data, err := os.ReadFile(path); err == nil {
 		content = string(data)
+		existed = true
 	}
 	updated := fn(content)
+	if existed && updated == content {
+		return nil
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
