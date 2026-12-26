@@ -20,17 +20,12 @@ func TestParseVLESSWithMLKEMEncryption(t *testing.T) {
 		t.Fatalf("expected settings map")
 	}
 
-	vnext, ok := settings["vnext"].([]interface{})
-	if !ok || len(vnext) == 0 {
-		t.Fatalf("expected vnext list")
+	if _, hasVnext := settings["vnext"]; hasVnext {
+		t.Fatalf("expected flat VLESS outbound settings without vnext, got %v", settings["vnext"])
 	}
 
-	node := vnext[0].(map[string]interface{})
-	users := node["users"].([]interface{})
-	user := users[0].(map[string]interface{})
-
-	if user["encryption"] != "mlkem768x25519plus.native.0rtt.SOME_KEY" {
-		t.Fatalf("expected user.encryption to be mlkem768x25519plus.native.0rtt.SOME_KEY, got %v", user["encryption"])
+	if settings["encryption"] != "mlkem768x25519plus.native.0rtt.SOME_KEY" {
+		t.Fatalf("expected settings.encryption to be mlkem768x25519plus.native.0rtt.SOME_KEY, got %v", settings["encryption"])
 	}
 
 	if _, hasDec := settings["decryption"]; hasDec {

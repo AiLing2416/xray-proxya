@@ -20,7 +20,9 @@ func (n *NodeSpec) ToOutbound() map[string]interface{} {
 		if n.Password != "" {
 			encryption = n.Password
 		}
-		userObj := map[string]interface{}{
+		vlessSettings := map[string]interface{}{
+			"address":    n.Address,
+			"port":       n.Port,
 			"id":         n.UUID,
 			"encryption": encryption,
 		}
@@ -29,17 +31,7 @@ func (n *NodeSpec) ToOutbound() map[string]interface{} {
 			if flow == "xtls-rprx-vision" {
 				flow = "xtls-rprx-vision-udp443"
 			}
-			userObj["flow"] = flow
-		}
-
-		vlessSettings := map[string]interface{}{
-			"vnext": []interface{}{
-				map[string]interface{}{
-					"address": n.Address,
-					"port":    n.Port,
-					"users":   []interface{}{userObj},
-				},
-			},
+			vlessSettings["flow"] = flow
 		}
 
 		transport := n.Transport
@@ -136,23 +128,17 @@ func (n *NodeSpec) ToOutbound() map[string]interface{} {
 		return out
 
 	case ProtoVMess:
-		user := map[string]interface{}{"id": n.UUID}
+		vmessSettings := map[string]interface{}{
+			"address": n.Address,
+			"port":    n.Port,
+			"id":      n.UUID,
+		}
 		if n.Method != "" {
-			user["security"] = n.Method
+			vmessSettings["security"] = n.Method
 		}
 		out := map[string]interface{}{
 			"protocol": "vmess",
-			"settings": map[string]interface{}{
-				"vnext": []interface{}{
-					map[string]interface{}{
-						"address": n.Address,
-						"port":    n.Port,
-						"users": []interface{}{
-							user,
-						},
-					},
-				},
-			},
+			"settings": vmessSettings,
 		}
 
 		transport := n.Transport
@@ -226,46 +212,39 @@ func (n *NodeSpec) ToOutbound() map[string]interface{} {
 		return map[string]interface{}{
 			"protocol": "shadowsocks",
 			"settings": map[string]interface{}{
-				"servers": []interface{}{
-					map[string]interface{}{
-						"address":  n.Address,
-						"port":     n.Port,
-						"method":   n.Method,
-						"password": n.Password,
-					},
-				},
+				"address":  n.Address,
+				"port":     n.Port,
+				"method":   n.Method,
+				"password": n.Password,
 			},
 		}
 
 	case ProtoSocks:
-		srv := map[string]interface{}{
+		socksSettings := map[string]interface{}{
 			"address": n.Address,
 			"port":    n.Port,
 		}
 		if n.User != "" {
-			srv["users"] = []interface{}{map[string]interface{}{"user": n.User, "pass": n.Password}}
+			socksSettings["user"] = n.User
+			socksSettings["pass"] = n.Password
 		}
 		return map[string]interface{}{
 			"protocol": "socks",
-			"settings": map[string]interface{}{
-				"servers": []interface{}{srv},
-				"udp":     true,
-			},
+			"settings": socksSettings,
 		}
 
 	case ProtoHTTP:
-		srv := map[string]interface{}{
+		httpSettings := map[string]interface{}{
 			"address": n.Address,
 			"port":    n.Port,
 		}
 		if n.User != "" {
-			srv["users"] = []interface{}{map[string]interface{}{"user": n.User, "pass": n.Password}}
+			httpSettings["user"] = n.User
+			httpSettings["pass"] = n.Password
 		}
 		return map[string]interface{}{
 			"protocol": "http",
-			"settings": map[string]interface{}{
-				"servers": []interface{}{srv},
-			},
+			"settings": httpSettings,
 		}
 
 	case ProtoFreedom:

@@ -1920,7 +1920,7 @@ func TestGenerateXrayJSON_MultiRelayDNSRouting(t *testing.T) {
 		t.Fatalf("port 53 routing rule from tproxy-in-relay-us to dns-out-relay-us not found")
 	}
 
-	// Verify dns-out and dns-out-<alias> outbounds configure nonIPQuery=skip and dialerProxy
+	// Verify dns-out and dns-out-<alias> outbounds configure rules (hijack A/AAAA, direct non-IP) and dialerProxy
 	outbounds, _ := parsed["outbounds"].([]interface{})
 	dnsOutDialer := make(map[string]string)
 	for _, rawOut := range outbounds {
@@ -1930,8 +1930,12 @@ func TestGenerateXrayJSON_MultiRelayDNSRouting(t *testing.T) {
 		}
 		tag, _ := outMap["tag"].(string)
 		settings, _ := outMap["settings"].(map[string]interface{})
-		if settings["nonIPQuery"] != "skip" {
-			t.Fatalf("%s settings.nonIPQuery = %v, want skip", tag, settings["nonIPQuery"])
+		if _, hasLegacy := settings["nonIPQuery"]; hasLegacy {
+			t.Fatalf("%s must not emit deprecated nonIPQuery", tag)
+		}
+		dnsRules, _ := settings["rules"].([]interface{})
+		if len(dnsRules) != 2 {
+			t.Fatalf("%s settings.rules = %v, want 2 rules", tag, settings["rules"])
 		}
 		ss, _ := outMap["streamSettings"].(map[string]interface{})
 		so, _ := ss["sockopt"].(map[string]interface{})
@@ -2890,11 +2894,11 @@ func TestGenerateXrayJSONMigratesLegacyVLESSDecryptionToUserEncryption(t *testin
 		if _, hasDec := settings["decryption"]; hasDec {
 			t.Fatalf("%s still has settings.decryption: %v", tag, settings["decryption"])
 		}
-		vnext := settings["vnext"].([]interface{})
-		users := vnext[0].(map[string]interface{})["users"].([]interface{})
-		user := users[0].(map[string]interface{})
-		if got := user["encryption"]; got != encKey {
-			t.Fatalf("%s users[0].encryption = %v, want %q", tag, got, encKey)
+		if _, hasVnext := settings["vnext"]; hasVnext {
+			t.Fatalf("%s still has legacy settings.vnext: %v", tag, settings["vnext"])
+		}
+		if got := settings["encryption"]; got != encKey {
+			t.Fatalf("%s settings.encryption = %v, want %q", tag, got, encKey)
 		}
 	}
 	if !checked["outbound-relay-kem"] || !checked["guest-outbound-guest-kem"] {

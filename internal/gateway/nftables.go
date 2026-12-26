@@ -2163,6 +2163,9 @@ func outboundEndpoints(cfg *config.UserConfig) []outboundEndpoint {
 		if settings == nil {
 			continue
 		}
+		if addr, ok := settings["address"].(string); ok && addr != "" {
+			addEndpoint(addr, settings["port"])
+		}
 		if vnextList, ok := settings["vnext"].([]interface{}); ok {
 			for _, item := range vnextList {
 				if vnext, ok := item.(map[string]interface{}); ok {

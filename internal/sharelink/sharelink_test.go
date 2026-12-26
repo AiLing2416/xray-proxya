@@ -487,11 +487,11 @@ func TestVLESSMLKEM768RoundTripAndLegacyFallback(t *testing.T) {
 	if _, hasDec := settings["decryption"]; hasDec {
 		t.Fatalf("ToOutbound must not set settings.decryption on VLESS outbound, got %v", settings["decryption"])
 	}
-	vnext := settings["vnext"].([]interface{})
-	users := vnext[0].(map[string]interface{})["users"].([]interface{})
-	user := users[0].(map[string]interface{})
-	if got := user["encryption"]; got != encKey {
-		t.Fatalf("users[0].encryption = %v, want %q", got, encKey)
+	if _, hasVnext := settings["vnext"]; hasVnext {
+		t.Fatalf("ToOutbound must emit flat settings without vnext, got %v", settings["vnext"])
+	}
+	if got := settings["encryption"]; got != encKey {
+		t.Fatalf("settings.encryption = %v, want %q", got, encKey)
 	}
 
 	extracted := FromOutbound(out)
@@ -521,6 +521,70 @@ func TestVLESSMLKEM768RoundTripAndLegacyFallback(t *testing.T) {
 	legacyExtracted := FromOutbound(legacyOut)
 	if legacyExtracted.Password != encKey {
 		t.Fatalf("FromOutbound legacy fallback Password = %q, want %q", legacyExtracted.Password, encKey)
+	}
+
+	if !FlattenLegacyOutbound(legacyOut) {
+		t.Fatalf("expected FlattenLegacyOutbound to report changes on legacy VLESS outbound")
+	}
+	flatSettings := legacyOut["settings"].(map[string]interface{})
+	if _, hasVnext := flatSettings["vnext"]; hasVnext {
+		t.Fatalf("FlattenLegacyOutbound must remove vnext")
+	}
+	if _, hasDec := flatSettings["decryption"]; hasDec {
+		t.Fatalf("FlattenLegacyOutbound must remove decryption")
+	}
+	if flatSettings["address"] != "203.0.113.207" || flatSettings["encryption"] != encKey {
+		t.Fatalf("unexpected flattened VLESS settings: %+v", flatSettings)
+	}
+}
+
+func TestFlattenLegacyOutbound_AllProtocols(t *testing.T) {
+	socksOut := map[string]interface{}{
+		"protocol": "socks",
+		"settings": map[string]interface{}{
+			"udp": true,
+			"servers": []interface{}{
+				map[string]interface{}{
+					"address": "127.0.0.1",
+					"port":    1080,
+					"users":   []interface{}{map[string]interface{}{"user": "u1", "pass": "p1"}},
+				},
+			},
+		},
+	}
+	if !FlattenLegacyOutbound(socksOut) {
+		t.Fatal("expected FlattenLegacyOutbound to migrate legacy socks outbound")
+	}
+	ss := socksOut["settings"].(map[string]interface{})
+	if _, hasServers := ss["servers"]; hasServers {
+		t.Fatal("expected servers to be removed")
+	}
+	if _, hasUDP := ss["udp"]; hasUDP {
+		t.Fatal("expected legacy client udp field to be removed")
+	}
+	if ss["address"] != "127.0.0.1" || ss["user"] != "u1" || ss["pass"] != "p1" {
+		t.Fatalf("unexpected flattened socks settings: %+v", ss)
+	}
+
+	shadOut := map[string]interface{}{
+		"protocol": "shadowsocks",
+		"settings": map[string]interface{}{
+			"servers": []interface{}{
+				map[string]interface{}{
+					"address":  "10.0.82.20",
+					"port":     8082,
+					"method":   "aes-256-gcm",
+					"password": "secret",
+				},
+			},
+		},
+	}
+	if !FlattenLegacyOutbound(shadOut) {
+		t.Fatal("expected FlattenLegacyOutbound to migrate legacy shadowsocks outbound")
+	}
+	shs := shadOut["settings"].(map[string]interface{})
+	if shs["address"] != "10.0.82.20" || shs["method"] != "aes-256-gcm" || shs["password"] != "secret" {
+		t.Fatalf("unexpected flattened shadowsocks settings: %+v", shs)
 	}
 }
 

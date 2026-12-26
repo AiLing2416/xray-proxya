@@ -35,6 +35,16 @@ func FromOutbound(outbound map[string]interface{}) *NodeSpec {
 					}
 				}
 			}
+		} else if settings != nil {
+			spec.Address = stringValue(settings["address"])
+			spec.Port = intValue(settings["port"])
+			spec.UUID = stringValue(settings["id"])
+			spec.Flow = stringValue(settings["flow"])
+			if proto == ProtoVLESS {
+				if enc := stringValue(settings["encryption"]); enc != "" {
+					spec.Password = enc
+				}
+			}
 		}
 		if proto == ProtoVLESS && (spec.Password == "" || spec.Password == "none") {
 			if dec := stringValue(settings["decryption"]); dec != "" && dec != "none" {
@@ -48,6 +58,11 @@ func FromOutbound(outbound map[string]interface{}) *NodeSpec {
 			spec.Port = intValue(servers[0]["port"])
 			spec.Method = stringValue(servers[0]["method"])
 			spec.Password = stringValue(servers[0]["password"])
+		} else if settings != nil {
+			spec.Address = stringValue(settings["address"])
+			spec.Port = intValue(settings["port"])
+			spec.Method = stringValue(settings["method"])
+			spec.Password = stringValue(settings["password"])
 		}
 
 	case ProtoSocks, ProtoHTTP:
@@ -58,6 +73,11 @@ func FromOutbound(outbound map[string]interface{}) *NodeSpec {
 				spec.User = stringValue(users[0]["user"])
 				spec.Password = stringValue(users[0]["pass"])
 			}
+		} else if settings != nil {
+			spec.Address = stringValue(settings["address"])
+			spec.Port = intValue(settings["port"])
+			spec.User = stringValue(settings["user"])
+			spec.Password = stringValue(settings["pass"])
 		}
 
 	case ProtoFreedom:

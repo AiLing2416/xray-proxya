@@ -292,6 +292,16 @@ func TestBuildNFTOutboundEndpointsProxyPortOnly(t *testing.T) {
 			},
 		},
 		{
+			Alias:   "vless-flat",
+			Enabled: true,
+			Config: map[string]interface{}{
+				"settings": map[string]interface{}{
+					"address": "203.0.113.55",
+					"port":    8443,
+				},
+			},
+		},
+		{
 			Alias:   "no-port-node",
 			Enabled: true,
 			Config: map[string]interface{}{
@@ -306,6 +316,11 @@ func TestBuildNFTOutboundEndpointsProxyPortOnly(t *testing.T) {
 		},
 	}
 	rules := buildNFT(cfg, "ens18", "192.168.50.0/24", "fd00::/64")
+
+	expectedFlatV4 := "ip daddr 203.0.113.55 meta l4proto { tcp, udp } th dport 8443 return"
+	if !strings.Contains(rules, expectedFlatV4) {
+		t.Fatalf("rules should bypass proxy port 8443 for flat outbound 203.0.113.55: %s", rules)
+	}
 
 	expectedV4 := "ip daddr 87.58.209.196 meta l4proto { tcp, udp } th dport 443 return"
 	if !strings.Contains(rules, expectedV4) {

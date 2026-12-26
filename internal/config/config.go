@@ -26,6 +26,7 @@ import (
 	"strings"
 	"time"
 	"xray-proxya/internal/pathd"
+	"xray-proxya/internal/sharelink"
 	"xray-proxya/pkg/utils"
 )
 
@@ -3428,6 +3429,8 @@ func (cfg *UserConfig) BackfillDefaults() []string {
 		if co.Config == nil {
 			co.Config = map[string]interface{}{}
 			changes = append(changes, "initialized config for outbound "+co.Alias)
+		} else if sharelink.FlattenLegacyOutbound(co.Config) {
+			changes = append(changes, "migrated legacy outbound format for outbound "+co.Alias)
 		}
 		if normalizedStrategy, changed := normalizeDNSStrategyValue(co.DNSStrategy); changed {
 			co.DNSStrategy = normalizedStrategy
@@ -3472,6 +3475,9 @@ func (cfg *UserConfig) BackfillDefaults() []string {
 				guest.DisabledReason = GuestDisabledManual
 				changes = append(changes, "backfilled disabled_reason=manual for guest "+guest.Alias)
 			}
+		}
+		if guest.OutboundConf != nil && sharelink.FlattenLegacyOutbound(guest.OutboundConf) {
+			changes = append(changes, "migrated legacy outbound format for guest "+guest.Alias)
 		}
 		if guest.ResetDay < 1 || guest.ResetDay > 31 {
 			guest.ResetDay = 1

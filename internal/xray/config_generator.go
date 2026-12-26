@@ -11,8 +11,18 @@ import (
 	"strings"
 	"xray-proxya/internal/config"
 	"xray-proxya/internal/pathd"
+	"xray-proxya/internal/sharelink"
 	"xray-proxya/pkg/utils"
 )
+
+func buildDNSOutboundSettings() map[string]interface{} {
+	return map[string]interface{}{
+		"rules": []interface{}{
+			map[string]interface{}{"action": "hijack", "qType": "1,28"},
+			map[string]interface{}{"action": "direct"},
+		},
+	}
+}
 
 const DefaultDNSQueryStrategy = "UseIP"
 
@@ -1265,7 +1275,7 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 			"protocol": "freedom",
 			"tag":      "direct",
 			"settings": map[string]interface{}{
-				"finalRules": []interface{}{
+				"firewall": []interface{}{
 					map[string]interface{}{
 						"action": "allow",
 						"ip":     []string{"0.0.0.0/0", "::/0"},
@@ -1277,10 +1287,20 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 		map[string]interface{}{
 			"protocol":       "dns",
 			"tag":            "dns-out",
-			"settings":       map[string]interface{}{"nonIPQuery": "skip"},
+			"settings":       buildDNSOutboundSettings(),
 			"streamSettings": map[string]interface{}{"sockopt": dnsOutSockopt},
 		},
-		map[string]interface{}{"protocol": "blackhole", "tag": "blocked"},
+		map[string]interface{}{
+			"protocol": "freedom",
+			"tag":      "blocked",
+			"settings": map[string]interface{}{
+				"firewall": []interface{}{
+					map[string]interface{}{
+						"action": "block",
+					},
+				},
+			},
+		},
 	}
 	extraDNSOutTags := make(map[string]string)
 	if isGateway {
@@ -1301,7 +1321,7 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 			outboundsList = append(outboundsList, map[string]interface{}{
 				"protocol": "dns",
 				"tag":      tag,
-				"settings": map[string]interface{}{"nonIPQuery": "skip"},
+				"settings": buildDNSOutboundSettings(),
 				"streamSettings": map[string]interface{}{
 					"sockopt": map[string]interface{}{
 						"mark":        255,
@@ -1312,12 +1332,10 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 		}
 	}
 	xc["outbounds"] = outboundsList
-	for _, co := range userCfg.CustomOutbounds {
-		if !co.Enabled {
-			continue
-		}
-		out := deepCopyMap(co.Config)
-		out["tag"] = "outbound-" + co.Alias
+	prepareOutbound := func(rawConf map[string]interface{}, tag string) map[string]interface{} {
+		out := deepCopyMap(rawConf)
+		out["tag"] = tag
+		sharelink.FlattenLegacyOutbound(out)
 		ensureUDP443Support(out)
 		normalizeVLESSOutboundEncryption(out)
 		ss, _ := out["streamSettings"].(map[string]interface{})
@@ -1339,36 +1357,19 @@ func GenerateXrayJSON(userCfg *config.UserConfig, overridePorts map[string]int, 
 				}
 			}
 		}
-		xc["outbounds"] = append(xc["outbounds"].([]interface{}), out)
+		return out
+	}
+	for _, co := range userCfg.CustomOutbounds {
+		if !co.Enabled {
+			continue
+		}
+		xc["outbounds"] = append(xc["outbounds"].([]interface{}), prepareOutbound(co.Config, "outbound-"+co.Alias))
 	}
 	for _, guest := range userCfg.Guests {
 		if !guest.Enabled || guest.OutboundConf == nil {
 			continue
 		}
-		out := deepCopyMap(guest.OutboundConf)
-		out["tag"] = guestOutboundTag(guest.Alias)
-		ensureUDP443Support(out)
-		normalizeVLESSOutboundEncryption(out)
-		ss, _ := out["streamSettings"].(map[string]interface{})
-		if ss == nil {
-			ss = make(map[string]interface{})
-			out["streamSettings"] = ss
-		}
-		so, _ := ss["sockopt"].(map[string]interface{})
-		if so == nil {
-			so = make(map[string]interface{})
-			ss["sockopt"] = so
-		}
-		so["mark"] = 255
-		if _, hasDS := so["domainStrategy"]; !hasDS {
-			if outHost := extractOutboundServerHost(out); outHost != "" {
-				_, inHosts := dnsHosts[outHost]
-				if bootstrapDNS != "" || inHosts {
-					so["domainStrategy"] = selectedDNSStrategy
-				}
-			}
-		}
-		xc["outbounds"] = append(xc["outbounds"].([]interface{}), out)
+		xc["outbounds"] = append(xc["outbounds"].([]interface{}), prepareOutbound(guest.OutboundConf, guestOutboundTag(guest.Alias)))
 	}
 
 	// 5. Routing
@@ -2017,6 +2018,9 @@ func ensureUDP443Support(outbound map[string]interface{}) {
 	if !ok {
 		return
 	}
+	if flow, ok := settings["flow"].(string); ok && flow == "xtls-rprx-vision" {
+		settings["flow"] = "xtls-rprx-vision-udp443"
+	}
 	vnext, ok := settings["vnext"].([]interface{})
 	if !ok {
 		return
@@ -2056,6 +2060,9 @@ func normalizeVLESSOutboundEncryption(outbound map[string]interface{}) {
 	dec, _ := settings["decryption"].(string)
 	dec = strings.TrimSpace(dec)
 	if dec != "" && dec != "none" {
+		if enc, _ := settings["encryption"].(string); strings.TrimSpace(enc) == "" || strings.TrimSpace(enc) == "none" {
+			settings["encryption"] = dec
+		}
 		if vnext, ok := settings["vnext"].([]interface{}); ok && len(vnext) > 0 {
 			if node, ok := vnext[0].(map[string]interface{}); ok {
 				if users, ok := node["users"].([]interface{}); ok && len(users) > 0 {
