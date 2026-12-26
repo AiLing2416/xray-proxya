@@ -1,9 +1,6 @@
 package main
 
 import (
-	"fmt"
-	"os"
-	"xray-proxya/internal/config"
 	"xray-proxya/internal/tui"
 
 	"github.com/spf13/cobra"
@@ -12,19 +9,15 @@ import (
 var tuiCmd = &cobra.Command{
 	Use:   "tui",
 	Short: "Start the interactive TUI manager",
-	Long: `Start the interactive terminal manager for relays, services, gateway and
-guests. On the RELAYS tab, press Enter on a relay to open its configuration
-menu (local SOCKS/HTTP proxy listeners, plus PathLink on the Gateway role,
-which requires root). On the SERVICES tab under the Gateway role, Pathd is
-protected as a Server-only daemon: start/stop/restart/enable/disable keys are
-blocked and only its properties can be viewed.`,
+	Long: `Start the interactive terminal manager for initial setup, relays, services,
+gateway and guests. When Xray-Proxya has not been initialized yet, the TUI opens
+in interactive SETUP mode to choose a role (server or gateway), initialize the
+configuration, and optionally install managed service units. On the SERVICE tab,
+press [I] to install, reinstall, uninstall, or configure user lingering.`,
 	Example: `  # Start the TUI
   xray-proxya tui`,
 	Args: cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		if _, err := os.Stat(config.GetConfigPath()); os.IsNotExist(err) {
-			return fmt.Errorf("Xray-Proxya has not been initialized. Please run 'xray-proxya init' first.")
-		}
 		return tui.Start()
 	},
 }

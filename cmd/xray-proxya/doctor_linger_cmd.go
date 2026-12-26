@@ -2,11 +2,7 @@ package main
 
 import (
 	"fmt"
-	"os"
-	"os/exec"
-	"os/user"
-	"path/filepath"
-	"strings"
+	"xray-proxya/internal/service"
 
 	"github.com/spf13/cobra"
 )
@@ -61,74 +57,12 @@ var doctorLingerDisableCmd = &cobra.Command{
 	},
 }
 
-func currentLingerUser() string {
-	if u, err := user.Current(); err == nil && u.Username != "" {
-		return u.Username
-	}
-	if name := os.Getenv("USER"); name != "" {
-		return name
-	}
-	if name := os.Getenv("LOGNAME"); name != "" {
-		return name
-	}
-	return "unknown"
-}
-
-func parseLingerOutput(output string) (bool, bool) {
-	lines := strings.Split(output, "\n")
-	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "Linger=yes" {
-			return true, true
-		}
-		if trimmed == "Linger=no" {
-			return false, true
-		}
-	}
-	return false, false
-}
-
+func currentLingerUser() string                    { return service.CurrentLingerUser() }
+func parseLingerOutput(output string) (bool, bool) { return service.ParseLingerOutput(output) }
 func checkLingerStatus(username string) (bool, error) {
-	if loginctl, err := exec.LookPath("loginctl"); err == nil {
-		out, err := exec.Command(loginctl, "show-user", username, "-p", "Linger").CombinedOutput()
-		if err == nil {
-			if enabled, ok := parseLingerOutput(string(out)); ok {
-				return enabled, nil
-			}
-		}
-	}
-	// Fallback to checking /var/lib/systemd/linger/<username>
-	if _, err := os.Stat(filepath.Join("/var/lib/systemd/linger", username)); err == nil {
-		return true, nil
-	}
-	return false, nil
+	return service.CheckLingerStatus(username)
 }
-
-func setLinger(username string, enable bool) error {
-	loginctl, err := exec.LookPath("loginctl")
-	if err != nil {
-		return fmt.Errorf("loginctl is required for managing user lingering: %w", err)
-	}
-	action := "enable-linger"
-	if !enable {
-		action = "disable-linger"
-	}
-	out, err := exec.Command(loginctl, action, username).CombinedOutput()
-	if err != nil {
-		// Fallback without explicit username arg (loginctl enable-linger defaults to current user)
-		if out2, err2 := exec.Command(loginctl, action).CombinedOutput(); err2 == nil {
-			return nil
-		} else {
-			_ = out2
-		}
-		trimmed := strings.TrimSpace(string(out))
-		if trimmed != "" {
-			return fmt.Errorf("failed to %s for %s: %s (try 'sudo loginctl %s %s')", action, username, trimmed, action, username)
-		}
-		return fmt.Errorf("failed to %s for %s: %w (try 'sudo loginctl %s %s')", action, username, err, action, username)
-	}
-	return nil
-}
+func setLinger(username string, enable bool) error { return service.SetLinger(username, enable) }
 
 func init() {
 	doctorLingerCmd.AddCommand(doctorLingerEnableCmd, doctorLingerDisableCmd)

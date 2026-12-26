@@ -2,19 +2,11 @@ package main
 
 import (
 	"fmt"
-	"net"
 	"os"
 	"os/exec"
-	"path/filepath"
-	"strings"
-	"time"
 	"xray-proxya/internal/config"
-	"xray-proxya/internal/gateway"
-	"xray-proxya/internal/gatewayconf"
-	"xray-proxya/internal/xray"
-	"xray-proxya/pkg/utils"
+	"xray-proxya/internal/initops"
 
-	"github.com/google/uuid"
 	"github.com/spf13/cobra"
 )
 
@@ -27,54 +19,17 @@ var (
 	prepareFreshInitFunc = prepareFreshInit
 	lookPathFunc         = exec.LookPath
 	ensureXrayBinaryFunc = func() error {
-		xrayPath := xray.GetXrayBinaryPath()
-		if _, err := os.Stat(xrayPath); os.IsNotExist(err) {
-			fmt.Println("⬇️  Xray core not found. Downloading...")
-			if err := xray.DownloadXray(); err != nil {
-				return err
-			}
-			fmt.Println("✔ Xray core downloaded.")
-		}
-		return nil
+		return initops.EnsureXrayBinary(func(msg string) {
+			fmt.Printf("→ %s\n", msg)
+		})
 	}
 	realityTargetSelector = selectServerRealityTarget
 )
 
 func selectServerRealityTarget() (string, string, error) {
-	fmt.Printf("→ Auto-detecting cloud provider for server...\n")
-	detectedVendor := config.DetectCloudVendor()
-	if detectedVendor != "" {
-		fmt.Printf("☁️  Detected cloud provider: [%s]\n", detectedVendor)
-		domains, err := config.GetCloudVendorDomains(detectedVendor)
-		if err == nil && len(domains) > 0 {
-			fmt.Printf("→ Benchmarking [%s] candidate pool (%d domains)...\n", detectedVendor, len(domains))
-			bestDomain, rtt, err := config.BenchmarkDomains(domains, 5*time.Second)
-			if err == nil {
-				dest := net.JoinHostPort(bestDomain, "443")
-				fmt.Printf("• Selected [%s] REALITY target: %s (RTT: %.1fms, TLS 1.3 OK)\n", detectedVendor, bestDomain, float64(rtt.Microseconds())/1000.0)
-				return bestDomain, dest, nil
-			}
-			fmt.Printf("▲ Candidate domains in provider [%s] failed qualification: %v. Falling back to generic pool.\n", detectedVendor, err)
-		} else {
-			fmt.Printf("▲ No candidate domains available for detected provider [%s]. Falling back to generic pool.\n", detectedVendor)
-		}
-	} else {
-		fmt.Printf("ℹ Cloud provider not recognized or non-cloud IP. Using generic global domain pool.\n")
-	}
-
-	genericDomains, err := config.GetCloudVendorDomains(config.VendorGeneric)
-	if err != nil || len(genericDomains) == 0 {
-		return "", "", fmt.Errorf("no generic candidate domains available: %w", err)
-	}
-
-	fmt.Printf("→ Benchmarking generic candidate pool (%d domains)...\n", len(genericDomains))
-	bestDomain, rtt, err := config.BenchmarkDomains(genericDomains, 5*time.Second)
-	if err != nil {
-		return "", "", fmt.Errorf("all candidate REALITY domains failed qualification: %w", err)
-	}
-	dest := net.JoinHostPort(bestDomain, "443")
-	fmt.Printf("• Selected generic REALITY target: %s (RTT: %.1fms, TLS 1.3 OK)\n", bestDomain, float64(rtt.Microseconds())/1000.0)
-	return bestDomain, dest, nil
+	return initops.SelectServerRealityTarget(func(msg string) {
+		fmt.Printf("→ %s\n", msg)
+	})
 }
 
 func runInit(cmd *cobra.Command, args []string) error {
@@ -105,194 +60,37 @@ func runInit(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("invalid role: %q", targetRoleStr)
 	}
 
-	var selectedSNI, selectedDest string
-	if role == config.RoleGateway {
-		var missing []string
-		for _, bin := range []string{"nft", "ip"} {
-			if _, err := lookPathFunc(bin); err != nil {
-				missing = append(missing, bin)
-			}
-		}
-		if len(missing) > 0 {
-			return fmt.Errorf("Missing required gateway dependencies in PATH: %s (install nftables and iproute2)", strings.Join(missing, ", "))
-		}
-	}
-	if role == config.RoleServer {
-		var err error
-		selectedSNI, selectedDest, err = realityTargetSelector()
-		if err != nil {
-			fmt.Printf("✖ Failed to select qualified REALITY target: %v\n", err)
-			return err
-		}
-	}
-
-	// Preflight succeeded; now prepare fresh init and ensure binary exists
-	prepareFreshInitFunc()
-	fmt.Printf("→ Initializing Xray-Proxya as %s...\n", role)
-
-	if err := ensureXrayBinaryFunc(); err != nil {
-		fmt.Printf("✖ Failed to ensure Xray binary: %v\n", err)
-		return err
-	}
-
-	cfg := &config.UserConfig{Role: role, UUID: uuid.New().String()}
-	cfg.APIInbound, _ = utils.GetFreePort()
-	cfg.TestInbound, _ = utils.GetFreePort()
-	fmt.Printf("📡 Internal Ports: API=%d, Test=%d\n", cfg.APIInbound, cfg.TestInbound)
-
-	if role == config.RoleServer {
-		cfg.Endpoints = map[string]config.EndpointConfig{
-			"default": {
-				Type:   config.EndpointTypeAuto,
-				Family: "v4",
+	res, err := initops.Run(initops.Options{
+		Role:  role,
+		Force: forceInit,
+		Hooks: initops.Hooks{
+			PrepareFreshInit: func() {
+				prepareFreshInitFunc()
+				fmt.Printf("→ Initializing Xray-Proxya as %s...\n", role)
 			},
-		}
-	}
-
-	if role == config.RoleGateway {
-		cfg.Gateway.LocalEnabled = true
-		cfg.Gateway.LANEnabled = true
-		cfg.Gateway.Mode = "tproxy"
-		cfg.Gateway.TProxyPort = config.AllocateTProxyBasePort()
-		if iface, err := gateway.DetectDefaultInterface(); err == nil {
-			cfg.Gateway.LANInterface = iface
-		}
-		fmt.Println("✔ Gateway (Local & LAN) enabled by default.")
-	}
-
-	// COMMON PRESET INITIALIZATION
-	pk, pub, _ := xray.GenerateX25519()
-	enc, dec, _ := xray.GenerateMLKEM()
-	isRoot := os.Geteuid() == 0
-	offset := 0
-	if !isRoot {
-		offset = 10000
-	}
-
-	specs := []struct {
-		mode config.PresetMode
-		base int
-	}{
-		{config.ModeVLESSVision, 443},
-		{config.ModeVLESSReality, 8443},
-		{config.ModeVLESSXHTTP, 8080},
-		{config.ModeVMessWS, 8081},
-		{config.ModeShadowsocks, 8082},
-		{config.ModeHysteria2, 443},
-	}
-
-	for _, s := range specs {
-		actualPort := s.base + offset
-		switch s.mode {
-		case config.ModeHysteria2:
-			if !utils.IsUDPPortFree(actualPort) {
-				for {
-					p, err := xray.GetFreeUDPPort()
-					if err != nil {
-						break
-					}
-					if p >= 10000 {
-						actualPort = p
-						break
-					}
-				}
+			LookPath: lookPathFunc,
+			EnsureXrayBinary: func(onLog func(string)) error {
+				return ensureXrayBinaryFunc()
+			},
+			RealityTargetSelector: func(onLog func(string)) (string, string, error) {
+				return realityTargetSelector()
+			},
+		},
+		OnProgress: func(ev initops.ProgressEvent) {
+			if ev.Step == initops.StepGenerate && ev.Detail != "" {
+				fmt.Printf("→ %s\n", ev.Detail)
 			}
-		case config.ModeShadowsocks:
-			if !utils.IsPortFree(actualPort) || !utils.IsUDPPortFree(actualPort) {
-				for {
-					p, err := xray.GetFreePort()
-					if err != nil {
-						break
-					}
-					if p >= 10000 && utils.IsPortFree(p) && utils.IsUDPPortFree(p) {
-						actualPort = p
-						break
-					}
-				}
+			if ev.Step == initops.StepCommit && ev.Detail != "" {
+				fmt.Printf("→ %s\n", ev.Detail)
 			}
-		default:
-			if !utils.IsPortFree(actualPort) {
-				for {
-					p, err := xray.GetFreePort()
-					if err != nil {
-						break
-					}
-					if p >= 10000 {
-						actualPort = p
-						break
-					}
-				}
-			}
-		}
-
-		// Server role defaults to ENABLED only for Preset 1 (ModeVLESSVision).
-		// Gateway role defaults to all disabled.
-		enabled := (role == config.RoleServer && s.mode == config.ModeVLESSVision)
-		m := config.ModeInfo{Mode: s.mode, Enabled: enabled, Port: actualPort}
-
-		switch s.mode {
-		case config.ModeVLESSVision:
-			m.SNI = selectedSNI
-			m.Dest = selectedDest
-			if role == config.RoleServer {
-				fp, err := config.GetRandomRealityFingerprint()
-				if err != nil {
-					return fmt.Errorf("generate reality fingerprint: %w", err)
-				}
-				m.Fingerprint = fp
-			}
-			m.Settings.PrivateKey, m.Settings.PublicKey, m.Settings.ShortID = pk, pub, utils.GenerateRandomString(4)
-		case config.ModeVLESSReality:
-			m.SNI = selectedSNI
-			m.Dest = selectedDest
-			m.Path = "/" + utils.GenerateRandomString(8)
-			if role == config.RoleServer {
-				fp, err := config.GetRandomRealityFingerprint()
-				if err != nil {
-					return fmt.Errorf("generate reality fingerprint: %w", err)
-				}
-				m.Fingerprint = fp
-			}
-			m.Settings.PrivateKey, m.Settings.PublicKey, m.Settings.ShortID = pk, pub, utils.GenerateRandomString(4)
-		case config.ModeVLESSXHTTP:
-			m.Path = "/" + utils.GenerateRandomString(8)
-			m.Settings.Password, m.Settings.PrivateKey = enc, dec
-		case config.ModeVMessWS:
-			m.Path = "/" + utils.GenerateRandomString(8)
-		case config.ModeShadowsocks:
-			m.Settings.Cipher, m.Settings.Password = "aes-256-gcm", utils.GenerateRandomString(16)
-		case config.ModeHysteria2:
-			m.SNI = selectedSNI
-			m.Dest = selectedDest
-			certPEM, keyPEM, pubHash, err := config.GenerateSelfSignedCert(selectedSNI)
-			if err != nil {
-				return fmt.Errorf("generate hysteria2 self-signed cert: %w", err)
-			}
-			m.Settings.CertPEM = certPEM
-			m.Settings.PrivateKey = keyPEM
-			m.Settings.PublicKey = pubHash
-			m.Settings.Password = utils.GenerateRandomString(16)
-		}
-		cfg.Presets = append(cfg.Presets, m)
-	}
-
-	if err := cfg.SaveEx(true); err != nil {
-		fmt.Printf("✖ Failed: %v\n", err)
+		},
+	})
+	if err != nil {
+		fmt.Printf("✖ Initialization failed: %v\n", err)
 		return err
 	}
-	fmt.Println("→ First-time automatic apply...")
-	config.CommitStaging()
 
-	if role == config.RoleGateway {
-		confPath := config.GetGatewayConfPath()
-		if forceInit || !config.GatewayConfExists() {
-			content := gatewayconf.GenerateFromUserConfig(cfg)
-			if err := os.WriteFile(confPath, []byte(content), 0600); err == nil {
-				fmt.Printf("📝 Created declarative gateway configuration at: %s\n", confPath)
-			}
-		}
-	}
-
+	_ = res
 	fmt.Println("✔ Initialization complete. Configuration is ready.")
 	fmt.Println("→ Run 'xray-proxya service install' to install systemd units, then 'xray-proxya service start' to run.")
 	return nil
@@ -309,25 +107,9 @@ var initCmd = &cobra.Command{
 }
 
 func prepareFreshInit() {
-	if os.Geteuid() == 0 {
-		if err := gateway.CleanupFirewall(); err != nil {
-			fmt.Printf("▲ Failed to clean gateway firewall: %v\n", err)
-		}
-		_ = xray.StopXrayService()
-	} else {
-		_ = xray.StopXrayService()
-	}
-	for _, name := range []string{
-		"config.active.json",
-		"pathd.json",
-		"gateway.policy-rules.json",
-		"gateway.tun.disabled",
-		"gateway.path-tun.disabled",
-		"tune.runtime.json",
-		".tune_state",
-	} {
-		_ = os.Remove(filepath.Join(config.GetConfigDir(), name))
-	}
+	initops.PrepareFreshInit(func(warn string) {
+		fmt.Printf("▲ %s\n", warn)
+	})
 }
 
 func init() {
@@ -338,4 +120,3 @@ func init() {
 	})
 	rootCmd.AddCommand(initCmd)
 }
-

@@ -46,10 +46,40 @@ func RenderStatus(cfg *config.UserConfig, state xray.ServiceState, allStats map[
 	return RenderStatusWindow(cfg, state, allStats, 0, 0, 0)
 }
 
+func formatStatusControlMode(state xray.ServiceState) string {
+	base := state.InitSystem
+	if base == "" || base == "none" {
+		base = state.ControlMode
+	}
+	switch base {
+	case "systemd":
+		if state.IsRoot {
+			base = "Systemd (Root)"
+		} else {
+			base = "Systemd (User)"
+		}
+	case "openrc":
+		base = "OpenRC"
+	case "procd":
+		base = "Procd"
+	case "nohup":
+		base = "Nohup (Fallback)"
+	case "", "none", "unmanaged":
+		base = "Unmanaged"
+	}
+	if !state.Active && !state.UnitInstalled {
+		if strings.HasSuffix(base, ")") {
+			return strings.TrimSuffix(base, ")") + " · Not Installed)"
+		}
+		return base + " (Not Installed)"
+	}
+	return base
+}
+
 // RenderStatusWindow renders the STATUS home view constrained to width/maxHeight with scrollOffset.
 func RenderStatusWindow(cfg *config.UserConfig, state xray.ServiceState, allStats map[string]int64, width int, maxHeight int, scrollOffset int) string {
 	statusStr := "Inactive (Stopped)"
-	statusStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("1"))
+	statusStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("9"))
 	if state.Active {
 		if state.PID > 0 {
 			statusStr = fmt.Sprintf("Active (PID: %d)", state.PID)
@@ -57,6 +87,9 @@ func RenderStatusWindow(cfg *config.UserConfig, state xray.ServiceState, allStat
 			statusStr = "Active"
 		}
 		statusStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("2"))
+	} else if !state.UnitInstalled {
+		statusStr = "Not Installed"
+		statusStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("3"))
 	}
 
 	summary := trafficstats.Summarize(allStats)
@@ -72,23 +105,11 @@ func RenderStatusWindow(cfg *config.UserConfig, state xray.ServiceState, allStat
 		roleName = "Gateway"
 	}
 
-	controlMode := state.ControlMode
-	if controlMode == "" {
-		controlMode = state.InitSystem
-	}
-	if controlMode == "systemd" {
-		if state.IsRoot {
-			controlMode = "Systemd (Root)"
-		} else {
-			controlMode = "Systemd (User)"
-		}
-	} else if controlMode == "nohup" {
-		controlMode = "Nohup (Fallback)"
-	}
+	controlMode := formatStatusControlMode(state)
 
 	stagingStatus := lipgloss.NewStyle().Foreground(lipgloss.Color("2")).Render("Clean (In sync)")
 	if config.StagingExists() {
-		stagingStatus = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("3")).Render("⚠️ Pending changes [A to apply]")
+		stagingStatus = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("3")).Render("▲ Pending changes [A to apply]")
 	}
 
 	coreRows := [][]string{
@@ -110,7 +131,7 @@ func RenderStatusWindow(cfg *config.UserConfig, state xray.ServiceState, allStat
 	}
 
 	for _, r := range coreRows {
-		b.WriteString(fmt.Sprintf("%-16s %s\n", r[0]+":", r[1]))
+		b.WriteString(fmt.Sprintf("%-17s %s\n", r[0]+":", r[1]))
 	}
 
 	// 3. Traffic Usage Breakdowns
@@ -161,6 +182,8 @@ func BuildStatusReport(cfg *config.UserConfig, state xray.ServiceState, allStats
 		} else {
 			statusStr = "Active"
 		}
+	} else if !state.UnitInstalled {
+		statusStr = "Not Installed"
 	}
 
 	stagingStatusPlain := "Clean (In sync with active)"
@@ -173,7 +196,7 @@ func BuildStatusReport(cfg *config.UserConfig, state xray.ServiceState, allStats
 	b.WriteString(fmt.Sprintf("Xray-Proxya v%s Status Report\n", buildinfo.Version))
 	b.WriteString("=====================================\n")
 	b.WriteString(fmt.Sprintf("Main Service:     %s\n", statusStr))
-	b.WriteString(fmt.Sprintf("Control Mode:     %s\n", state.ControlMode))
+	b.WriteString(fmt.Sprintf("Control Mode:     %s\n", formatStatusControlMode(state)))
 	if cfg != nil {
 		b.WriteString(fmt.Sprintf("Role:             %s\n", cfg.Role))
 		if cfg.Role != config.RoleGateway {

@@ -403,7 +403,6 @@ func CleanupFirewall() error {
 			return
 		}
 		wrapped := fmt.Errorf("gateway cleanup %s: %w", step, err)
-		fmt.Printf("⚠️ %v\n", wrapped)
 		cleanupErrs = append(cleanupErrs, wrapped)
 	}
 

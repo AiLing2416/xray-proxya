@@ -12,27 +12,34 @@ type ManagedServiceItem struct {
 	DisplayName string // e.g. "Core", "Pathd", "Sub"
 	UnitName    string // e.g. "xray-proxya.service", "xray-proxya-pathd.service"
 	Active      bool
+	Installed   bool
+	UnitPath    string
+	InitType    service.InitType
 	PID         int
-	Status      string // "Running", "Stopped", "Failed"
-	Enabled     bool   // systemd enabled on boot
+	Status      string // "Running", "Stopped", "Failed", "Not Installed"
+	Enabled     bool   // enabled on boot
 	Description string
 }
 
 // QueryManagedServices scans and checks status for all core and auxiliary services.
 func QueryManagedServices(cfg *config.UserConfig) []ManagedServiceItem {
 	statuses, _ := service.ListManagedServices(cfg)
+	initType := service.CurrentProvider().Type()
 	list := make([]ManagedServiceItem, len(statuses))
 	for i, st := range statuses {
 		status := st.State
 		if st.Active {
 			status = "Running"
-		} else if st.State == "Not Installed" {
-			status = "Stopped"
+		} else if !st.Installed || st.State == "Not Installed" {
+			status = "Not Installed"
 		}
 		list[i] = ManagedServiceItem{
 			DisplayName: st.DisplayName,
 			UnitName:    st.UnitName,
 			Active:      st.Active,
+			Installed:   st.Installed,
+			UnitPath:    st.UnitPath,
+			InitType:    initType,
 			PID:         st.PID,
 			Status:      status,
 			Enabled:     st.Enabled,
@@ -83,7 +90,9 @@ func RenderServiceListWindow(active *config.UserConfig, staging *config.UserConf
 			pidStr = fmt.Sprintf("%d", s.PID)
 		}
 		autostartStr := "Off"
-		if s.Enabled {
+		if s.Status == "Not Installed" {
+			autostartStr = "-"
+		} else if s.Enabled {
 			autostartStr = "On"
 		}
 		isDisabled := !s.Active
@@ -106,16 +115,19 @@ func RenderServiceListWindow(active *config.UserConfig, staging *config.UserConf
 		disabled = append(disabled, isDisabled)
 	}
 
-	widths := fitTableWidths(headers, rows, []int{3, 12, 9, 6, 9, 28}, width)
+	widths := fitTableWidths(headers, rows, []int{3, 10, 13, 6, 9, 25}, width)
 	headerBlock := renderRow(headers, widths, true)
 	return renderTableBody(headerBlock, rows, widths, disabled, selectedIdx, width, maxHeight, scrollOffset)
 }
 
-// BuildServiceReport builds an informative report for the selected service item.
+// BuildServiceReport builds an informative pure-data report for the selected service item.
 func BuildServiceReport(item ManagedServiceItem, role config.AppRole) string {
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("Service:     %s\n", item.DisplayName))
 	b.WriteString(fmt.Sprintf("Unit File:   %s\n", item.UnitName))
+	if item.InitType != "" {
+		b.WriteString(fmt.Sprintf("Init System: %s\n", item.InitType))
+	}
 	if isGatewayPathdItem(role, item) {
 		b.WriteString("Status:      N/A\n")
 		b.WriteString("Main PID:    -\n")
@@ -124,13 +136,22 @@ func BuildServiceReport(item ManagedServiceItem, role config.AppRole) string {
 		b.WriteString("Note:        Pathd daemon is Server-only and cannot be started on Gateway.\n")
 		return strings.TrimSpace(b.String())
 	}
+	if item.Status == "Not Installed" {
+		b.WriteString("Installed:   No\n")
+	} else if item.UnitPath != "" {
+		b.WriteString(fmt.Sprintf("Installed:   Yes (%s)\n", item.UnitPath))
+	} else if item.Installed {
+		b.WriteString("Installed:   Yes\n")
+	}
 	b.WriteString(fmt.Sprintf("Status:      %s\n", item.Status))
 	if item.PID > 0 {
 		b.WriteString(fmt.Sprintf("Main PID:    %d\n", item.PID))
 	} else {
 		b.WriteString("Main PID:    -\n")
 	}
-	if item.Enabled {
+	if item.Status == "Not Installed" {
+		b.WriteString("Autostart:   -\n")
+	} else if item.Enabled {
 		b.WriteString("Autostart:   Enabled (starts on boot)\n")
 	} else {
 		b.WriteString("Autostart:   Disabled\n")
@@ -138,4 +159,3 @@ func BuildServiceReport(item ManagedServiceItem, role config.AppRole) string {
 	b.WriteString(fmt.Sprintf("Description: %s\n", item.Description))
 	return strings.TrimSpace(b.String())
 }
-

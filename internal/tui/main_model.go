@@ -54,6 +54,7 @@ import (
 	"xray-proxya/internal/config"
 	"xray-proxya/internal/endpoint"
 	"xray-proxya/internal/gateway"
+	"xray-proxya/internal/initops"
 	"xray-proxya/internal/relaysub"
 	"xray-proxya/internal/relaytest"
 	"xray-proxya/internal/service"
@@ -273,6 +274,29 @@ type Model struct {
 	gwRuleIdx             int
 	gwRuleOldLine         string // formatted line before edit ("" when adding)
 	gwRuleValidationError string
+
+	// First-run uninitialized SETUP flow
+	setupStage       setupStage
+	setupPreflight   initops.PreflightInfo
+	setupRoleIdx     int
+	setupActionIdx   int
+	setupLingerIdx   int
+	setupLingerUser  string
+	setupInstallPlan service.InstallPlan
+	setupSteps       []setupStepItem
+	setupLogs        []string
+	setupErr         string
+	setupScroll      int
+
+	// Service tab in-bar install / setup / uninstall / linger flow
+	svcSetupStage      svcSetupStage
+	svcSetupPlan       service.InstallPlan
+	svcSetupMenuIdx    int
+	svcSetupLingerIdx  int
+	svcSetupLingerUser string
+	svcSetupFromMenu   bool
+	svcSetupOpLabel    string
+	svcSetupErr        string
 }
 
 func (m *Model) setNotice(msg string) tea.Cmd {
@@ -498,31 +522,38 @@ func InitialModel() Model {
 	ti := textinput.New()
 	ti.Focus()
 
-	nft, tproxy, tun, fwd := checkGatewayStatus()
-	services := QueryManagedServices(active)
 	locIP := utils.GetLocalIP()
-
-	return Model{
-		active:          active,
-		staging:         staging,
-		currentTab:      tabStatus,
-		cursor:          0,
-		relayResults:    make(map[string]relayTestMsg),
-		relayTestMap:    make(map[string]string),
-		relayInfoMap:    make(map[string]string),
-		relaySpeedMap:   make(map[string]string),
-		relayViewMode:   make(map[string]string),
-		serviceState:    xray.GetServiceState(),
-		managedServices: services,
-		textInput:       ti,
-		cachedIP:        locIP,
-		localIP:         locIP,
-		gwNftables:      nft,
-		gwTProxy:        tproxy,
-		gwTun:           tun,
-		gwForward:       fwd,
-		flash:           NewFlashManager(),
+	m := Model{
+		active:        active,
+		staging:       staging,
+		currentTab:    tabStatus,
+		cursor:        0,
+		relayResults:  make(map[string]relayTestMsg),
+		relayTestMap:  make(map[string]string),
+		relayInfoMap:  make(map[string]string),
+		relaySpeedMap: make(map[string]string),
+		relayViewMode: make(map[string]string),
+		textInput:     ti,
+		cachedIP:      locIP,
+		localIP:       locIP,
+		flash:         NewFlashManager(),
 	}
+
+	if active == nil && staging == nil {
+		m.setupStage = setupStageRole
+		m.setupPreflight = inspectPreflightFn()
+		m.setupRoleIdx = 0
+		return m
+	}
+
+	nft, tproxy, tun, fwd := checkGatewayStatus()
+	m.serviceState = xray.GetServiceState()
+	m.managedServices = QueryManagedServices(active)
+	m.gwNftables = nft
+	m.gwTProxy = tproxy
+	m.gwTun = tun
+	m.gwForward = fwd
+	return m
 }
 
 func (m *Model) getFlash() *FlashManager {
@@ -533,6 +564,9 @@ func (m *Model) getFlash() *FlashManager {
 }
 
 func (m Model) Init() tea.Cmd {
+	if m.setupStage != setupStageNone {
+		return nil
+	}
 	apiPort := 10085
 	if m.staging != nil && m.staging.APIInbound > 0 {
 		apiPort = m.staging.APIInbound
@@ -665,6 +699,64 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case setupStreamEventMsg:
+		if !msg.done {
+			m.applySetupProgress(msg.event)
+			if msg.ch != nil {
+				return m, waitForSetupStream(msg.ch)
+			}
+			return m, nil
+		}
+		if msg.err != nil {
+			m.setupStage = setupStageFailed
+			m.setupErr = msg.err.Error()
+			return m, nil
+		}
+		m.reloadAfterSetup()
+		cfg := m.active
+		if cfg == nil && msg.res != nil {
+			cfg = msg.res.Config
+			m.active = cfg
+			m.staging = cfg
+		}
+		m.setupInstallPlan = inspectInstallPlanFn(cfg)
+		m.setupStage = setupStagePostInstall
+		m.setupActionIdx = 0
+		m.setupErr = ""
+		return m, nil
+
+	case setupInstallResultMsg:
+		m.reloadAfterSetup()
+		m.setupInstallPlan = inspectInstallPlanFn(m.active)
+		if msg.err != nil {
+			m.setupStage = setupStagePostInstall
+			m.setupErr = msg.err.Error()
+			m.setupActionIdx = 0
+			return m, nil
+		}
+		if msg.promptLinger {
+			m.setupStage = setupStageLinger
+			m.setupLingerIdx = 0 // default: Enable
+			m.setupLingerUser = msg.lingerUser
+			m.setupErr = ""
+			return m, nil
+		}
+		cmd := m.finishSetup(fmt.Sprintf("Setup complete: %s services installed", m.setupInstallPlan.InitType))
+		return m, cmd
+
+	case setupLingerResultMsg:
+		if msg.err != nil {
+			m.setupStage = setupStageLinger
+			m.setupErr = msg.err.Error()
+			m.setupLingerIdx = 0
+			return m, nil
+		}
+		cmd := m.finishSetup(fmt.Sprintf("Setup complete: services installed & linger enabled (%s)", msg.user))
+		return m, cmd
+
+	case svcSetupOpMsg:
+		return m.handleSvcSetupOpResult(msg)
+
 	case serviceActionMsg:
 		m.serviceState = msg.state
 		m.managedServices = QueryManagedServices(m.active)
@@ -744,12 +836,24 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyMsg:
 		s := msg.String()
 
+		// First-run uninitialized SETUP flow handles all keys until finished.
+		if m.setupStage != setupStageNone {
+			return m.handleSetupKey(s)
+		}
+
 		// Any keypress stops live log follow mode (unless it's 'f'/'F' which explicitly toggles follow)
 		if m.serviceFollow && s != "f" && s != "F" {
 			m.serviceFollow = false
 			if s == "tab" || s == "shift+tab" {
 				m.infoShowLogs = false
 			}
+		}
+
+		// -------------------------------------------------------------
+		// 00. SERVICE SETUP / INSTALL / LINGER FLOW
+		// -------------------------------------------------------------
+		if m.svcSetupStage != svcSetupNone {
+			return m.handleSvcSetupKey(s)
 		}
 
 		// -------------------------------------------------------------
@@ -1558,7 +1662,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 
 		case "a", "A":
-			if m.servicePropMode || m.servicePropEdit || m.presetPropMode || m.presetPropEdit || m.inputMode != inputNone || m.infoSelectMode || m.gwSearchMode || m.gwRuleMode {
+			if m.svcSetupStage != svcSetupNone || m.servicePropMode || m.servicePropEdit || m.presetPropMode || m.presetPropEdit || m.inputMode != inputNone || m.infoSelectMode || m.gwSearchMode || m.gwRuleMode {
 				return m, nil
 			}
 			if m.currentTab == tabService {
@@ -1575,7 +1679,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, m.performApply()
 
 		case "u", "U":
-			if m.servicePropMode || m.servicePropEdit || m.presetPropMode || m.presetPropEdit || m.inputMode != inputNone || m.infoSelectMode || m.gwRuleMode {
+			if m.svcSetupStage != svcSetupNone || m.servicePropMode || m.servicePropEdit || m.presetPropMode || m.presetPropEdit || m.inputMode != inputNone || m.infoSelectMode || m.gwRuleMode {
 				return m, nil
 			}
 			if m.currentTab == tabService {
@@ -1650,6 +1754,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 
 			case "s", "S":
+				if !m.serviceState.Active && !m.serviceState.UnitInstalled {
+					return m, m.setNotice("core service not installed; switch to SERVICE tab to install")
+				}
 				action := "start"
 				if m.serviceState.Active {
 					action = "stop"
@@ -1658,6 +1765,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, tea.Batch(runMainServiceAction(action), noticeCmd)
 
 			case "r", "R":
+				if !m.serviceState.Active && !m.serviceState.UnitInstalled {
+					return m, m.setNotice("core service not installed; switch to SERVICE tab to install")
+				}
 				noticeCmd := m.setNotice("restarting main service...")
 				return m, tea.Batch(runMainServiceAction("restart"), noticeCmd)
 
@@ -1730,11 +1840,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 				return m, nil
 
+			case "i", "I":
+				m.openServiceSetup()
+				return m, nil
+
 			case " ", "s", "S":
 				if m.cursor >= 0 && m.cursor < len(m.managedServices) {
 					item := m.managedServices[m.cursor]
 					if isGatewayPathdItem(effectiveServiceRole(m.active, m.staging), item) {
 						return m, m.setNotice("pathd service is server-only; cannot start or enable on gateway")
+					}
+					if !item.Installed && item.Status == "Not Installed" {
+						return m, m.setNotice("service units not installed: press [I] to install")
 					}
 					if serviceHasStagedChanges(m.active, m.staging, item) {
 						return m, m.setNotice("pending changes: press [A] to apply first")
@@ -1753,6 +1870,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					if isGatewayPathdItem(effectiveServiceRole(m.active, m.staging), item) {
 						return m, m.setNotice("pathd service is server-only; cannot start or enable on gateway")
 					}
+					if !item.Installed && item.Status == "Not Installed" {
+						return m, m.setNotice("service units not installed: press [I] to install")
+					}
 					noticeCmd := m.setNotice(fmt.Sprintf("enabling %s...", item.DisplayName))
 					return m, tea.Batch(runUnitServiceAction("enable", item.UnitName), noticeCmd)
 				}
@@ -1763,6 +1883,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					if isGatewayPathdItem(effectiveServiceRole(m.active, m.staging), item) {
 						return m, m.setNotice("pathd service is server-only; cannot start or enable on gateway")
 					}
+					if !item.Installed && item.Status == "Not Installed" {
+						return m, m.setNotice("service units not installed: press [I] to install")
+					}
 					noticeCmd := m.setNotice(fmt.Sprintf("disabling %s...", item.DisplayName))
 					return m, tea.Batch(runUnitServiceAction("disable", item.UnitName), noticeCmd)
 				}
@@ -1772,6 +1895,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					item := m.managedServices[m.cursor]
 					if isGatewayPathdItem(effectiveServiceRole(m.active, m.staging), item) {
 						return m, m.setNotice("pathd service is server-only; cannot start or enable on gateway")
+					}
+					if !item.Installed && item.Status == "Not Installed" {
+						return m, m.setNotice("service units not installed: press [I] to install")
 					}
 					if serviceHasStagedChanges(m.active, m.staging, item) {
 						return m, m.setNotice("pending changes: press [A] to apply first")
@@ -3074,6 +3200,27 @@ func (m Model) isLargeInfo() bool {
 }
 
 func (m Model) View() string {
+	if m.setupStage != setupStageNone {
+		mainHeight, detailHeight, _, footerText := m.layoutHeights()
+		sidebar := m.renderSetupSidebar(mainHeight)
+		cWidth := m.contentWidth()
+		content := RenderSetupWindow(
+			m.setupPreflight,
+			m.setupStage,
+			m.selectedSetupRole(),
+			m.setupSteps,
+			m.setupInstallPlan,
+			m.setupErr,
+			cWidth,
+			mainHeight,
+			m.setupScroll,
+		)
+		rightPane := lipgloss.NewStyle().Height(mainHeight).MaxHeight(mainHeight).MaxWidth(cWidth).Render(content)
+		mainArea := lipgloss.JoinHorizontal(lipgloss.Top, sidebar, rightPane)
+		detailPane := m.renderSetupDetailPane(detailHeight)
+		return mainArea + "\n" + detailPane + "\n" + footerText
+	}
+
 	if m.staging == nil && m.active == nil {
 		return "Error: No configuration found."
 	}
@@ -3305,7 +3452,9 @@ func (m Model) renderDetailPane(detailContent string, height int) string {
 	isFollowTitle := false
 	isErrorTitle := false
 
-	if m.servicePropEdit {
+	if m.svcSetupStage != svcSetupNone {
+		title, isPromptTitle, isErrorTitle = m.svcSetupTitleAndState()
+	} else if m.servicePropEdit {
 		if m.servicePropIndex >= 0 && m.servicePropIndex < len(m.serviceProps) {
 			prop := m.serviceProps[m.servicePropIndex]
 			if m.serviceValidationError != "" {
@@ -3412,7 +3561,7 @@ func (m Model) renderDetailPane(detailContent string, height int) string {
 	}
 
 	var rightBadges []string
-	showShortcuts := !m.servicePropEdit && !m.servicePropMode && !m.presetProbing && !m.presetPropEdit && !m.presetPropMode && !m.relayPropEdit && !m.relayPropMode && !m.relayMenuMode && m.inputMode == inputNone && !m.infoSelectMode && !m.gwRuleMode
+	showShortcuts := m.svcSetupStage == svcSetupNone && !m.servicePropEdit && !m.servicePropMode && !m.presetProbing && !m.presetPropEdit && !m.presetPropMode && !m.relayPropEdit && !m.relayPropMode && !m.relayMenuMode && m.inputMode == inputNone && !m.infoSelectMode && !m.gwRuleMode
 	if showShortcuts {
 		hasStaged := config.StagingExists() ||
 			(m.currentTab == tabService && hasAnyServiceStagedChanges(m.active, m.staging, m.managedServices)) ||
@@ -3448,7 +3597,9 @@ func (m Model) renderDetailPane(detailContent string, height int) string {
 		maxBodyLines = 0
 	}
 
-	if m.servicePropEdit {
+	if m.svcSetupStage != svcSetupNone {
+		rawLines = append(rawLines, m.renderSvcSetupBody(lineWidth, maxBodyLines)...)
+	} else if m.servicePropEdit {
 		if m.servicePropIndex >= 0 && m.servicePropIndex < len(m.serviceProps) {
 			prop := m.serviceProps[m.servicePropIndex]
 			if prop.Type == PropInput {
@@ -3653,7 +3804,11 @@ func (m Model) renderFooter() string {
 	isCopied := m.getFlash().IsActive("copy")
 	copyLink := m.getSelectedLink()
 
-	if m.servicePropEdit {
+	if m.setupStage != setupStageNone {
+		badges = m.renderSetupFooterBadges()
+	} else if m.svcSetupStage != svcSetupNone {
+		badges = m.renderSvcSetupFooterBadges()
+	} else if m.servicePropEdit {
 		if m.servicePropIndex >= 0 && m.servicePropIndex < len(m.serviceProps) {
 			prop := m.serviceProps[m.servicePropIndex]
 			if prop.Type == PropChoice {
@@ -3721,7 +3876,11 @@ func (m Model) renderFooter() string {
 		case tabStatus:
 			badges = append(badges, "[S] Toggle", "[R] Restart", "[L] Logs", "[F] Follow", "[PgUp/PgDn] Scroll")
 		case tabService:
-			badges = append(badges, "[Enter] Config", "[Space/S] Toggle", "[R] Restart", "[E] Enable", "[D] Disable", "[L] Logs", "[F] Follow")
+			if !anyManagedServiceInstalled(m.managedServices) {
+				badges = append(badges, "[I] Install", "[Enter] Config", "[L] Logs", "[F] Follow")
+			} else {
+				badges = append(badges, "[Enter] Config", "[Space/S] Toggle", "[R] Restart", "[E] Enable", "[D] Disable", "[I] Setup", "[L] Logs", "[F] Follow")
+			}
 		case tabPresets:
 			badges = append(badges, "[Enter] Config", "[Space] Toggle", "[R] Regen", "[C] Copy")
 		case tabRelays:
