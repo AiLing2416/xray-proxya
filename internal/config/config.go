@@ -2615,6 +2615,8 @@ type ModeInfo struct {
 	Skin         string     `json:"skin,omitempty"`
 	SkinDomain   string     `json:"skin_domain,omitempty"`
 	RegenFlag    bool       `json:"regen_flag,omitempty"`
+
+	legacyShadowsocksTCP bool
 }
 
 // NormalizePresetListen parses, validates, and normalizes a preset listen specification.
@@ -2753,6 +2755,7 @@ func (m *ModeInfo) UnmarshalJSON(data []byte) error {
 	}
 	if m.Mode == LegacyModeShadowsocksTCP {
 		m.Mode = ModeShadowsocks
+		m.legacyShadowsocksTCP = true
 	}
 	return nil
 }
@@ -3053,7 +3056,31 @@ func normalizeDNSStrategyValue(value string) (string, bool) {
 	}
 }
 
+// HasLegacyInlineGateway reports whether this config was loaded from a JSON
+// file that still contained an inline pre-gateway.conf "gateway" object.
+func (cfg *UserConfig) HasLegacyInlineGateway() bool {
+	return cfg != nil && cfg.legacyGateway
+}
+
+// ClearLegacyInlineGateway marks the inline legacy gateway section as handled.
+func (cfg *UserConfig) ClearLegacyInlineGateway() {
+	if cfg != nil {
+		cfg.legacyGateway = false
+	}
+}
+
 func (cfg *UserConfig) BackfillDefaults() []string {
+	if cfg == nil {
+		return nil
+	}
+	changes := cfg.BackfillJSONDefaults()
+	changes = append(changes, cfg.backfillGatewayDefaults()...)
+	return changes
+}
+
+// BackfillJSONDefaults backfills and migrates only fields persisted in
+// config.json, without mutating cfg.Gateway (which lives in gateway.conf).
+func (cfg *UserConfig) BackfillJSONDefaults() []string {
 	if cfg == nil {
 		return nil
 	}
@@ -3119,6 +3146,305 @@ func (cfg *UserConfig) BackfillDefaults() []string {
 		cfg.GateURL = strings.TrimSpace(cfg.AddressSub)
 		changes = append(changes, "migrated address_sub to gate_url")
 	}
+	if strings.TrimSpace(cfg.GuestSubBind) == "" {
+		cfg.GuestSubBind = "127.0.0.1"
+		changes = append(changes, "set missing guest_sub_bind=127.0.0.1")
+	}
+
+	legacyAdminIdx := -1
+	for i := range cfg.Subscriptions {
+		if cfg.Subscriptions[i].Alias == "admin" {
+			legacyAdminIdx = i
+			break
+		}
+	}
+	if legacyAdminIdx >= 0 {
+		legacyAdmin := cfg.Subscriptions[legacyAdminIdx]
+		if cfg.AdminSub.Token == "" {
+			cfg.AdminSub.Token = legacyAdmin.Token
+			changes = append(changes, "migrated legacy admin subscription token")
+		}
+		if cfg.AdminSub.Address == "" {
+			cfg.AdminSub.Address = legacyAdmin.Address
+			changes = append(changes, "migrated legacy admin subscription address")
+		}
+		if cfg.AdminSub.TargetType == "direct" && legacyAdmin.TargetType != "" {
+			cfg.AdminSub.TargetType = legacyAdmin.TargetType
+			cfg.AdminSub.TargetAlias = legacyAdmin.TargetAlias
+			changes = append(changes, "migrated legacy admin subscription target")
+		}
+	}
+	if cfg.AdminSub.Port == 0 && cfg.SubPort > 0 {
+		cfg.AdminSub.Port = cfg.SubPort
+		changes = append(changes, "migrated legacy sub_port to admin_sub.port")
+	}
+	// In the new schema an endpoint exists when it has a token; systemd owns
+	// whether it serves requests. A deliberately disabled legacy endpoint is
+	// therefore removed rather than accidentally exposed after migration.
+	if cfg.AdminSub.legacyEnabled != nil && !*cfg.AdminSub.legacyEnabled {
+		cfg.AdminSub = AdminSubConfig{}
+		changes = append(changes, "removed disabled legacy admin subscription")
+	}
+	if cfg.AdminSub.Token != "" && cfg.AdminSub.TargetType == "" {
+		cfg.AdminSub.TargetType = "direct"
+		changes = append(changes, "set missing admin_sub.target_type=direct")
+	}
+	if cfg.AdminSub.Token != "" && cfg.AdminSub.Port == 0 && cfg.SubPort > 0 {
+		cfg.AdminSub.Port = cfg.SubPort
+	}
+	legacyRotate := cfg.AdminSub.legacyMode == "ipv6-rotate" ||
+		(cfg.AdminSub.legacyIPv6Rotate.legacyEnabled != nil && *cfg.AdminSub.legacyIPv6Rotate.legacyEnabled) ||
+		(cfg.legacyIPv6Pool.legacyEnabled != nil && *cfg.legacyIPv6Pool.legacyEnabled)
+	if legacyRotate && cfg.AdminSub.Token != "" && cfg.AdminSub.IPv6Rotation == "" {
+		rotation := cfg.AdminSub.legacyIPv6Rotate
+		if rotation.Subnet == "" {
+			rotation.Subnet = cfg.legacyIPv6Pool.Subnet
+		}
+		if rotation.Interface == "" {
+			rotation.Interface = cfg.legacyIPv6Pool.Interface
+		}
+		if rotation.MaxAddresses == 0 {
+			rotation.MaxAddresses = cfg.legacyIPv6Pool.MaxAddresses
+		}
+		if !rotation.EnableNDP {
+			rotation.EnableNDP = cfg.legacyIPv6Pool.EnableNDP
+		}
+		cfg.IPv6Rotation = IPv6Config{Subnet: rotation.Subnet, Interface: rotation.Interface, MaxAddresses: rotation.MaxAddresses, EnableNDP: rotation.EnableNDP}
+		cfg.IPv6Rotations["default"] = cfg.IPv6Rotation
+		cfg.AdminSub.IPv6Rotation = "default"
+		changes = append(changes, "migrated legacy IPv6 rotation to ipv6_rotation")
+	}
+	if cfg.IPv6Rotation.Subnet == "" && cfg.IPv6Rotations != nil && cfg.IPv6Rotations["default"].Subnet != "" {
+		cfg.IPv6Rotation = cfg.IPv6Rotations["default"]
+	}
+	if cfg.IPv6Rotation.Subnet != "" {
+		if cfg.IPv6Rotations == nil {
+			cfg.IPv6Rotations = make(map[string]IPv6Config)
+		}
+		cfg.IPv6Rotations["default"] = cfg.IPv6Rotation
+	}
+	if cfg.SubscriptionInstances == nil {
+		cfg.SubscriptionInstances = make(map[string]AdminSubConfig)
+	}
+	if cfg.AdminSub.Token != "" {
+		cfg.SubscriptionInstances["default"] = cfg.AdminSub
+	} else if defaultSub, ok := cfg.SubscriptionInstances["default"]; ok && defaultSub.Token != "" {
+		cfg.AdminSub = defaultSub
+	}
+	if cfg.AdminSub.Port > 0 && cfg.SubPort != cfg.AdminSub.Port {
+		cfg.SubPort = cfg.AdminSub.Port
+		changes = append(changes, "synced legacy sub_port from admin_sub.port")
+	}
+	if cfg.legacyIPv6Pool.Subnet != "" || cfg.legacyIPv6Pool.Interface != "" || cfg.legacyIPv6Pool.MaxAddresses != 0 || cfg.legacyIPv6Pool.EnableNDP {
+		cfg.legacyIPv6Pool = IPv6Config{}
+		changes = append(changes, "removed migrated legacy ipv6_pool")
+	}
+	if legacyAdminIdx >= 0 {
+		newSubs := make([]Subscription, 0, len(cfg.Subscriptions)-1)
+		for _, sub := range cfg.Subscriptions {
+			if sub.Alias == "admin" {
+				continue
+			}
+			newSubs = append(newSubs, sub)
+		}
+		cfg.Subscriptions = newSubs
+		changes = append(changes, "removed managed admin alias from legacy subscriptions")
+	}
+
+	for i := range cfg.CustomOutbounds {
+		co := &cfg.CustomOutbounds[i]
+		if co.UserUUID == "" {
+			co.UserUUID = randomHexString(32)
+			changes = append(changes, "generated missing user_uuid for outbound "+co.Alias)
+		}
+		if co.Config == nil {
+			co.Config = map[string]interface{}{}
+			changes = append(changes, "initialized config for outbound "+co.Alias)
+		} else if sharelink.FlattenLegacyOutbound(co.Config) {
+			changes = append(changes, "migrated legacy outbound format for outbound "+co.Alias)
+		}
+		if normalizedStrategy, changed := normalizeDNSStrategyValue(co.DNSStrategy); changed {
+			co.DNSStrategy = normalizedStrategy
+			changes = append(changes, "normalized dns_strategy for outbound "+co.Alias)
+		}
+		if normalizedServers, changed := normalizeStringSlice(co.DNSServers); changed {
+			co.DNSServers = normalizedServers
+			changes = append(changes, "normalized dns_servers for outbound "+co.Alias)
+		}
+	}
+
+	for i := range cfg.Guests {
+		guest := &cfg.Guests[i]
+		cleanAlias := strings.ToLower(strings.TrimSpace(guest.Alias))
+		if cleanAlias != "" && cleanAlias != guest.Alias {
+			changes = append(changes, fmt.Sprintf("normalized guest alias %q to lowercase %q", guest.Alias, cleanAlias))
+			guest.Alias = cleanAlias
+		}
+		if guest.UUID == "" {
+			guest.UUID = randomHexString(32)
+			changes = append(changes, "generated missing UUID for guest "+guest.Alias)
+		}
+		if guest.UsedBytes < 0 && guest.UsedBytes != -1 {
+			guest.UsedBytes = 0
+			changes = append(changes, "normalized negative used_bytes for guest "+guest.Alias)
+		}
+		switch guest.DisabledReason {
+		case GuestDisabledQuotaZero, GuestDisabledQuotaReached, GuestDisabledManual, GuestDisabledNone:
+		default:
+			guest.DisabledReason = GuestDisabledNone
+			changes = append(changes, "cleared invalid disabled_reason for guest "+guest.Alias)
+		}
+		if guest.Enabled && guest.DisabledReason != GuestDisabledNone {
+			guest.DisabledReason = GuestDisabledNone
+			changes = append(changes, "cleared stale disabled_reason for enabled guest "+guest.Alias)
+		}
+		if !guest.Enabled && guest.DisabledReason == GuestDisabledNone {
+			if guest.QuotaGB == 0 {
+				guest.DisabledReason = GuestDisabledQuotaZero
+				changes = append(changes, "backfilled disabled_reason=quota_zero for guest "+guest.Alias)
+			} else {
+				guest.DisabledReason = GuestDisabledManual
+				changes = append(changes, "backfilled disabled_reason=manual for guest "+guest.Alias)
+			}
+		}
+		if guest.OutboundConf != nil && sharelink.FlattenLegacyOutbound(guest.OutboundConf) {
+			changes = append(changes, "migrated legacy outbound format for guest "+guest.Alias)
+		}
+		if guest.ResetDay < 1 || guest.ResetDay > 31 {
+			guest.ResetDay = 1
+			changes = append(changes, "normalized invalid reset_day for guest "+guest.Alias)
+		}
+	}
+
+	for i := range cfg.Presets {
+		m := &cfg.Presets[i]
+		if m.Mode == LegacyModeShadowsocksTCP || m.legacyShadowsocksTCP {
+			m.Mode = ModeShadowsocks
+			m.legacyShadowsocksTCP = false
+			changes = append(changes, "migrated preset mode shadowsocks-tcp to shadowsocks")
+		}
+		if m.Skin != "" && !IsValidSkin(m.Skin) {
+			m.Skin = ""
+			m.SkinDomain = ""
+			changes = append(changes, "cleared invalid skin for preset "+string(m.Mode))
+		}
+		if m.Mode == ModeHysteria2 && m.Skin != "" && m.SkinDomain == "" {
+			if m.SNI != "" {
+				m.SkinDomain = m.SNI
+			} else {
+				m.SkinDomain = "www.bing.com"
+			}
+		}
+		if m.Skin != "" && m.SkinDomain == "" {
+			// If skin is set but domain is missing, skin cannot be active
+			m.Skin = ""
+			changes = append(changes, "cleared skin without domain for preset "+string(m.Mode))
+		}
+		if m.Skin != "" && m.Mode != ModeVLESSVision && m.Mode != ModeVLESSReality && m.Mode != ModeHysteria2 {
+			m.Skin = ""
+			m.SkinDomain = ""
+			changes = append(changes, "cleared unsupported skin for preset "+string(m.Mode))
+		}
+		if (m.Settings.MLDSA65Seed != "" || m.Settings.MLDSA65Verify != "") && m.Mode != ModeVLESSVision && m.Mode != ModeVLESSReality {
+			m.Settings.MLDSA65Seed = ""
+			m.Settings.MLDSA65Verify = ""
+			changes = append(changes, "cleared unsupported mldsa65 settings for preset "+string(m.Mode))
+		} else if (m.Settings.MLDSA65Seed != "") != (m.Settings.MLDSA65Verify != "") {
+			m.Settings.MLDSA65Seed = ""
+			m.Settings.MLDSA65Verify = ""
+			changes = append(changes, "cleared incomplete mldsa65 keypair for preset "+string(m.Mode))
+		}
+		if m.Skin != "" {
+			if cfg.SkinPort <= 0 || cfg.SkinPort >= 65536 {
+				customPort := 0
+				if strings.HasPrefix(m.Dest, "127.0.0.1:") {
+					if p, err := strconv.Atoi(strings.TrimPrefix(m.Dest, "127.0.0.1:")); err == nil && p != 8443 && p != 9443 {
+						customPort = p
+					}
+				}
+				if customPort > 0 {
+					cfg.SkinPort = customPort
+					changes = append(changes, fmt.Sprintf("adopted existing skin dest port %d as skin_port", cfg.SkinPort))
+				} else {
+					cfg.EnsureSkinPort()
+					changes = append(changes, fmt.Sprintf("allocated random skin_port %d", cfg.SkinPort))
+				}
+			}
+		}
+		if m.Mode == ModeVLESSVision || m.Mode == ModeVLESSReality {
+			if m.Fingerprint == "" || !IsAllowedRealityFingerprint(m.Fingerprint) {
+				fp, err := GetRandomRealityFingerprint()
+				if err != nil {
+					fp = "chrome"
+				}
+				m.Fingerprint = fp
+				changes = append(changes, "backfilled reality fingerprint for preset "+string(m.Mode))
+			}
+			if m.SNI != "" {
+				normSNI := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(m.SNI)), ".")
+				if normSNI != m.SNI {
+					m.SNI = normSNI
+					changes = append(changes, "normalized SNI for preset "+string(m.Mode))
+				}
+				if m.Dest == "" {
+					if m.Skin != "" {
+						skinPort := cfg.EnsureSkinPort()
+						m.Dest = fmt.Sprintf("127.0.0.1:%d", skinPort)
+						changes = append(changes, fmt.Sprintf("set skin dest to 127.0.0.1:%d for preset %s", skinPort, m.Mode))
+					} else {
+						m.Dest = net.JoinHostPort(normSNI, "443")
+						changes = append(changes, "backfilled default dest for preset "+string(m.Mode))
+					}
+				} else {
+					// If Dest is local fallback for skin, preserve it
+					isLocalDest := strings.HasPrefix(m.Dest, "127.0.0.1:") || strings.HasPrefix(m.Dest, "localhost:")
+					if m.Skin != "" && isLocalDest {
+						skinDest := fmt.Sprintf("127.0.0.1:%d", cfg.SkinPort)
+						if m.Dest != skinDest {
+							m.Dest = skinDest
+							changes = append(changes, fmt.Sprintf("migrated skin dest port to %d for preset %s", cfg.SkinPort, m.Mode))
+						}
+					} else if m.Skin != "" {
+						skinDest := fmt.Sprintf("127.0.0.1:%d", cfg.SkinPort)
+						m.Dest = skinDest
+						changes = append(changes, fmt.Sprintf("set skin dest to %s for preset %s", skinDest, m.Mode))
+					} else {
+						destHost, _, normDest, err := NormalizeRealityTarget(m.Dest)
+						if err != nil || destHost != normSNI {
+							m.Dest = net.JoinHostPort(normSNI, "443")
+							changes = append(changes, "aligned mismatched dest with SNI for preset "+string(m.Mode))
+						} else if normDest != m.Dest {
+							m.Dest = normDest
+							changes = append(changes, "normalized dest for preset "+string(m.Mode))
+						}
+					}
+				}
+			}
+		}
+		if m.Mode == ModeHysteria2 {
+			changes = append(changes, cfg.backfillHysteria2(m)...)
+		}
+	}
+
+	beforeModes := len(cfg.Presets)
+	cfg.Normalize()
+	if cfg.Role == RoleServer && len(cfg.Presets) != beforeModes {
+		changes = append(changes, "completed presets to current preset set")
+	}
+	for i := range cfg.Presets {
+		if cfg.Presets[i].Mode == ModeHysteria2 {
+			changes = append(changes, cfg.backfillHysteria2(&cfg.Presets[i])...)
+		}
+	}
+
+	return changes
+}
+
+func (cfg *UserConfig) backfillGatewayDefaults() []string {
+	if cfg == nil {
+		return nil
+	}
+	changes := []string{}
 	if cfg.Role == RoleGateway {
 		if cfg.Gateway.Mode == "" {
 			cfg.Gateway.Mode = "tproxy"
@@ -3315,296 +3641,6 @@ func (cfg *UserConfig) BackfillDefaults() []string {
 			changes = append(changes, "normalized gateway.dns_records")
 		}
 	}
-	if strings.TrimSpace(cfg.GuestSubBind) == "" {
-		cfg.GuestSubBind = "127.0.0.1"
-		changes = append(changes, "set missing guest_sub_bind=127.0.0.1")
-	}
-
-	legacyAdminIdx := -1
-	for i := range cfg.Subscriptions {
-		if cfg.Subscriptions[i].Alias == "admin" {
-			legacyAdminIdx = i
-			break
-		}
-	}
-	if legacyAdminIdx >= 0 {
-		legacyAdmin := cfg.Subscriptions[legacyAdminIdx]
-		if cfg.AdminSub.Token == "" {
-			cfg.AdminSub.Token = legacyAdmin.Token
-			changes = append(changes, "migrated legacy admin subscription token")
-		}
-		if cfg.AdminSub.Address == "" {
-			cfg.AdminSub.Address = legacyAdmin.Address
-			changes = append(changes, "migrated legacy admin subscription address")
-		}
-		if cfg.AdminSub.TargetType == "direct" && legacyAdmin.TargetType != "" {
-			cfg.AdminSub.TargetType = legacyAdmin.TargetType
-			cfg.AdminSub.TargetAlias = legacyAdmin.TargetAlias
-			changes = append(changes, "migrated legacy admin subscription target")
-		}
-	}
-	if cfg.AdminSub.Port == 0 && cfg.SubPort > 0 {
-		cfg.AdminSub.Port = cfg.SubPort
-		changes = append(changes, "migrated legacy sub_port to admin_sub.port")
-	}
-	// In the new schema an endpoint exists when it has a token; systemd owns
-	// whether it serves requests. A deliberately disabled legacy endpoint is
-	// therefore removed rather than accidentally exposed after migration.
-	if cfg.AdminSub.legacyEnabled != nil && !*cfg.AdminSub.legacyEnabled {
-		cfg.AdminSub = AdminSubConfig{}
-		changes = append(changes, "removed disabled legacy admin subscription")
-	}
-	if cfg.AdminSub.Token != "" && cfg.AdminSub.TargetType == "" {
-		cfg.AdminSub.TargetType = "direct"
-		changes = append(changes, "set missing admin_sub.target_type=direct")
-	}
-	if cfg.AdminSub.Token != "" && cfg.AdminSub.Port == 0 && cfg.SubPort > 0 {
-		cfg.AdminSub.Port = cfg.SubPort
-	}
-	legacyRotate := cfg.AdminSub.legacyMode == "ipv6-rotate" ||
-		(cfg.AdminSub.legacyIPv6Rotate.legacyEnabled != nil && *cfg.AdminSub.legacyIPv6Rotate.legacyEnabled) ||
-		(cfg.legacyIPv6Pool.legacyEnabled != nil && *cfg.legacyIPv6Pool.legacyEnabled)
-	if legacyRotate && cfg.AdminSub.Token != "" && cfg.AdminSub.IPv6Rotation == "" {
-		rotation := cfg.AdminSub.legacyIPv6Rotate
-		if rotation.Subnet == "" {
-			rotation.Subnet = cfg.legacyIPv6Pool.Subnet
-		}
-		if rotation.Interface == "" {
-			rotation.Interface = cfg.legacyIPv6Pool.Interface
-		}
-		if rotation.MaxAddresses == 0 {
-			rotation.MaxAddresses = cfg.legacyIPv6Pool.MaxAddresses
-		}
-		if !rotation.EnableNDP {
-			rotation.EnableNDP = cfg.legacyIPv6Pool.EnableNDP
-		}
-		cfg.IPv6Rotation = IPv6Config{Subnet: rotation.Subnet, Interface: rotation.Interface, MaxAddresses: rotation.MaxAddresses, EnableNDP: rotation.EnableNDP}
-		cfg.IPv6Rotations["default"] = cfg.IPv6Rotation
-		cfg.AdminSub.IPv6Rotation = "default"
-		changes = append(changes, "migrated legacy IPv6 rotation to ipv6_rotation")
-	}
-	if cfg.IPv6Rotation.Subnet == "" && cfg.IPv6Rotations != nil && cfg.IPv6Rotations["default"].Subnet != "" {
-		cfg.IPv6Rotation = cfg.IPv6Rotations["default"]
-	}
-	if cfg.IPv6Rotation.Subnet != "" {
-		if cfg.IPv6Rotations == nil {
-			cfg.IPv6Rotations = make(map[string]IPv6Config)
-		}
-		cfg.IPv6Rotations["default"] = cfg.IPv6Rotation
-	}
-	if cfg.SubscriptionInstances == nil {
-		cfg.SubscriptionInstances = make(map[string]AdminSubConfig)
-	}
-	if cfg.AdminSub.Token != "" {
-		cfg.SubscriptionInstances["default"] = cfg.AdminSub
-	} else if defaultSub, ok := cfg.SubscriptionInstances["default"]; ok && defaultSub.Token != "" {
-		cfg.AdminSub = defaultSub
-	}
-	if cfg.AdminSub.Port > 0 && cfg.SubPort != cfg.AdminSub.Port {
-		cfg.SubPort = cfg.AdminSub.Port
-		changes = append(changes, "synced legacy sub_port from admin_sub.port")
-	}
-	if cfg.legacyIPv6Pool.Subnet != "" || cfg.legacyIPv6Pool.Interface != "" || cfg.legacyIPv6Pool.MaxAddresses != 0 || cfg.legacyIPv6Pool.EnableNDP {
-		cfg.legacyIPv6Pool = IPv6Config{}
-		changes = append(changes, "removed migrated legacy ipv6_pool")
-	}
-	if legacyAdminIdx >= 0 {
-		newSubs := make([]Subscription, 0, len(cfg.Subscriptions)-1)
-		for _, sub := range cfg.Subscriptions {
-			if sub.Alias == "admin" {
-				continue
-			}
-			newSubs = append(newSubs, sub)
-		}
-		cfg.Subscriptions = newSubs
-		changes = append(changes, "removed managed admin alias from legacy subscriptions")
-	}
-
-	for i := range cfg.CustomOutbounds {
-		co := &cfg.CustomOutbounds[i]
-		if co.UserUUID == "" {
-			co.UserUUID = randomHexString(32)
-			changes = append(changes, "generated missing user_uuid for outbound "+co.Alias)
-		}
-		if co.Config == nil {
-			co.Config = map[string]interface{}{}
-			changes = append(changes, "initialized config for outbound "+co.Alias)
-		} else if sharelink.FlattenLegacyOutbound(co.Config) {
-			changes = append(changes, "migrated legacy outbound format for outbound "+co.Alias)
-		}
-		if normalizedStrategy, changed := normalizeDNSStrategyValue(co.DNSStrategy); changed {
-			co.DNSStrategy = normalizedStrategy
-			changes = append(changes, "normalized dns_strategy for outbound "+co.Alias)
-		}
-		if normalizedServers, changed := normalizeStringSlice(co.DNSServers); changed {
-			co.DNSServers = normalizedServers
-			changes = append(changes, "normalized dns_servers for outbound "+co.Alias)
-		}
-	}
-
-	for i := range cfg.Guests {
-		guest := &cfg.Guests[i]
-		cleanAlias := strings.ToLower(strings.TrimSpace(guest.Alias))
-		if cleanAlias != "" && cleanAlias != guest.Alias {
-			changes = append(changes, fmt.Sprintf("normalized guest alias %q to lowercase %q", guest.Alias, cleanAlias))
-			guest.Alias = cleanAlias
-		}
-		if guest.UUID == "" {
-			guest.UUID = randomHexString(32)
-			changes = append(changes, "generated missing UUID for guest "+guest.Alias)
-		}
-		if guest.UsedBytes < 0 && guest.UsedBytes != -1 {
-			guest.UsedBytes = 0
-			changes = append(changes, "normalized negative used_bytes for guest "+guest.Alias)
-		}
-		switch guest.DisabledReason {
-		case GuestDisabledQuotaZero, GuestDisabledQuotaReached, GuestDisabledManual, GuestDisabledNone:
-		default:
-			guest.DisabledReason = GuestDisabledNone
-			changes = append(changes, "cleared invalid disabled_reason for guest "+guest.Alias)
-		}
-		if guest.Enabled && guest.DisabledReason != GuestDisabledNone {
-			guest.DisabledReason = GuestDisabledNone
-			changes = append(changes, "cleared stale disabled_reason for enabled guest "+guest.Alias)
-		}
-		if !guest.Enabled && guest.DisabledReason == GuestDisabledNone {
-			if guest.QuotaGB == 0 {
-				guest.DisabledReason = GuestDisabledQuotaZero
-				changes = append(changes, "backfilled disabled_reason=quota_zero for guest "+guest.Alias)
-			} else {
-				guest.DisabledReason = GuestDisabledManual
-				changes = append(changes, "backfilled disabled_reason=manual for guest "+guest.Alias)
-			}
-		}
-		if guest.OutboundConf != nil && sharelink.FlattenLegacyOutbound(guest.OutboundConf) {
-			changes = append(changes, "migrated legacy outbound format for guest "+guest.Alias)
-		}
-		if guest.ResetDay < 1 || guest.ResetDay > 31 {
-			guest.ResetDay = 1
-			changes = append(changes, "normalized invalid reset_day for guest "+guest.Alias)
-		}
-	}
-
-	for i := range cfg.Presets {
-		m := &cfg.Presets[i]
-		if m.Mode == LegacyModeShadowsocksTCP {
-			m.Mode = ModeShadowsocks
-			changes = append(changes, "migrated preset mode shadowsocks-tcp to shadowsocks")
-		}
-		if m.Skin != "" && !IsValidSkin(m.Skin) {
-			m.Skin = ""
-			m.SkinDomain = ""
-			changes = append(changes, "cleared invalid skin for preset "+string(m.Mode))
-		}
-		if m.Mode == ModeHysteria2 && m.Skin != "" && m.SkinDomain == "" {
-			if m.SNI != "" {
-				m.SkinDomain = m.SNI
-			} else {
-				m.SkinDomain = "www.bing.com"
-			}
-		}
-		if m.Skin != "" && m.SkinDomain == "" {
-			// If skin is set but domain is missing, skin cannot be active
-			m.Skin = ""
-			changes = append(changes, "cleared skin without domain for preset "+string(m.Mode))
-		}
-		if m.Skin != "" && m.Mode != ModeVLESSVision && m.Mode != ModeVLESSReality && m.Mode != ModeHysteria2 {
-			m.Skin = ""
-			m.SkinDomain = ""
-			changes = append(changes, "cleared unsupported skin for preset "+string(m.Mode))
-		}
-		if (m.Settings.MLDSA65Seed != "" || m.Settings.MLDSA65Verify != "") && m.Mode != ModeVLESSVision && m.Mode != ModeVLESSReality {
-			m.Settings.MLDSA65Seed = ""
-			m.Settings.MLDSA65Verify = ""
-			changes = append(changes, "cleared unsupported mldsa65 settings for preset "+string(m.Mode))
-		} else if (m.Settings.MLDSA65Seed != "") != (m.Settings.MLDSA65Verify != "") {
-			m.Settings.MLDSA65Seed = ""
-			m.Settings.MLDSA65Verify = ""
-			changes = append(changes, "cleared incomplete mldsa65 keypair for preset "+string(m.Mode))
-		}
-		if m.Skin != "" {
-			if cfg.SkinPort <= 0 || cfg.SkinPort >= 65536 {
-				customPort := 0
-				if strings.HasPrefix(m.Dest, "127.0.0.1:") {
-					if p, err := strconv.Atoi(strings.TrimPrefix(m.Dest, "127.0.0.1:")); err == nil && p != 8443 && p != 9443 {
-						customPort = p
-					}
-				}
-				if customPort > 0 {
-					cfg.SkinPort = customPort
-					changes = append(changes, fmt.Sprintf("adopted existing skin dest port %d as skin_port", cfg.SkinPort))
-				} else {
-					cfg.EnsureSkinPort()
-					changes = append(changes, fmt.Sprintf("allocated random skin_port %d", cfg.SkinPort))
-				}
-			}
-		}
-		if m.Mode == ModeVLESSVision || m.Mode == ModeVLESSReality {
-			if m.Fingerprint == "" || !IsAllowedRealityFingerprint(m.Fingerprint) {
-				fp, err := GetRandomRealityFingerprint()
-				if err != nil {
-					fp = "chrome"
-				}
-				m.Fingerprint = fp
-				changes = append(changes, "backfilled reality fingerprint for preset "+string(m.Mode))
-			}
-			if m.SNI != "" {
-				normSNI := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(m.SNI)), ".")
-				if normSNI != m.SNI {
-					m.SNI = normSNI
-					changes = append(changes, "normalized SNI for preset "+string(m.Mode))
-				}
-				if m.Dest == "" {
-					if m.Skin != "" {
-						skinPort := cfg.EnsureSkinPort()
-						m.Dest = fmt.Sprintf("127.0.0.1:%d", skinPort)
-						changes = append(changes, fmt.Sprintf("set skin dest to 127.0.0.1:%d for preset %s", skinPort, m.Mode))
-					} else {
-						m.Dest = net.JoinHostPort(normSNI, "443")
-						changes = append(changes, "backfilled default dest for preset "+string(m.Mode))
-					}
-				} else {
-					// If Dest is local fallback for skin, preserve it
-					isLocalDest := strings.HasPrefix(m.Dest, "127.0.0.1:") || strings.HasPrefix(m.Dest, "localhost:")
-					if m.Skin != "" && isLocalDest {
-						skinDest := fmt.Sprintf("127.0.0.1:%d", cfg.SkinPort)
-						if m.Dest != skinDest {
-							m.Dest = skinDest
-							changes = append(changes, fmt.Sprintf("migrated skin dest port to %d for preset %s", cfg.SkinPort, m.Mode))
-						}
-					} else if m.Skin != "" {
-						skinDest := fmt.Sprintf("127.0.0.1:%d", cfg.SkinPort)
-						m.Dest = skinDest
-						changes = append(changes, fmt.Sprintf("set skin dest to %s for preset %s", skinDest, m.Mode))
-					} else {
-						destHost, _, normDest, err := NormalizeRealityTarget(m.Dest)
-						if err != nil || destHost != normSNI {
-							m.Dest = net.JoinHostPort(normSNI, "443")
-							changes = append(changes, "aligned mismatched dest with SNI for preset "+string(m.Mode))
-						} else if normDest != m.Dest {
-							m.Dest = normDest
-							changes = append(changes, "normalized dest for preset "+string(m.Mode))
-						}
-					}
-				}
-			}
-		}
-		if m.Mode == ModeHysteria2 {
-			changes = append(changes, cfg.backfillHysteria2(m)...)
-		}
-	}
-
-	beforeModes := len(cfg.Presets)
-	cfg.Normalize()
-	if cfg.Role == RoleServer && len(cfg.Presets) != beforeModes {
-		changes = append(changes, "completed presets to current preset set")
-	}
-	for i := range cfg.Presets {
-		if cfg.Presets[i].Mode == ModeHysteria2 {
-			changes = append(changes, cfg.backfillHysteria2(&cfg.Presets[i])...)
-		}
-	}
-
 	return changes
 }
 
@@ -3873,17 +3909,20 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 // the gateway.conf text for a UserConfig. It is used to migrate v0.5.x configs.
 var GatewayConfigGenerator func(cfg *UserConfig) string
 
-// migrateLegacyGateway upgrades a v0.5.x config, whose Gateway settings lived
-// inline in config.json, to the declarative gateway.conf layout. Only upgrades
-// from v0.5.x are supported: gateway.conf did not exist in any release before
-// this layout. It is a no-op once either gateway file exists, so it runs at
-// most once, and the inline copy disappears on the next config.json save.
-func migrateLegacyGateway(cfg *UserConfig) error {
+// MigrateLegacyGatewayEx upgrades a v0.5.x config whose Gateway settings lived
+// inline in config.json to the declarative gateway.conf (or gateway.conf.staging
+// when staging is true) layout. It is a no-op once a gateway.conf file already
+// exists, so it never overwrites an existing user-authored gateway.conf.
+func MigrateLegacyGatewayEx(cfg *UserConfig, staging bool) (bool, error) {
 	if cfg == nil || !cfg.legacyGateway || cfg.Role != RoleGateway || GatewayConfigGenerator == nil {
-		return nil
+		return false, nil
 	}
-	if GatewayConfExists() {
-		return nil
+	if staging {
+		if GatewayConfStaged() || GatewayConfExists() {
+			return false, nil
+		}
+	} else if GatewayConfExists() {
+		return false, nil
 	}
 	if strings.EqualFold(strings.TrimSpace(cfg.Gateway.Mode), "tun") {
 		cfg.Gateway.Mode = "tproxy"
@@ -3891,14 +3930,25 @@ func migrateLegacyGateway(cfg *UserConfig) error {
 	} else if strings.TrimSpace(cfg.Gateway.Mode) == "" {
 		cfg.Gateway.Mode = "tproxy"
 	}
+	cfg.backfillGatewayDefaults()
 	content := []byte(GatewayConfigGenerator(cfg))
 	if err := os.MkdirAll(GetConfigDir(), 0700); err != nil {
-		return fmt.Errorf("migrate legacy gateway config: %w", err)
+		return false, fmt.Errorf("migrate legacy gateway config: %w", err)
 	}
-	if err := writeFileAtomic(GetGatewayConfPath(), content, 0600); err != nil {
-		return fmt.Errorf("migrate legacy gateway config: %w", err)
+	if err := writeFileAtomic(GetGatewayConfPathEx(staging), content, 0600); err != nil {
+		return false, fmt.Errorf("migrate legacy gateway config: %w", err)
 	}
-	return nil
+	return true, nil
+}
+
+// migrateLegacyGateway upgrades a v0.5.x config, whose Gateway settings lived
+// inline in config.json, to the declarative gateway.conf layout. Only upgrades
+// from v0.5.x are supported: gateway.conf did not exist in any release before
+// this layout. It is a no-op once either gateway file exists, so it runs at
+// most once, and the inline copy disappears on the next config.json save.
+func migrateLegacyGateway(cfg *UserConfig) error {
+	_, err := MigrateLegacyGatewayEx(cfg, false)
+	return err
 }
 
 func RollbackGatewayConf() error {
@@ -4038,13 +4088,16 @@ func defaultGatewayConfLoader(staging bool, userCfg *UserConfig) (*GatewayConfig
 			case "tun", "tun_enabled":
 				vLow := strings.ToLower(v)
 				gw.TUNEnabled = (vLow == "true" || vLow == "1" || vLow == "yes" || vLow == "on")
-			case "fail_open":
+			case "fail_open", "failopen":
 				vLow := strings.ToLower(v)
 				gw.FailOpen = (vLow == "true" || vLow == "1" || vLow == "yes" || vLow == "on")
 			case "nat":
 				vLow := strings.ToLower(v)
 				gw.NATDisabled = !(vLow == "true" || vLow == "1" || vLow == "yes" || vLow == "on")
-			case "wan":
+			case "nat_disabled":
+				vLow := strings.ToLower(v)
+				gw.NATDisabled = (vLow == "true" || vLow == "1" || vLow == "yes" || vLow == "on")
+			case "wan", "wan_interface":
 				gw.WANInterface = v
 			case "tproxy_port", "tproxy":
 				if p, err := strconv.Atoi(v); err == nil {
@@ -4110,12 +4163,48 @@ func defaultGatewayConfLoader(staging bool, userCfg *UserConfig) (*GatewayConfig
 						gw.DNSServers = append(gw.DNSServers, sTrim)
 					}
 				}
-			case "bootstrap_dns":
+			case "bootstrap_dns", "dns_bootstrap":
 				gw.BootstrapDNS = strings.TrimSpace(v)
 			}
 		}
 	}
 	return gw, nil
+}
+
+// LoadConfigRawEx loads config.json (or config.json.staging with fallback to
+// active config.json) together with gateway.conf / gateway.conf.staging when
+// present, without running BackfillDefaults or writing any migration files to
+// disk. Callers such as `config upgrade --dry-run` and `run` use this to
+// inspect the exact on-disk state without side effects.
+func LoadConfigRawEx(staging bool) (*UserConfig, error) {
+	path := GetConfigPathEx(staging)
+	if staging {
+		if _, err := os.Stat(path); os.IsNotExist(err) {
+			path = GetConfigPathEx(false)
+		}
+	}
+	cfg, err := LoadConfigFile(path, false)
+	if err != nil {
+		return nil, err
+	}
+	if cfg != nil && cfg.Role == RoleGateway {
+		hasGWFile := GatewayConfExists()
+		if staging {
+			hasGWFile = GatewayConfStaged() || GatewayConfExists()
+		}
+		if hasGWFile {
+			loader := GatewayConfigLoader
+			if loader == nil {
+				loader = defaultGatewayConfLoader
+			}
+			if gw, gwErr := loader(staging, cfg); gwErr != nil {
+				return nil, gwErr
+			} else if gw != nil {
+				cfg.Gateway = *gw
+			}
+		}
+	}
+	return cfg, nil
 }
 
 func LoadConfigEx(staging bool) (*UserConfig, error) {
@@ -4126,10 +4215,11 @@ func LoadConfigEx(staging bool) (*UserConfig, error) {
 			path = GetConfigPathEx(false)
 		}
 	}
-	cfg, err := LoadConfigFile(path, true)
+	cfg, err := LoadConfigFile(path, false)
 	if err != nil {
 		return nil, err
 	}
+	gwLoaded := false
 	if cfg != nil && cfg.Role == RoleGateway {
 		if err := migrateLegacyGateway(cfg); err != nil {
 			return nil, err
@@ -4142,6 +4232,13 @@ func LoadConfigEx(staging bool) (*UserConfig, error) {
 			return nil, gwErr
 		} else if gw != nil {
 			cfg.Gateway = *gw
+			gwLoaded = true
+		}
+	}
+	if cfg != nil {
+		cfg.BackfillJSONDefaults()
+		if !gwLoaded {
+			cfg.backfillGatewayDefaults()
 		}
 	}
 	return cfg, nil
@@ -4171,15 +4268,22 @@ func (cfg *UserConfig) Save() error {
 	return cfg.SaveEx(false)
 }
 
+// SaveJSON atomically writes only config.json (or config.json.staging),
+// backfilling JSON-persisted defaults without touching gateway.conf.
+func (cfg *UserConfig) SaveJSON(staging bool) error {
+	return cfg.saveJSON(staging)
+}
+
 // saveJSON atomically writes only the JSON config, leaving gateway.conf alone.
 func (cfg *UserConfig) saveJSON(staging bool) error {
 	path := GetConfigPathEx(staging)
 	os.MkdirAll(filepath.Dir(path), 0700)
-	cfg.BackfillDefaults()
+	cfg.BackfillJSONDefaults()
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err
 	}
+	cfg.legacyGateway = false
 	return writeFileAtomic(path, data, 0600)
 }
 

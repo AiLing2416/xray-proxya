@@ -1939,3 +1939,126 @@ func TestNormalizeAndValidateGatewayDNS(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadConfigRawExAndSaveJSON_NoSideEffects(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("config dir is fixed for root")
+	}
+	dir := t.TempDir()
+	t.Setenv("XRAY_PROXYA_CONFIG_DIR", dir)
+
+	// 1. Legacy inline gateway JSON: LoadConfigRawEx must NOT create gateway.conf or run BackfillDefaults.
+	legacy := `{"role":"gateway","gateway":{"mode":"tun","wan_interface":"eth0","relay_alias":"hk"}}`
+	if err := os.WriteFile(GetConfigPath(), []byte(legacy), 0600); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := LoadConfigRawEx(false)
+	if err != nil {
+		t.Fatalf("LoadConfigRawEx(false) error = %v", err)
+	}
+	if !raw.HasLegacyInlineGateway() {
+		t.Fatal("expected HasLegacyInlineGateway() = true")
+	}
+	if raw.UUID != "" {
+		t.Errorf("LoadConfigRawEx unexpectedly backfilled UUID = %q", raw.UUID)
+	}
+	if GatewayConfExists() {
+		t.Fatal("LoadConfigRawEx unexpectedly wrote gateway.conf")
+	}
+	if raw.Gateway.Mode != "tun" || raw.Gateway.RelayAlias != "hk" {
+		t.Errorf("inline gateway not preserved in raw load: %+v", raw.Gateway)
+	}
+
+	// 2. With gateway.conf present: SaveJSON must NOT invoke GatewayConfigSaver or alter gateway.conf.
+	gwConfContent := "# custom gateway.conf\nset state proxy\nset mode tproxy\nset nat_disabled true\nset relay hk\n"
+	if err := os.WriteFile(GetGatewayConfPath(), []byte(gwConfContent), 0600); err != nil {
+		t.Fatal(err)
+	}
+	prevSaver := GatewayConfigSaver
+	saverCalled := false
+	GatewayConfigSaver = func(gw *GatewayConfig, staging bool) error {
+		saverCalled = true
+		return nil
+	}
+	t.Cleanup(func() { GatewayConfigSaver = prevSaver })
+
+	loaded, err := LoadConfigRawEx(false)
+	if err != nil {
+		t.Fatalf("LoadConfigRawEx with gateway.conf error = %v", err)
+	}
+	if !loaded.Gateway.NATDisabled || loaded.Gateway.RelayAlias != "hk" {
+		t.Errorf("defaultGatewayConfLoader failed to parse nat_disabled/relay: %+v", loaded.Gateway)
+	}
+	if err := loaded.SaveJSON(false); err != nil {
+		t.Fatalf("SaveJSON(false) error = %v", err)
+	}
+	if saverCalled {
+		t.Fatal("SaveJSON unexpectedly invoked GatewayConfigSaver")
+	}
+	afterGW, err := os.ReadFile(GetGatewayConfPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(afterGW) != gwConfContent {
+		t.Fatalf("SaveJSON altered gateway.conf:\n%s", string(afterGW))
+	}
+}
+
+func TestLoadConfigEx_MigratesLegacyPathAfterLoadingGatewayConf(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("config dir is fixed for root")
+	}
+	dir := t.TempDir()
+	t.Setenv("XRAY_PROXYA_CONFIG_DIR", dir)
+
+	cfgJSON := `{
+  "role": "gateway",
+  "uuid": "11112222333344445555666677778888",
+  "custom_outbounds": [{"alias": "hk", "enabled": true, "user_uuid": "aaaa1111bbbb2222cccc3333dddd4444", "config": {}}],
+  "path": {"enabled": true, "listen": "127.0.0.1:2828", "token": "gw-path-token", "idle_seconds": 20}
+}`
+	if err := os.WriteFile(GetConfigPath(), []byte(cfgJSON), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(GetGatewayConfPath(), []byte("set state proxy\nset relay hk\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	loaded, err := LoadConfigEx(false)
+	if err != nil {
+		t.Fatalf("LoadConfigEx(false) error = %v", err)
+	}
+	if loaded.CustomOutbounds[0].Path == nil || loaded.CustomOutbounds[0].Path.Token != "gw-path-token" {
+		t.Fatalf("LoadConfigEx did not migrate legacy path using relay from gateway.conf: %#v", loaded.CustomOutbounds[0].Path)
+	}
+	if loaded.Path.Token != "" {
+		t.Errorf("legacy top-level path token remained populated: %#v", loaded.Path)
+	}
+}
+
+func TestBackfillJSONDefaults_DoesNotMutateGateway(t *testing.T) {
+	cfg := &UserConfig{
+		Role:            RoleGateway,
+		UUID:            "11112222333344445555666677778888",
+		Presets:         []ModeInfo{},
+		CustomOutbounds: []CustomOutbound{},
+		Guests:          []GuestConfig{},
+		Subscriptions:   []Subscription{},
+		GuestSubBind:    "127.0.0.1",
+		Endpoints:       map[string]EndpointConfig{"default": {Type: EndpointTypeAuto, Family: "v4"}},
+		Gateway: GatewayConfig{
+			Mode:          "tproxy",
+			LANInterfaces: []string{"eth1", "eth2"},
+			LANInterface:  "eth1",
+			TProxyPort:    0, // omitted default in gateway.conf
+		},
+	}
+
+	changes := cfg.BackfillJSONDefaults()
+	if len(changes) != 0 {
+		t.Fatalf("expected 0 JSON backfill changes on clean gateway, got %v", changes)
+	}
+	if cfg.Gateway.TProxyPort != 0 || cfg.Gateway.LANInterface != "eth1" {
+		t.Errorf("BackfillJSONDefaults mutated Gateway fields: %+v", cfg.Gateway)
+	}
+}

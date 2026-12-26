@@ -1,0 +1,40 @@
+{
+  "role": "gateway",
+  "uuid": "22222222333333334444444455555555",
+  "api_inbound": 10085,
+  "test_inbound": 10086,
+  "presets": [],
+  "custom_outbounds": [
+    {
+      "alias": "jp",
+      "enabled": true,
+      "user_uuid": "aaaa1111bbbb2222cccc3333dddd4444",
+      "config": {
+        "protocol": "vless",
+        "settings": {
+          "address": "jp.example.net",
+          "port": 443,
+          "id": "11111111-2222-3333-4444-555555555555",
+          "encryption": "none"
+        }
+      }
+    }
+  ],
+  "guests": [],
+  "subscriptions": [],
+  "guest_sub_bind": "127.0.0.1",
+  "endpoints": {
+    "default": {
+      "type": "auto",
+      "family": "v4"
+    }
+  },
+  "gateway": {
+    "mode": "tun",
+    "wan_interface": "eth0",
+    "lan_interfaces": ["eth1"],
+    "lan_enabled": true,
+    "local_enabled": true,
+    "relay_alias": "jp"
+  }
+}

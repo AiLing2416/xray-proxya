@@ -1,0 +1,46 @@
+{
+  "role": "gateway",
+  "uuid": "55555555666666667777777788888888",
+  "api_inbound": 10085,
+  "test_inbound": 10086,
+  "presets": [],
+  "custom_outbounds": [
+    {
+      "alias": "hk",
+      "enabled": true,
+      "config": {
+        "protocol": "vless",
+        "settings": {
+          "vnext": [
+            {
+              "address": "hk.example.net",
+              "port": 443,
+              "users": [
+                {
+                  "id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                  "encryption": "none"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "alias": "jp",
+      "enabled": true,
+      "user_uuid": "9999aaaa8888bbbb7777cccc6666dddd",
+      "config": {
+        "protocol": "vless",
+        "settings": {
+          "address": "jp.example.net",
+          "port": 443,
+          "id": "bbbbbbbb-cccc-dddd-eeee-ffffffffffff",
+          "encryption": "none"
+        }
+      }
+    }
+  ],
+  "guests": [],
+  "subscriptions": []
+}

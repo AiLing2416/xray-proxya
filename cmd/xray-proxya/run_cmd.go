@@ -34,6 +34,48 @@ var (
 
 const guestQuotaCheckInterval = 6 * time.Hour
 
+func loadAndPrepareRunConfig(auditPorts bool) (*config.UserConfig, bool, error) {
+	cfg, err := config.LoadConfigRawEx(false)
+	if err != nil {
+		return nil, false, fmt.Errorf("load config: %w", err)
+	}
+
+	needsJSONSave := false
+	if cfg.Role == config.RoleGateway && cfg.HasLegacyInlineGateway() {
+		migrated, err := config.MigrateLegacyGatewayEx(cfg, false)
+		if err != nil {
+			return nil, false, fmt.Errorf("migrate legacy gateway config: %w", err)
+		}
+		if migrated {
+			// Reload compiled gateway.conf so runtime uses the canonical parsed view.
+			if reloaded, reloadErr := config.LoadConfigRawEx(false); reloadErr == nil && reloaded != nil {
+				cfg.Gateway = reloaded.Gateway
+			}
+		}
+		needsJSONSave = true
+	}
+
+	backfillChanges := cfg.BackfillJSONDefaults()
+	cfg.Normalize()
+
+	// v0.2.4 Port Policy:
+	// By default (especially as a service), we are STRICT.
+	// We only allow port drift if --audit is explicitly provided.
+	changed, err := auditConfigPorts(cfg, auditPorts)
+	if err != nil {
+		return nil, false, err
+	}
+
+	saved := false
+	if changed || len(backfillChanges) > 0 || needsJSONSave {
+		if err := cfg.SaveJSON(false); err != nil {
+			return nil, false, fmt.Errorf("save audited config: %w", err)
+		}
+		saved = true
+	}
+	return cfg, saved, nil
+}
+
 var runCmd = &cobra.Command{
 	Use:   "run",
 	Short: "Run Xray core in foreground",
@@ -43,40 +85,9 @@ var runCmd = &cobra.Command{
 			return fmt.Errorf("Xray-Proxya has not been initialized; run 'xray-proxya init' first")
 		}
 
-		rawCfg, err := config.LoadConfigFile(config.GetConfigPath(), false)
-		if err != nil {
-			return fmt.Errorf("load config: %w", err)
-		}
-		backfillChanges := rawCfg.BackfillDefaults()
-
-		cfg, err := config.LoadConfig()
-		if err != nil {
-			return fmt.Errorf("load config: %w", err)
-		}
-		// Preserve deterministic backfill results (e.g. migrated reality fingerprint or skin_port) from rawCfg
-		if len(backfillChanges) > 0 {
-			for i := range cfg.Presets {
-				if i < len(rawCfg.Presets) {
-					cfg.Presets[i].Fingerprint = rawCfg.Presets[i].Fingerprint
-				}
-			}
-			if cfg.SkinPort == 0 && rawCfg.SkinPort > 0 {
-				cfg.SkinPort = rawCfg.SkinPort
-			}
-		}
-
-		// v0.2.4 Port Policy:
-		// By default (especially as a service), we are STRICT.
-		// We only allow port drift if --audit is explicitly provided.
-		changed, err := auditConfigPorts(cfg, runAudit)
+		cfg, _, err := loadAndPrepareRunConfig(runAudit)
 		if err != nil {
 			return err
-		}
-
-		if changed || len(backfillChanges) > 0 {
-			if err := cfg.Save(); err != nil {
-				return fmt.Errorf("save audited config: %w", err)
-			}
 		}
 
 		overrides := make(map[string]int)
@@ -402,7 +413,7 @@ var runCmd = &cobra.Command{
 					fmt.Printf("🚨 Alert: Certificate for %s expired and renewal failed. Dependent presets disabled.\n", d)
 				}
 				if len(renewed) > 0 || len(expiredFailed) > 0 {
-					_ = cfg.Save()
+					_ = cfg.SaveJSON(false)
 				}
 			case sig := <-sigChan:
 				fmt.Printf("\n🛑 Stopping Xray (%s)...\n", sig)

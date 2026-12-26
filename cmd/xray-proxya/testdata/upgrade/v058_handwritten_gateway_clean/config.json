@@ -1,0 +1,47 @@
+{
+  "role": "gateway",
+  "uuid": "44444444555555556666666677777777",
+  "api_inbound": 10085,
+  "test_inbound": 10086,
+  "presets": [],
+  "custom_outbounds": [
+    {
+      "alias": "hk",
+      "enabled": true,
+      "user_uuid": "1111aaaa2222bbbb3333cccc4444dddd",
+      "config": {
+        "protocol": "vless",
+        "settings": {
+          "address": "hk.example.net",
+          "port": 443,
+          "id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+          "encryption": "none",
+          "flow": "xtls-rprx-vision"
+        }
+      }
+    },
+    {
+      "alias": "jp",
+      "enabled": true,
+      "user_uuid": "5555eeee6666ffff7777000088881111",
+      "config": {
+        "protocol": "shadowsocks",
+        "settings": {
+          "address": "jp.example.net",
+          "port": 8388,
+          "method": "2022-blake3-aes-128-gcm",
+          "password": "test-ss-password"
+        }
+      }
+    }
+  ],
+  "guests": [],
+  "subscriptions": [],
+  "guest_sub_bind": "127.0.0.1",
+  "endpoints": {
+    "default": {
+      "type": "auto",
+      "family": "v4"
+    }
+  }
+}

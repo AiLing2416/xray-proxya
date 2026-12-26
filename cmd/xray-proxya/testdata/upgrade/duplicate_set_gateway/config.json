@@ -1,0 +1,32 @@
+{
+  "role": "gateway",
+  "uuid": "99999999000000001111111122222222",
+  "api_inbound": 10085,
+  "test_inbound": 10086,
+  "presets": [],
+  "custom_outbounds": [
+    {
+      "alias": "hk",
+      "enabled": true,
+      "config": {
+        "protocol": "vless",
+        "settings": {
+          "vnext": [
+            {
+              "address": "hk.example.net",
+              "port": 443,
+              "users": [
+                {
+                  "id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                  "encryption": "none"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "guests": [],
+  "subscriptions": []
+}

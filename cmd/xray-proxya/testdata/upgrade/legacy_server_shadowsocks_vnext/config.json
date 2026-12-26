@@ -1,0 +1,99 @@
+{
+  "role": "server",
+  "uuid": "66666666777777778888888899999999",
+  "api_inbound": 10085,
+  "test_inbound": 10086,
+  "address_node": "srv.legacy.example.com",
+  "address_sub": "https://sub.legacy.example.com",
+  "presets": [
+    {
+      "mode": "vless-vision-reality-tcp",
+      "enabled": true,
+      "port": 443,
+      "sni": "www.microsoft.com",
+      "dest": "www.microsoft.com:443",
+      "fingerprint": "edge",
+      "settings": {
+        "private_key": "test-priv-key",
+        "public_key": "test-pub-key",
+        "short_id": "12345678"
+      }
+    },
+    {
+      "mode": "shadowsocks-tcp",
+      "enabled": true,
+      "port": 8388,
+      "settings": {
+        "cipher": "2022-blake3-aes-128-gcm",
+        "password": "legacy-ss-server-password"
+      }
+    }
+  ],
+  "custom_outbounds": [
+    {
+      "alias": "upstream-vless",
+      "enabled": true,
+      "config": {
+        "protocol": "vless",
+        "settings": {
+          "vnext": [
+            {
+              "address": "up.example.net",
+              "port": 443,
+              "users": [
+                {
+                  "id": "12121212-3434-5656-7878-909090909090",
+                  "encryption": "none",
+                  "flow": "xtls-rprx-vision"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "alias": "upstream-ss",
+      "enabled": true,
+      "config": {
+        "protocol": "shadowsocks",
+        "settings": {
+          "servers": [
+            {
+              "address": "ss.example.net",
+              "port": 9443,
+              "method": "aes-256-gcm",
+              "password": "legacy-upstream-password"
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "guests": [
+    {
+      "alias": "Alice",
+      "enabled": true,
+      "quota_gb": 50,
+      "reset_day": 1,
+      "outbound_conf": {
+        "protocol": "vless",
+        "settings": {
+          "vnext": [
+            {
+              "address": "guest-exit.example.net",
+              "port": 443,
+              "users": [
+                {
+                  "id": "abababab-cdcd-efef-0101-232323232323",
+                  "encryption": "none"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "subscriptions": []
+}

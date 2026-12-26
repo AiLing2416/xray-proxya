@@ -1,0 +1,77 @@
+{
+  "role": "gateway",
+  "uuid": "11111111222222223333333344444444",
+  "api_inbound": 10085,
+  "test_inbound": 10086,
+  "presets": [],
+  "custom_outbounds": [
+    {
+      "alias": "hk",
+      "enabled": true,
+      "config": {
+        "protocol": "vless",
+        "settings": {
+          "vnext": [
+            {
+              "address": "hk.example.net",
+              "port": 443,
+              "users": [
+                {
+                  "id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                  "encryption": "none",
+                  "flow": "xtls-rprx-vision"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "guests": [],
+  "subscriptions": [],
+  "gateway": {
+    "mode": "tproxy",
+    "state": "proxy",
+    "wan_interface": "eth0",
+    "lan_interfaces": ["eth1", "eth2"],
+    "lan_enabled": true,
+    "local_enabled": true,
+    "nat_disabled": true,
+    "relay_alias": "hk",
+    "bypass_countries": ["CN"],
+    "bypass_dns": ["223.5.5.5"],
+    "dns_mode": "intercept",
+    "dns_listen": "127.0.0.1:5353",
+    "dns_strategy": "UseIPv4",
+    "dns_servers": ["1.1.1.1", "8.8.8.8"],
+    "bootstrap_dns": "223.5.5.5",
+    "rules": [
+      {
+        "mac": "52:54:00:aa:bb:01",
+        "target": "direct"
+      }
+    ],
+    "domain_rules": [
+      {
+        "domain": "example.com",
+        "target": "direct"
+      }
+    ],
+    "dest_rules": [
+      {
+        "proto": "udp",
+        "addr": "203.0.113.10/32",
+        "port_start": 51820,
+        "port_end": 51820,
+        "target": "hk"
+      }
+    ]
+  },
+  "path": {
+    "enabled": true,
+    "listen": "127.0.0.1:2828",
+    "token": "legacy-path-token",
+    "idle_seconds": 25
+  }
+}

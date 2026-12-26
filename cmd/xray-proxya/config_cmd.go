@@ -3,11 +3,13 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 	"xray-proxya/internal/config"
+	"xray-proxya/internal/ui"
 
 	"github.com/spf13/cobra"
 )
@@ -22,57 +24,136 @@ var configCmd = &cobra.Command{
 	Short: "Inspect and upgrade configuration files",
 }
 
+func fileExists(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
+}
+
 func runConfigUpgrade(cmd *cobra.Command, args []string) error {
+	var out io.Writer = os.Stdout
+	if cmd != nil {
+		out = cmd.OutOrStdout()
+	}
+	color := ui.IsColorEnabled()
+
 	staging := configUpgradeStaging
 	path := config.GetConfigPathEx(staging)
-	if staging && !config.StagingExists() {
-		return fmt.Errorf("No staging config found.")
-	}
-	if _, err := os.Stat(path); err != nil {
-		return fmt.Errorf("Config file not found: %s", path)
+	gwPath := config.GetGatewayConfPathEx(staging)
+	if staging {
+		if !config.StagingExists() {
+			return fmt.Errorf("No staging config found.")
+		}
+		if !fileExists(path) && !fileExists(config.GetConfigPathEx(false)) {
+			return fmt.Errorf("Config file not found: %s", path)
+		}
+	} else {
+		if !fileExists(path) {
+			return fmt.Errorf("Config file not found: %s", path)
+		}
 	}
 
-	cfg, err := config.LoadConfigFile(path, false)
+	cfg, err := config.LoadConfigRawEx(staging)
 	if err != nil {
 		return fmt.Errorf("Failed to load config: %w", err)
 	}
 
-	changes := cfg.BackfillDefaults()
-	if len(changes) == 0 {
-		fmt.Printf("ℹ No upgrade changes needed for %s.\n", path)
-		return nil
-	}
-	if configUpgradeDryRun {
-		label := "ACTIVE"
+	var changes []string
+	needGatewayMigration := false
+	needJSONSave := false
+
+	if cfg.Role == config.RoleGateway && cfg.HasLegacyInlineGateway() {
+		hasGatewayFile := config.GatewayConfExists()
 		if staging {
-			label = "STAGING"
+			hasGatewayFile = config.GatewayConfStaged() || config.GatewayConfExists()
 		}
-		fmt.Printf("→ Dry run for %s config: %s\n", label, path)
-		fmt.Println("Pending changes:")
-		for _, change := range changes {
-			fmt.Printf(" - %s\n", change)
+		if !hasGatewayFile {
+			needGatewayMigration = true
+			changes = append(changes, fmt.Sprintf("migrate inline gateway configuration to %s", filepath.Base(gwPath)))
+			if strings.EqualFold(strings.TrimSpace(cfg.Gateway.Mode), "tun") {
+				changes = append(changes, "migrate legacy gateway.mode=tun to mode=tproxy with tun=true")
+			}
+		} else {
+			changes = append(changes, fmt.Sprintf("remove migrated inline gateway section from %s", filepath.Base(path)))
 		}
-		fmt.Println("No files were modified.")
-		return nil
+		needJSONSave = true
 	}
 
-	backupPath, err := backupConfigFile(path)
-	if err != nil {
-		return fmt.Errorf("Failed to create backup: %w", err)
+	jsonChanges := cfg.BackfillJSONDefaults()
+	if len(jsonChanges) > 0 {
+		changes = append(changes, jsonChanges...)
+		needJSONSave = true
 	}
-	if err := cfg.SaveEx(staging); err != nil {
-		return fmt.Errorf("Failed to write upgraded config: %w", err)
+
+	if len(changes) == 0 {
+		fmt.Fprintln(out, ui.Notice(fmt.Sprintf("No upgrade changes needed for %s.", path)))
+		return nil
 	}
 
 	label := "ACTIVE"
 	if staging {
 		label = "STAGING"
 	}
-	fmt.Printf("✔ Upgraded %s config: %s\n", label, path)
-	fmt.Printf("🗂️ Backup: %s\n", backupPath)
-	fmt.Println("Applied changes:")
-	for _, change := range changes {
-		fmt.Printf(" - %s\n", change)
+
+	if configUpgradeDryRun {
+		fmt.Fprintf(out, "%s Dry run for %s config: %s\n", ui.Cyan("▸", color), label, path)
+		fmt.Fprintln(out, "Pending changes:")
+		for i, change := range changes {
+			branch := "├─"
+			if i == len(changes)-1 {
+				branch = "└─"
+			}
+			fmt.Fprintf(out, "  %s %s\n", ui.Gray(branch, color), change)
+		}
+		fmt.Fprintln(out, ui.Notice("No files were modified."))
+		return nil
+	}
+
+	ts := time.Now().Format("20060102-150405")
+	var backupPaths []string
+	if fileExists(path) {
+		bp, err := backupConfigFileWithTimestamp(path, ts)
+		if err != nil {
+			return fmt.Errorf("Failed to create backup for %s: %w", filepath.Base(path), err)
+		}
+		backupPaths = append(backupPaths, bp)
+	}
+	if fileExists(gwPath) {
+		bp, err := backupConfigFileWithTimestamp(gwPath, ts)
+		if err != nil {
+			return fmt.Errorf("Failed to create backup for %s: %w", filepath.Base(gwPath), err)
+		}
+		backupPaths = append(backupPaths, bp)
+	}
+
+	if needGatewayMigration {
+		if _, err := config.MigrateLegacyGatewayEx(cfg, staging); err != nil {
+			return fmt.Errorf("Failed to write migrated gateway config: %w", err)
+		}
+	}
+	if needJSONSave {
+		if err := cfg.SaveJSON(staging); err != nil {
+			return fmt.Errorf("Failed to write upgraded config: %w", err)
+		}
+	}
+
+	fmt.Fprintln(out, ui.Success(fmt.Sprintf("Upgraded %s config: %s", label, path)))
+	if len(backupPaths) > 0 {
+		fmt.Fprintf(out, "%s Backups:\n", ui.Cyan("▸", color))
+		for i, bp := range backupPaths {
+			branch := "├─"
+			if i == len(backupPaths)-1 {
+				branch = "└─"
+			}
+			fmt.Fprintf(out, "  %s %s\n", ui.Gray(branch, color), bp)
+		}
+	}
+	fmt.Fprintf(out, "%s Applied changes:\n", ui.Cyan("▸", color))
+	for i, change := range changes {
+		branch := "├─"
+		if i == len(changes)-1 {
+			branch = "└─"
+		}
+		fmt.Fprintf(out, "  %s %s\n", ui.Gray(branch, color), change)
 	}
 	return nil
 }
@@ -99,11 +180,15 @@ Use --dry-run to preview the upgrade without modifying the file.
 }
 
 func backupConfigFile(path string) (string, error) {
+	return backupConfigFileWithTimestamp(path, time.Now().Format("20060102-150405"))
+}
+
+func backupConfigFileWithTimestamp(path, ts string) (string, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return "", err
 	}
-	backupPath := fmt.Sprintf("%s.bak-%s", path, time.Now().Format("20060102-150405"))
+	backupPath := fmt.Sprintf("%s.bak-%s", path, ts)
 	if err := os.MkdirAll(filepath.Dir(backupPath), 0700); err != nil {
 		return "", err
 	}

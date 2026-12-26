@@ -1,0 +1,32 @@
+{
+  "role": "gateway",
+  "uuid": "88888888999999990000000011111111",
+  "api_inbound": 10085,
+  "test_inbound": 10086,
+  "presets": [],
+  "custom_outbounds": [
+    {
+      "alias": "hk",
+      "enabled": true,
+      "user_uuid": "11112222333344445555666677778888",
+      "config": {
+        "protocol": "vless",
+        "settings": {
+          "address": "hk.example.net",
+          "port": 443,
+          "id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+          "encryption": "none"
+        }
+      }
+    }
+  ],
+  "guests": [],
+  "subscriptions": [],
+  "guest_sub_bind": "127.0.0.1",
+  "endpoints": {
+    "default": {
+      "type": "auto",
+      "family": "v4"
+    }
+  }
+}

@@ -1,0 +1,18 @@
+# Staged gateway.conf.staging (must be backed up and preserved verbatim!)
+def zone wan eth0
+def zone lan eth1 subnet=192.168.100.0/24
+def device laptop mac=52:54:00:dd:ee:01 ip=192.168.100.25 zone=lan
+
+set state proxy
+set mode tproxy
+set local true
+set lan true
+set nat false
+set relay sg
+set relay_fallback hk
+set bypass_countries CN
+
+local -> sg
+zone lan -> sg
+device laptop -> direct
+domain corp.example.com -> direct

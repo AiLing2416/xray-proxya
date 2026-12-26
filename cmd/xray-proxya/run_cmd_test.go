@@ -3,8 +3,11 @@ package main
 import (
 	"fmt"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 	"xray-proxya/internal/config"
 	"xray-proxya/pkg/utils"
 )
@@ -365,4 +368,102 @@ func TestAuditConfigPortsRespectsDistinctListenAddresses(t *testing.T) {
 		t.Fatalf("expected multi-listen preset including occupied 127.0.0.1:%d to fail audit", sharedPort)
 	}
 }
+
+func TestLoadAndPrepareRunConfig_CleanGatewayDoesNotSaveOrRewriteGatewayConf(t *testing.T) {
+	dir := copyUpgradeFixture(t, "v058_handwritten_gateway_clean")
+
+	// Allocate a free API port so auditConfigPorts passes even if 10085 is in use.
+	apiPort, err := utils.GetFreePort()
+	if err != nil {
+		t.Fatalf("GetFreePort() error = %v", err)
+	}
+	cfgPath := filepath.Join(dir, "config.json")
+	gwPath := filepath.Join(dir, "gateway.conf")
+	rawJSON := strings.Replace(readFileMust(t, cfgPath), `"api_inbound": 10085`, fmt.Sprintf(`"api_inbound": %d`, apiPort), 1)
+	if err := os.WriteFile(cfgPath, []byte(rawJSON), 0600); err != nil {
+		t.Fatalf("WriteFile error = %v", err)
+	}
+	origGW := readFileMust(t, gwPath)
+
+	past := time.Now().Add(-2 * time.Minute).Truncate(time.Second)
+	if err := os.Chtimes(cfgPath, past, past); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(gwPath, past, past); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, saved, err := loadAndPrepareRunConfig(false)
+	if err != nil {
+		t.Fatalf("loadAndPrepareRunConfig() error = %v", err)
+	}
+	if saved {
+		t.Fatalf("expected saved=false on clean gateway startup, got saved=true")
+	}
+	if cfg.Gateway.WANInterface != "eth0" || !cfg.Gateway.NATDisabled || cfg.Gateway.RelayAlias != "hk" {
+		t.Errorf("gateway config not loaded properly on run: %+v", cfg.Gateway)
+	}
+	if readFileMust(t, cfgPath) != rawJSON {
+		t.Fatal("clean gateway config.json was modified on run")
+	}
+	if readFileMust(t, gwPath) != origGW {
+		t.Fatal("clean gateway.conf was modified on run")
+	}
+	cfgInfo, _ := os.Stat(cfgPath)
+	gwInfo, _ := os.Stat(gwPath)
+	if !cfgInfo.ModTime().Equal(past) {
+		t.Errorf("config.json mtime changed on clean gateway startup (%v != %v)", cfgInfo.ModTime(), past)
+	}
+	if !gwInfo.ModTime().Equal(past) {
+		t.Errorf("gateway.conf mtime changed on clean gateway startup (%v != %v)", gwInfo.ModTime(), past)
+	}
+}
+
+func TestLoadAndPrepareRunConfig_GatewayJSONBackfillDoesNotRewriteGatewayConf(t *testing.T) {
+	dir := copyUpgradeFixture(t, "v058_handwritten_gateway")
+
+	apiPort, err := utils.GetFreePort()
+	if err != nil {
+		t.Fatalf("GetFreePort() error = %v", err)
+	}
+	cfgPath := filepath.Join(dir, "config.json")
+	gwPath := filepath.Join(dir, "gateway.conf")
+	rawJSON := strings.Replace(readFileMust(t, cfgPath), `"api_inbound": 10085`, fmt.Sprintf(`"api_inbound": %d`, apiPort), 1)
+	if err := os.WriteFile(cfgPath, []byte(rawJSON), 0600); err != nil {
+		t.Fatalf("WriteFile error = %v", err)
+	}
+	origGW := readFileMust(t, gwPath)
+
+	past := time.Now().Add(-2 * time.Minute).Truncate(time.Second)
+	if err := os.Chtimes(gwPath, past, past); err != nil {
+		t.Fatal(err)
+	}
+
+	// First startup backfills JSON (vnext/servers flattening, endpoints, guest_sub_bind)
+	// and saves ONLY config.json — gateway.conf must stay untouched.
+	_, saved, err := loadAndPrepareRunConfig(false)
+	if err != nil {
+		t.Fatalf("loadAndPrepareRunConfig() error = %v", err)
+	}
+	if !saved {
+		t.Fatal("expected saved=true when config.json needed JSON backfill")
+	}
+	if readFileMust(t, gwPath) != origGW {
+		t.Fatal("gateway.conf was altered during run startup JSON backfill")
+	}
+	gwInfo, _ := os.Stat(gwPath)
+	if !gwInfo.ModTime().Equal(past) {
+		t.Errorf("gateway.conf mtime changed during run startup JSON backfill (%v != %v)", gwInfo.ModTime(), past)
+	}
+
+	// Second startup must be completely clean (saved=false).
+	_, saved2, err := loadAndPrepareRunConfig(false)
+	if err != nil {
+		t.Fatalf("second loadAndPrepareRunConfig() error = %v", err)
+	}
+	if saved2 {
+		t.Fatal("expected saved=false on second gateway startup after JSON backfill")
+	}
+}
+
 
