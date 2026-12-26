@@ -6,34 +6,25 @@ import (
 	"strings"
 
 	"xray-proxya/internal/config"
-	"xray-proxya/internal/gateway"
 
 	"github.com/charmbracelet/lipgloss"
 )
 
 func RenderGateway(active *config.UserConfig, staging *config.UserConfig, cursor int, width int, nft, tproxy, tun, fwd bool, localIP, lanIP string) string {
-	return RenderGatewayWindow(active, staging, cursor, width, nft, tproxy, tun, fwd, localIP, lanIP, 0, 0)
+	return RenderGatewayWindow(active, staging, cursor, width, nft, tproxy, tun, fwd, localIP, lanIP, 0, 0, GatewaySnapshot{})
 }
 
 // RenderGatewayWindow renders the stage-1 registry-driven gateway form:
 // pinned runtime row, grouped editable fields, read-only rules summary.
 // Cursor indexes gatewayRowCount() rows (0=runtime, 1..N=fields, last=rules).
-func RenderGatewayWindow(active *config.UserConfig, staging *config.UserConfig, cursor int, width int, nft, tproxy, tun, fwd bool, localIP, lanIP string, maxHeight int, scrollOffset int) string {
+// Pure in-memory rendering: all external/file state comes from snap.
+func RenderGatewayWindow(active *config.UserConfig, staging *config.UserConfig, cursor int, width int, nft, tproxy, tun, fwd bool, localIP, lanIP string, maxHeight int, scrollOffset int, snap GatewaySnapshot) string {
 	if staging == nil {
 		return "No configuration loaded."
 	}
 	headers := []string{"  ", "OPTION", "INFO", "STATUS", "TEST IP"}
 
-	conflictKeys := map[string]bool{}
-	for _, c := range gatewayConflicts() {
-		// Messages look like: "line 4: set relay outside AUTO-CONFIG block"
-		if idx := strings.Index(c, "set "); idx >= 0 {
-			rest := c[idx+4:]
-			if sp := strings.Index(rest, " "); sp >= 0 {
-				conflictKeys[rest[:sp]] = true
-			}
-		}
-	}
+	conflictKeys := snap.conflictKeys()
 
 	// Pinned runtime row.
 	isActiveRules := nft && tproxy && fwd
@@ -56,7 +47,7 @@ func RenderGatewayWindow(active *config.UserConfig, staging *config.UserConfig, 
 		if active != nil && gatewayFieldStaged(f, &active.Gateway, &staging.Gateway) {
 			indicator = "*"
 		}
-		status := gatewayFieldStatus(f, staging)
+		status := gatewayFieldStatus(f, staging, snap)
 		if conflictKeys[f.Key] {
 			status = "CONFLICT"
 		}
@@ -66,7 +57,7 @@ func RenderGatewayWindow(active *config.UserConfig, staging *config.UserConfig, 
 		} else if f.Key == "lan" {
 			testIP = lanIP
 		}
-		rows = append(rows, []string{indicator, f.Label, gatewayFieldInfoText(f, &staging.Gateway), status, testIP})
+		rows = append(rows, []string{indicator, f.Label, gatewayFieldInfoText(f, &staging.Gateway, snap), status, testIP})
 	}
 
 	ruleCounts := fmt.Sprintf("%d client · %d domain · %d dest",
@@ -202,8 +193,8 @@ func HasGatewayStagedChanges(active, staging *config.UserConfig) bool {
 }
 
 // BuildGatewayReport generates a structured detail report for the currently
-// selected gateway row (registry-driven).
-func BuildGatewayReport(active, staging *config.UserConfig, cursor int, nft, tproxy, tun, fwd bool, localIP, lanIP string) string {
+// selected gateway row (registry-driven) using only cached data in snap.
+func BuildGatewayReport(active, staging *config.UserConfig, cursor int, nft, tproxy, tun, fwd bool, localIP, lanIP string, snap GatewaySnapshot) string {
 	if staging == nil {
 		return "No configuration loaded."
 	}
@@ -247,7 +238,7 @@ func BuildGatewayReport(active, staging *config.UserConfig, cursor int, nft, tpr
 		}
 		b.WriteString("Manage:      Press Enter to open the rule editor (add/edit/delete in staging)\n")
 	} else if f := gatewayFieldAt(cursor); f != nil {
-		info := gatewayFieldInfoText(f, &gw)
+		info := gatewayFieldInfoText(f, &gw, snap)
 		b.WriteString(fmt.Sprintf("Option:      %s (%s)\n", f.Label, info))
 		if f.Kind != gwKindRoute {
 			b.WriteString(fmt.Sprintf("Key:         set %s\n", f.Key))
@@ -257,7 +248,7 @@ func BuildGatewayReport(active, staging *config.UserConfig, cursor int, nft, tpr
 			b.WriteString(fmt.Sprintf("About:       %s\n", f.Info))
 		}
 		if f.Kind == gwKindRoute {
-			b.WriteString(routeRowDetail(f.Key))
+			b.WriteString(routeRowDetail(f.Key, snap))
 		}
 		switch f.Key {
 		case "state":
@@ -336,27 +327,20 @@ func BuildGatewayReport(active, staging *config.UserConfig, cursor int, nft, tpr
 		if active != nil && gatewayFieldStaged(f, &active.Gateway, &gw) {
 			b.WriteString(fmt.Sprintf("Staged:      Pending apply (Active: %s => Staging: %s)\n", f.Get(&active.Gateway), f.Get(&gw)))
 		}
-		if conflicts := gatewayConflicts(); len(conflicts) > 0 {
+		if len(snap.Conflicts) > 0 {
 			b.WriteString("Conflict:    AUTO-CONFIG conflicts block apply:\n")
-			for _, c := range conflicts {
-				b.WriteString(fmt.Sprintf("  • %s\n", c))
+			for _, c := range snap.Conflicts {
+				b.WriteString(fmt.Sprintf("  - %s\n", c))
 			}
 		}
 	} else {
 		b.WriteString("Option:      -\n")
 	}
 
-	targetCfg := active
-	if targetCfg == nil {
-		targetCfg = staging
-	}
-	if targetCfg != nil {
-		problems := gateway.Verify(targetCfg)
-		if len(problems) > 0 {
-			b.WriteString("\nRuntime Problems Detected:\n")
-			for _, p := range problems {
-				b.WriteString(fmt.Sprintf("  • %s\n", p))
-			}
+	if len(snap.VerifyProblems) > 0 {
+		b.WriteString("\nRuntime Problems Detected:\n")
+		for _, p := range snap.VerifyProblems {
+			b.WriteString(fmt.Sprintf("  - %s\n", p))
 		}
 	}
 	return strings.TrimSpace(b.String())

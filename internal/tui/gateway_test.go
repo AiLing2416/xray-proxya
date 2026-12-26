@@ -78,7 +78,7 @@ func TestBuildGatewayReport(t *testing.T) {
 	staging.Gateway.BypassCountries = []string{"CN"}
 
 	for row := 0; row <= gwRowMax; row++ {
-		report := BuildGatewayReport(active, staging, row, true, true, true, true, "198.51.100.1", "203.0.113.1")
+		report := BuildGatewayReport(active, staging, row, true, true, true, true, "198.51.100.1", "203.0.113.1", GatewaySnapshot{})
 		if report == "" {
 			t.Fatalf("row %d: report should not be empty", row)
 		}
@@ -203,7 +203,7 @@ func TestGatewayRowsRenderNewEntries(t *testing.T) {
 	if natIdx < 0 || dnsIdx < 0 || relayIdx < 0 || !(natIdx < dnsIdx && relayIdx < dnsIdx) {
 		t.Fatalf("expected DEFAULT ROUTING before DNS group, nat=%d relay=%d dns=%d\n%s", natIdx, relayIdx, dnsIdx, out)
 	}
-	report := BuildGatewayReport(active, staging, gwRowRuleList, false, false, false, false, "", "")
+	report := BuildGatewayReport(active, staging, gwRowRuleList, false, false, false, false, "", "", GatewaySnapshot{})
 	if !strings.Contains(report, "mac 52:54:00:83:00:11 -> direct") {
 		t.Fatalf("rules report missing entry:\n%s", report)
 	}
@@ -291,7 +291,7 @@ func TestGatewayDNSModeSelectionInTUI(t *testing.T) {
 		t.Fatalf("staging DNSMode = %q, want off", after.staging.Gateway.DNSMode)
 	}
 
-	report := BuildGatewayReport(after.active, after.staging, gwRowDNSMode, false, false, false, false, "", "")
+	report := BuildGatewayReport(after.active, after.staging, gwRowDNSMode, false, false, false, false, "", "", after.gwSnapshot)
 	if !strings.Contains(report, "DNS Mode (OFF)") || !strings.Contains(report, "Pending apply (Active: intercept => Staging: off)") {
 		t.Fatalf("unexpected DNS Mode report:\n%s", report)
 	}

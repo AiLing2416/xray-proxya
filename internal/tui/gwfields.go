@@ -590,12 +590,6 @@ func (m *Model) refreshGatewaySearch() {
 	}
 }
 
-// gatewayConflicts reads the staging gateway.conf and returns AUTO-CONFIG
-// conflict messages (empty before adoption).
-func gatewayConflicts() []string {
-	return gatewayconf.DetectConflicts(readStagingGatewayConf())
-}
-
 func readStagingGatewayConf() string {
 	// Reuse the loader's path resolution: staging file if present, else active.
 	path := config.GetGatewayConfPathEx(true)
@@ -681,7 +675,7 @@ func outboundServerHost(out map[string]interface{}) string {
 	return host
 }
 
-func gatewayFieldStatus(f *gwField, staging *config.UserConfig) string {
+func gatewayFieldStatus(f *gwField, staging *config.UserConfig, snap GatewaySnapshot) string {
 	g := &staging.Gateway
 	switch f.Key {
 	case "state":
@@ -703,13 +697,13 @@ func gatewayFieldStatus(f *gwField, staging *config.UserConfig) string {
 			return "READY"
 		}
 		for _, name := range ifaces {
-			if _, err := net.InterfaceByName(name); err != nil {
+			if !snap.hasInterface(name) {
 				return "NON READY"
 			}
 		}
 		return "READY"
 	case "wan":
-		_, status := wanRowInfo(g.WANInterface)
+		_, status := wanRowInfo(g.WANInterface, snap)
 		return status
 	case "nat":
 		if g.NATDisabled {
@@ -754,13 +748,17 @@ func gatewayFieldStatus(f *gwField, staging *config.UserConfig) string {
 		return "DOWN"
 	default:
 		if f.Kind == gwKindRoute {
-			return routeRowStatus(f.Key)
+			return routeRowStatus(f.Key, snap)
 		}
 		return "READY"
 	}
 }
 
-func gatewayFieldInfoText(f *gwField, g *config.GatewayConfig) string {
+func gatewayFieldInfoText(f *gwField, g *config.GatewayConfig, snap GatewaySnapshot) string {
+	if f.Key == "wan" {
+		info, _ := wanRowInfo(g.WANInterface, snap)
+		return info
+	}
 	v := ""
 	if f.Get != nil {
 		v = f.Get(g)
@@ -772,7 +770,7 @@ func gatewayFieldInfoText(f *gwField, g *config.GatewayConfig) string {
 		}
 		return "DISABLE"
 	case gwKindRoute:
-		if sum := routeRowSummary(f.Key); sum != "" {
+		if sum := routeRowSummary(f.Key, snap); sum != "" {
 			return sum
 		}
 		if v == "" {

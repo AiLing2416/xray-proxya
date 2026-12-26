@@ -5,7 +5,6 @@ import (
 	"net"
 	"strings"
 	"xray-proxya/internal/config"
-	"xray-proxya/internal/gateway"
 
 	"github.com/charmbracelet/lipgloss"
 )
@@ -44,16 +43,17 @@ func normalizeWAN(v string) string {
 	return v
 }
 
-// wanRowInfo returns the INFO and STATUS cells for the WAN interface row.
-func wanRowInfo(wan string) (info, status string) {
+// wanRowInfo returns the INFO and STATUS cells for the WAN interface row
+// using only cached host/runtime data from snap (no subprocesses or syscalls).
+func wanRowInfo(wan string, snap GatewaySnapshot) (info, status string) {
 	wan = normalizeWAN(wan)
 	if wan == wanAuto {
-		if name, err := gateway.DetectDefaultInterface(); err == nil && strings.TrimSpace(name) != "" {
-			return wanAuto, "READY"
+		if name := strings.TrimSpace(snap.DefaultWAN); name != "" {
+			return fmt.Sprintf("%s (%s)", wanAuto, name), "READY"
 		}
 		return wanAuto, "NON READY"
 	}
-	if _, err := net.InterfaceByName(wan); err == nil {
+	if snap.hasInterface(wan) {
 		return wan, "READY"
 	}
 	return wan, "NON READY"

@@ -105,7 +105,7 @@ func TestZoneRouteEditorAddEditDelete(t *testing.T) {
 	if rl := gatewayconf.ListRouteLines(stagingConfText(t)); len(rl) != 1 || !rl[0].Managed {
 		t.Fatalf("zone line must be managed: %+v", rl)
 	}
-	if st := routeRowStatus("zone_routes"); st != "READY" {
+	if st := routeRowStatus("zone_routes", m.gwSnapshot); st != "READY" {
 		t.Errorf("status = %q", st)
 	}
 	mm, _ := m.Update(keyMsg("x"))
@@ -150,7 +150,7 @@ func TestRouteEditorHandWrittenIsReadOnlyButViewable(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := newTestTUIModel(t, active, staging, tabGateway)
-	if st := routeRowStatus("local_route"); st != "READ-ONLY" {
+	if st := routeRowStatus("local_route", m.gwSnapshot); st != "READ-ONLY" {
 		t.Errorf("status = %q, want READ-ONLY", st)
 	}
 	m.cursor = routeFieldCursor(t, "local_route")

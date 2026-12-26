@@ -186,7 +186,6 @@ func (m *Model) reloadAfterSetup() {
 	}
 	m.serviceState = xray.GetServiceState()
 	m.managedServices = QueryManagedServices(m.active)
-	m.gwNftables, m.gwTProxy, m.gwTun, m.gwForward = checkGatewayStatus()
 }
 
 func (m *Model) finishSetup(notice string) tea.Cmd {
@@ -207,6 +206,9 @@ func (m *Model) finishSetup(notice string) tea.Cmd {
 	cmds := []tea.Cmd{
 		tickStats(apiPort),
 		fetchPublicIP(),
+	}
+	if gwCmd := m.triggerGatewayRefresh(true, true); gwCmd != nil {
+		cmds = append(cmds, gwCmd)
 	}
 	if notice != "" {
 		cmds = append(cmds, m.setNotice(notice))

@@ -32,7 +32,7 @@ func newTestTUIModel(t *testing.T, active, staging *config.UserConfig, tab sessi
 	t.Helper()
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(t.TempDir(), "xdg"))
 	ti := textinput.New()
-	return Model{
+	m := Model{
 		active:        active,
 		staging:       staging,
 		currentTab:    tab,
@@ -45,6 +45,10 @@ func newTestTUIModel(t *testing.T, active, staging *config.UserConfig, tab sessi
 		relayInfoMap:  make(map[string]string),
 		relaySpeedMap: make(map[string]string),
 	}
+	if tab == tabGateway {
+		m.gwSnapshot.applyConfContent(readStagingGatewayConf())
+	}
+	return m
 }
 
 func TestRenderRelaysProxyColumnAndDirtyDetection(t *testing.T) {

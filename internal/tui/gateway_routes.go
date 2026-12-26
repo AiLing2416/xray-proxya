@@ -37,22 +37,11 @@ func (k gwRuleKind) routeKind() gatewayconf.RouteKind {
 	return gatewayconf.RouteZone
 }
 
-// routeLinesFor returns the route lines of one kind from the staging file.
-func routeLinesFor(kind gwRuleKind) []gatewayconf.RouteLine {
-	var out []gatewayconf.RouteLine
-	for _, r := range gatewayconf.ListRouteLines(readStagingGatewayConf()) {
-		if r.Kind == kind.routeKind() {
-			out = append(out, r)
-		}
-	}
-	return out
-}
-
 // gwRuleLineTexts returns the plain editable lines of the current collection.
 func (m *Model) gwRuleLineTexts() []string {
 	if m.gwRuleKind == gwRuleLocal || m.gwRuleKind == gwRuleZone {
 		var out []string
-		for _, r := range routeLinesFor(m.gwRuleKind) {
+		for _, r := range m.gwSnapshot.routeLinesFor(m.gwRuleKind) {
 			out = append(out, r.Text)
 		}
 		return out
@@ -69,7 +58,7 @@ func (m *Model) gwRuleDisplayLines() []string {
 		return m.gwRuleLineTexts()
 	}
 	var out []string
-	for _, r := range routeLinesFor(m.gwRuleKind) {
+	for _, r := range m.gwSnapshot.routeLinesFor(m.gwRuleKind) {
 		if r.Managed {
 			out = append(out, r.Text)
 		} else {
@@ -85,7 +74,7 @@ func (m *Model) gwRuleSelectedReadOnly() bool {
 	if m.gwRuleKind != gwRuleLocal && m.gwRuleKind != gwRuleZone {
 		return false
 	}
-	lines := routeLinesFor(m.gwRuleKind)
+	lines := m.gwSnapshot.routeLinesFor(m.gwRuleKind)
 	if m.gwRuleIdx < 0 || m.gwRuleIdx >= len(lines) {
 		return false
 	}
@@ -119,6 +108,7 @@ func persistGatewayRouteUpsert(m *Model, kind gwRuleKind, oldLine, newLine strin
 	if err := gatewayconf.ModifyGatewayConf(func(string) string { return updated }); err != nil {
 		return err
 	}
+	m.applyGatewayConfSnapshot(updated)
 	return reloadStagingGateway(m)
 }
 
@@ -137,13 +127,14 @@ func persistGatewayRouteDelete(m *Model, kind gwRuleKind, line string) error {
 	if err := gatewayconf.ModifyGatewayConf(func(string) string { return updated }); err != nil {
 		return err
 	}
+	m.applyGatewayConfSnapshot(updated)
 	return reloadStagingGateway(m)
 }
 
-// --- row presentation (value / status / detail) ---
+// --- row presentation (value / status / detail), pure in-memory from snap ---
 
-func routeRowSummary(key string) string {
-	lines := routeLinesFor(routeKindForKey(key))
+func routeRowSummary(key string, snap GatewaySnapshot) string {
+	lines := snap.routeLinesFor(routeKindForKey(key))
 	if len(lines) == 0 {
 		return ""
 	}
@@ -159,8 +150,8 @@ func routeRowSummary(key string) string {
 
 func routeRHS(line string) string { return gatewayconf.RouteRHS(line) }
 
-func routeRowStatus(key string) string {
-	lines := routeLinesFor(routeKindForKey(key))
+func routeRowStatus(key string, snap GatewaySnapshot) string {
+	lines := snap.routeLinesFor(routeKindForKey(key))
 	if len(lines) == 0 {
 		return "DEFAULT"
 	}
@@ -172,9 +163,9 @@ func routeRowStatus(key string) string {
 	return "READY"
 }
 
-func routeRowDetail(key string) string {
+func routeRowDetail(key string, snap GatewaySnapshot) string {
 	var b strings.Builder
-	lines := routeLinesFor(routeKindForKey(key))
+	lines := snap.routeLinesFor(routeKindForKey(key))
 	if len(lines) == 0 {
 		b.WriteString("Rules:       (none; traffic follows the default relay)\n")
 	}

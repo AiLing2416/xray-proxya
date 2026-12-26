@@ -54,6 +54,7 @@ import (
 	"xray-proxya/internal/config"
 	"xray-proxya/internal/endpoint"
 	"xray-proxya/internal/gateway"
+	"xray-proxya/internal/gatewayconf"
 	"xray-proxya/internal/initops"
 	"xray-proxya/internal/relaysub"
 	"xray-proxya/internal/relaytest"
@@ -109,8 +110,9 @@ type statsMsg struct {
 }
 
 type applyResultMsg struct {
-	lines []string
-	err   error
+	lines     []string
+	conflicts []string
+	err       error
 }
 
 type serviceActionMsg struct {
@@ -250,13 +252,18 @@ type Model struct {
 	presetProbeLabel      string
 	presetValidationError string
 
-	// Gateway runtime flags
-	gwNftables    bool
-	gwTProxy      bool
-	gwTun         bool
-	gwForward     bool
-	gwLocalTestIP string
-	gwLANTestIP   string
+	// Gateway runtime flags and cached render snapshot (refreshed asynchronously)
+	gwNftables        bool
+	gwTProxy          bool
+	gwTun             bool
+	gwForward         bool
+	gwLocalTestIP     string
+	gwLANTestIP       string
+	gwSnapshot        GatewaySnapshot
+	gwConfSeq         uint64
+	gwRuntimeSeq      uint64
+	gwConfInFlight    bool
+	gwRuntimeInFlight bool
 
 	// Gateway stage-1 field editing / search
 	gwInputKey         string // registry key being text-edited (inputGatewayField)
@@ -546,13 +553,8 @@ func InitialModel() Model {
 		return m
 	}
 
-	nft, tproxy, tun, fwd := checkGatewayStatus()
 	m.serviceState = xray.GetServiceState()
 	m.managedServices = QueryManagedServices(active)
-	m.gwNftables = nft
-	m.gwTProxy = tproxy
-	m.gwTun = tun
-	m.gwForward = fwd
 	return m
 }
 
@@ -571,10 +573,17 @@ func (m Model) Init() tea.Cmd {
 	if m.staging != nil && m.staging.APIInbound > 0 {
 		apiPort = m.staging.APIInbound
 	}
-	return tea.Batch(
+	cmds := []tea.Cmd{
 		tickStats(apiPort),
 		fetchPublicIP(),
-	)
+	}
+	if m.isGatewayRole() {
+		cmds = append(cmds,
+			refreshGatewayConfCmd(m.gwConfSeq),
+			refreshGatewayRuntimeCmd(m.gwRuntimeSeq, m.gatewayVerifyTarget()),
+		)
+	}
+	return tea.Batch(cmds...)
 }
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -602,7 +611,42 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.staging != nil && m.staging.APIInbound > 0 {
 			apiPort = m.staging.APIInbound
 		}
-		return m, tickStats(apiPort)
+		cmds := []tea.Cmd{tickStats(apiPort)}
+		if m.isGatewayRole() && m.currentTab == tabGateway {
+			if gwCmd := m.triggerGatewayRefreshIfIdle(); gwCmd != nil {
+				cmds = append(cmds, gwCmd)
+			}
+		}
+		return m, tea.Batch(cmds...)
+
+	case gatewayConfRefreshMsg:
+		if msg.seq != m.gwConfSeq {
+			return m, nil
+		}
+		m.gwConfInFlight = false
+		m.gwSnapshot.Conflicts = msg.conflicts
+		m.gwSnapshot.RouteLines = msg.routeLines
+		m.gwSnapshot.ConfLoaded = true
+		if m.gwRuleMode {
+			m.gwRulesClamp()
+		}
+		return m, nil
+
+	case gatewayRuntimeRefreshMsg:
+		if msg.seq != m.gwRuntimeSeq {
+			return m, nil
+		}
+		m.gwRuntimeInFlight = false
+		m.gwNftables = msg.nft
+		m.gwTProxy = msg.tproxy
+		m.gwTun = msg.tun
+		m.gwForward = msg.fwd
+		m.gwSnapshot.DefaultWAN = msg.defaultWAN
+		m.gwSnapshot.HostIfaces = msg.hostIfaces
+		m.gwSnapshot.LocalIfaces = msg.localIfaces
+		m.gwSnapshot.VerifyProblems = msg.verifyProblems
+		m.gwSnapshot.RuntimeLoaded = true
+		return m, nil
 
 	case publicIPMsg:
 		if msg.ip != "" {
@@ -775,6 +819,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, cmd
 
 	case applyResultMsg:
+		if len(msg.conflicts) > 0 {
+			m.gwSnapshot.Conflicts = append([]string(nil), msg.conflicts...)
+			m.gwSnapshot.ConfLoaded = true
+			m.gwConfSeq++
+			m.gwConfInFlight = false
+			m.setOverride("Apply blocked: AUTO-CONFIG conflicts in gateway.conf.staging:\n" + strings.Join(msg.conflicts, "\n") + "\nMove the line into the AUTO-CONFIG block or delete it, then retry.")
+			return m, m.setNotice("apply blocked by AUTO-CONFIG conflict")
+		}
 		var cmd tea.Cmd
 		if msg.err != nil {
 			outText := strings.Join(msg.lines, "\n")
@@ -795,13 +847,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			m.serviceState = xray.GetServiceState()
 			m.managedServices = QueryManagedServices(m.active)
-			m.gwNftables, m.gwTProxy, m.gwTun, m.gwForward = checkGatewayStatus()
 			flashCmd := m.getFlash().Trigger("apply", FlashSuccess, 1*time.Second)
-			return m, tea.Batch(cmd, flashCmd)
+			cmds := []tea.Cmd{cmd, flashCmd}
+			if gwCmd := m.triggerGatewayRefresh(true, true); gwCmd != nil {
+				cmds = append(cmds, gwCmd)
+			}
+			return m, tea.Batch(cmds...)
 		}
 
 	case gatewayActionResultMsg:
-		m.gwNftables, m.gwTProxy, m.gwTun, m.gwForward = checkGatewayStatus()
 		var cmd tea.Cmd
 		if msg.err != nil {
 			m.setOverride(fmt.Sprintf("Gateway %s Error (exit != 0):\n%v", msg.action, msg.err))
@@ -809,6 +863,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			m.overrideMsg = ""
 			cmd = m.setNotice(fmt.Sprintf("gateway %s applied", msg.action))
+		}
+		if gwCmd := m.triggerGatewayRefresh(true, true); gwCmd != nil {
+			return m, tea.Batch(cmd, gwCmd)
 		}
 		return m, cmd
 
@@ -1647,10 +1704,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		case "tab":
 			m.nextTab()
+			if m.currentTab == tabGateway {
+				return m, m.triggerGatewayRefresh(true, true)
+			}
 			return m, nil
 
 		case "shift+tab":
 			m.prevTab()
+			if m.currentTab == tabGateway {
+				return m, m.triggerGatewayRefresh(true, true)
+			}
 			return m, nil
 
 		case "+", "=":
@@ -1671,7 +1734,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			}
 			if m.currentTab == tabGateway {
-				if conflicts := gatewayConflicts(); len(conflicts) > 0 {
+				if conflicts := m.gwSnapshot.Conflicts; len(conflicts) > 0 {
 					m.setOverride("Apply blocked: AUTO-CONFIG conflicts in gateway.conf.staging:\n" + strings.Join(conflicts, "\n") + "\nMove the line into the AUTO-CONFIG block or delete it, then retry.")
 					return m, m.setNotice("apply blocked by AUTO-CONFIG conflict")
 				}
@@ -1697,7 +1760,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.overrideMsg = ""
 			m.clampCurrentTabCursor()
 			flashCmd := m.getFlash().Trigger("undo", FlashSuccess, 1*time.Second)
-			return m, tea.Batch(m.setNotice("staging reset"), flashCmd)
+			cmds := []tea.Cmd{m.setNotice("staging reset"), flashCmd}
+			if gwCmd := m.triggerGatewayRefresh(true, true); gwCmd != nil {
+				cmds = append(cmds, gwCmd)
+			}
+			return m, tea.Batch(cmds...)
 
 		case "c", "C":
 			if m.currentTab == tabStatus || m.currentTab == tabService {
@@ -2383,7 +2450,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 							return m, m.setNotice("invalid gateway value")
 						}
 						m.overrideMsg = ""
-						return m, m.setNotice(fmt.Sprintf("%s => %s", f.Label, newVal))
+						return m, tea.Batch(m.setNotice(fmt.Sprintf("%s → %s", f.Label, newVal)), m.triggerGatewayRefresh(true, true))
 					}
 				}
 				return m, nil
@@ -2426,7 +2493,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 								return m, m.setNotice("invalid gateway value")
 							}
 							m.overrideMsg = ""
-							return m, m.setNotice(fmt.Sprintf("%s => %s", f.Label, choices[idx]))
+							return m, tea.Batch(m.setNotice(fmt.Sprintf("%s → %s", f.Label, choices[idx])), m.triggerGatewayRefresh(true, true))
 						}
 					}
 				}
@@ -2451,7 +2518,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 								return m, m.setNotice("invalid gateway value")
 							}
 							m.overrideMsg = ""
-							return m, m.setNotice(fmt.Sprintf("%s => %s", f.Label, newVal))
+							return m, tea.Batch(m.setNotice(fmt.Sprintf("%s → %s", f.Label, newVal)), m.triggerGatewayRefresh(true, true))
 						case gwKindEnum:
 							choices := append([]string{}, f.Choices...)
 							m.infoSelectMode = true
@@ -2486,7 +2553,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 							}
 							m.overrideMsg = ""
 						case gwKindMultiIface:
-							choices, checked := interfaceChoices(localInterfaceNames(), splitCSVField(f.Get(&m.staging.Gateway)))
+							choices, checked := interfaceChoices(m.gatewayLocalInterfaceNames(), splitCSVField(f.Get(&m.staging.Gateway)))
 							m.infoSelectMode = true
 							m.infoSelectMulti = true
 							m.infoSelectChecked = checked
@@ -2498,7 +2565,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						case gwKindWanIface:
 							cur := normalizeWAN(m.staging.Gateway.WANInterface)
 							choices := []string{wanAuto}
-							choices = append(choices, localInterfaceNames()...)
+							choices = append(choices, m.gatewayLocalInterfaceNames()...)
 							m.infoSelectMulti = false
 							m.infoSelectChecked = nil
 							m.infoSelectIdx = 0
@@ -2528,6 +2595,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 							}
 						case gwKindRoute:
 							m.enterGatewayRoutes(f.Key)
+							if !m.gwSnapshot.ConfLoaded {
+								return m, m.triggerGatewayRefresh(true, false)
+							}
 							return m, nil
 						}
 					}
@@ -2822,7 +2892,7 @@ func (m Model) submitInput() (tea.Model, tea.Cmd) {
 		m.inputMode = inputNone
 		m.inputValidationError = ""
 		m.overrideMsg = ""
-		return m, nil
+		return m, m.triggerGatewayRefresh(true, true)
 
 	case inputGatewayField:
 		f := gatewayFieldByKey(m.gwInputKey)
@@ -2837,7 +2907,7 @@ func (m Model) submitInput() (tea.Model, tea.Cmd) {
 		m.inputMode = inputNone
 		m.inputValidationError = ""
 		m.overrideMsg = ""
-		return m, m.setNotice(fmt.Sprintf("%s => %s", f.Label, val))
+		return m, tea.Batch(m.setNotice(fmt.Sprintf("%s → %s", f.Label, val)), m.triggerGatewayRefresh(true, true))
 
 	default:
 		m.inputMode = inputNone
@@ -2861,13 +2931,14 @@ func (m Model) confirmInfoSelect() (tea.Model, tea.Cmd) {
 					m.setOverride(fmt.Sprintf("Gateway field %s rejected:\n%v", f.Label, err))
 					return m, m.setNotice("invalid gateway value")
 				}
-				return m, m.setNotice(fmt.Sprintf("%s => %s", f.Label, val))
+				return m, tea.Batch(m.setNotice(fmt.Sprintf("%s → %s", f.Label, val)), m.triggerGatewayRefresh(true, true))
 			}
 		}
 		if target == "gw-iface" && m.staging != nil {
 			m.staging.Gateway.LANInterface = strings.Join(names, ",")
-			m.staging.Gateway.LANInterfaces = nil
+			m.staging.Gateway.LANInterfaces = append([]string(nil), names...)
 			m.staging.SaveEx(true)
+			return m, m.triggerGatewayRefresh(true, true)
 		}
 		return m, nil
 	}
@@ -2923,11 +2994,17 @@ func (m Model) confirmInfoSelect() (tea.Model, tea.Cmd) {
 		if m.staging != nil {
 			m.staging.Gateway.State = choice
 			m.staging.SaveEx(true)
+			m.infoSelectMode = false
+			m.overrideMsg = ""
+			return m, m.triggerGatewayRefresh(true, true)
 		}
 	case "gw-dns-mode":
 		if m.staging != nil {
 			m.staging.Gateway.DNSMode = choice
 			m.staging.SaveEx(true)
+			m.infoSelectMode = false
+			m.overrideMsg = ""
+			return m, m.triggerGatewayRefresh(true, true)
 		}
 	case "gw-wan":
 		if m.staging != nil {
@@ -2937,6 +3014,9 @@ func (m Model) confirmInfoSelect() (tea.Model, tea.Cmd) {
 			}
 			m.staging.Gateway.WANInterface = choice
 			m.staging.SaveEx(true)
+			m.infoSelectMode = false
+			m.overrideMsg = ""
+			return m, m.triggerGatewayRefresh(true, true)
 		}
 	case "gw-relay":
 		if m.staging != nil {
@@ -2945,6 +3025,9 @@ func (m Model) confirmInfoSelect() (tea.Model, tea.Cmd) {
 			}
 			m.staging.Gateway.RelayAlias = choice
 			m.staging.SaveEx(true)
+			m.infoSelectMode = false
+			m.overrideMsg = ""
+			return m, m.triggerGatewayRefresh(true, true)
 		}
 	default:
 		if strings.HasPrefix(m.infoSelectTarget, "gw-field:") && m.staging != nil {
@@ -2955,7 +3038,10 @@ func (m Model) confirmInfoSelect() (tea.Model, tea.Cmd) {
 					m.infoSelectMode = false
 					return m, m.setNotice("invalid gateway value")
 				}
-				noticeText = fmt.Sprintf("%s => %s", f.Label, choice)
+				noticeText = fmt.Sprintf("%s → %s", f.Label, choice)
+				m.infoSelectMode = false
+				m.overrideMsg = ""
+				return m, tea.Batch(m.setNotice(noticeText), m.triggerGatewayRefresh(true, true))
 			}
 		}
 	}
@@ -3245,7 +3331,7 @@ func (m Model) View() string {
 	case tabGuests:
 		content = RenderGuestsWindow(m.active, m.staging, m.cursor, cWidth, mainHeight, m.listScroll)
 	case tabGateway:
-		content = RenderGatewayWindow(m.active, m.staging, m.cursor, cWidth, m.gwNftables, m.gwTProxy, m.gwTun, m.gwForward, m.gwLocalTestIP, m.gwLANTestIP, mainHeight, m.listScroll)
+		content = RenderGatewayWindow(m.active, m.staging, m.cursor, cWidth, m.gwNftables, m.gwTProxy, m.gwTun, m.gwForward, m.gwLocalTestIP, m.gwLANTestIP, mainHeight, m.listScroll, m.gwSnapshot)
 	}
 
 	rightPane := lipgloss.NewStyle().Height(mainHeight).MaxHeight(mainHeight).MaxWidth(cWidth).Render(content)
@@ -3431,7 +3517,7 @@ func (m Model) getSelectedDetailContent() string {
 		return strings.TrimSpace(b.String())
 	}
 	if m.currentTab == tabGateway && m.staging != nil && m.cursor >= 0 && m.cursor < gatewayRowCount() {
-		return BuildGatewayReport(m.active, m.staging, m.cursor, m.gwNftables, m.gwTProxy, m.gwTun, m.gwForward, m.gwLocalTestIP, m.gwLANTestIP)
+		return BuildGatewayReport(m.active, m.staging, m.cursor, m.gwNftables, m.gwTProxy, m.gwTun, m.gwForward, m.gwLocalTestIP, m.gwLANTestIP, m.gwSnapshot)
 	}
 	return ""
 }
@@ -4041,7 +4127,14 @@ func runUnitServiceAction(action, unit string) tea.Cmd {
 }
 
 func (m Model) performApply() tea.Cmd {
+	checkConflicts := m.currentTab == tabGateway || m.isGatewayRole()
+	readConf := gwReadStagingConfFn
 	return func() tea.Msg {
+		if checkConflicts {
+			if conflicts := gatewayconf.DetectConflicts(readConf()); len(conflicts) > 0 {
+				return applyResultMsg{conflicts: conflicts}
+			}
+		}
 		exe, err := os.Executable()
 		if err != nil {
 			return applyResultMsg{err: err}

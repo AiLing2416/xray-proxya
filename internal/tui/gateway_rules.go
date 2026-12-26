@@ -254,6 +254,7 @@ func persistGatewayRuleUpsert(m *Model, kind gwRuleKind, oldLine, newLine string
 		return err
 	}
 	_ = client
+	var updatedContent string
 	writeErr := gatewayconf.ModifyGatewayConf(func(content string) string {
 		if oldLine != "" && oldLine != newLine {
 			content = deleteRuleLine(content, kind, oldLine, m.staging)
@@ -266,11 +267,13 @@ func persistGatewayRuleUpsert(m *Model, kind gwRuleKind, oldLine, newLine string
 		case gwRuleDest:
 			content = gatewayconf.UpdateDestRule(content, dest)
 		}
+		updatedContent = content
 		return content
 	})
 	if writeErr != nil {
 		return writeErr
 	}
+	m.applyGatewayConfSnapshot(updatedContent)
 	return reloadStagingGateway(m)
 }
 
@@ -278,12 +281,15 @@ func persistGatewayRuleDelete(m *Model, kind gwRuleKind, line string) error {
 	if kind == gwRuleLocal || kind == gwRuleZone {
 		return persistGatewayRouteDelete(m, kind, line)
 	}
+	var updatedContent string
 	writeErr := gatewayconf.ModifyGatewayConf(func(content string) string {
-		return deleteRuleLine(content, kind, line, m.staging)
+		updatedContent = deleteRuleLine(content, kind, line, m.staging)
+		return updatedContent
 	})
 	if writeErr != nil {
 		return writeErr
 	}
+	m.applyGatewayConfSnapshot(updatedContent)
 	return reloadStagingGateway(m)
 }
 
@@ -499,7 +505,7 @@ func (m *Model) handleGatewayRuleKey(msg tea.Msg, s string) (tea.Model, tea.Cmd)
 			return m, m.setNotice("delete failed")
 		}
 		m.gwRulesClamp()
-		return m, m.setNotice("rule deleted: " + line)
+		return m, tea.Batch(m.setNotice("rule deleted: "+line), m.triggerGatewayRefresh(false, true))
 	}
 	return m, nil
 }
@@ -515,7 +521,7 @@ func (m *Model) confirmGatewayRuleEdit() (tea.Model, tea.Cmd) {
 	m.gwRuleOldLine = ""
 	m.textInput.Blur()
 	m.gwRulesClamp()
-	return m, m.setNotice("rule saved: " + val)
+	return m, tea.Batch(m.setNotice("rule saved: "+val), m.triggerGatewayRefresh(false, true))
 }
 
 // renderGatewayRuleLines renders the editor body: collection tabs, the
