@@ -54,7 +54,6 @@ import (
 	"xray-proxya/internal/config"
 	"xray-proxya/internal/endpoint"
 	"xray-proxya/internal/gateway"
-	"xray-proxya/internal/gatewayconf"
 	"xray-proxya/internal/initops"
 	"xray-proxya/internal/relaysub"
 	"xray-proxya/internal/relaytest"
@@ -625,6 +624,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.gwConfInFlight = false
 		m.gwSnapshot.Conflicts = msg.conflicts
+		m.gwSnapshot.ConflictKeys = msg.conflictKeys
+		m.gwSnapshot.ReadOnlyKeys = msg.readOnlyKeys
+		m.gwSnapshot.OutsideLines = msg.outsideLines
 		m.gwSnapshot.RouteLines = msg.routeLines
 		m.gwSnapshot.ConfLoaded = true
 		if m.gwRuleMode {
@@ -2439,18 +2441,33 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					}
 				}
 				if m.staging != nil {
-					if f := gatewayFieldAt(m.cursor); f != nil && f.Kind == gwKindBool {
-						cur := f.Get(&m.staging.Gateway)
-						newVal := "false"
-						if cur != "true" {
-							newVal = "true"
+					if f := gatewayFieldAt(m.cursor); f != nil {
+						if m.gwSnapshot.isFieldReadOnly(f.Key) {
+							return m, m.setNotice(fmt.Sprintf("%s is read-only (defined outside AUTO-CONFIG)", f.Label))
 						}
-						if err := persistGatewayField(m.staging, f, newVal); err != nil {
-							m.setOverride(fmt.Sprintf("Gateway field %s rejected:\n%v", f.Label, err))
-							return m, m.setNotice("invalid gateway value")
+						if f.Kind == gwKindBool {
+							cur := f.Get(&m.staging.Gateway)
+							newVal := "false"
+							if cur != "true" {
+								newVal = "true"
+							}
+							updatedConf, err := persistGatewayField(m.staging, f, newVal)
+							if err != nil {
+								m.setOverride(fmt.Sprintf("Gateway field %s rejected:\n%v", f.Label, err))
+								return m, m.setNotice("invalid gateway value")
+							}
+							m.applyGatewayConfSnapshot(updatedConf)
+							m.overrideMsg = ""
+							return m, tea.Batch(m.setNotice(fmt.Sprintf("%s → %s", f.Label, newVal)), m.triggerGatewayRefresh(false, true))
 						}
-						m.overrideMsg = ""
-						return m, tea.Batch(m.setNotice(fmt.Sprintf("%s → %s", f.Label, newVal)), m.triggerGatewayRefresh(true, true))
+					}
+				}
+				return m, nil
+
+			case "x", "X", "backspace", "delete":
+				if m.staging != nil {
+					if f := gatewayFieldAt(m.cursor); f != nil && m.gwSnapshot.isFieldReadOnly(f.Key) {
+						return m, m.setNotice(fmt.Sprintf("%s is read-only (defined outside AUTO-CONFIG)", f.Label))
 					}
 				}
 				return m, nil
@@ -2467,6 +2484,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 							choices = relayChoices(m.staging)
 						}
 						if len(choices) > 0 {
+							if m.gwSnapshot.isFieldReadOnly(f.Key) {
+								return m, m.setNotice(fmt.Sprintf("%s is read-only (defined outside AUTO-CONFIG)", f.Label))
+							}
 							cur := f.Get(&m.staging.Gateway)
 							idx := -1
 							for i, c := range choices {
@@ -2488,12 +2508,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 									idx++
 								}
 							}
-							if err := persistGatewayField(m.staging, f, choices[idx]); err != nil {
+							updatedConf, err := persistGatewayField(m.staging, f, choices[idx])
+							if err != nil {
 								m.setOverride(fmt.Sprintf("Gateway field %s rejected:\n%v", f.Label, err))
 								return m, m.setNotice("invalid gateway value")
 							}
+							m.applyGatewayConfSnapshot(updatedConf)
 							m.overrideMsg = ""
-							return m, tea.Batch(m.setNotice(fmt.Sprintf("%s → %s", f.Label, choices[idx])), m.triggerGatewayRefresh(true, true))
+							return m, tea.Batch(m.setNotice(fmt.Sprintf("%s → %s", f.Label, choices[idx])), m.triggerGatewayRefresh(false, true))
 						}
 					}
 				}
@@ -2506,6 +2528,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 				if m.staging != nil {
 					if f := gatewayFieldAt(m.cursor); f != nil {
+						if m.gwSnapshot.isFieldReadOnly(f.Key) {
+							return m, m.setNotice(fmt.Sprintf("%s is read-only (defined outside AUTO-CONFIG)", f.Label))
+						}
 						switch f.Kind {
 						case gwKindBool:
 							cur := f.Get(&m.staging.Gateway)
@@ -2513,12 +2538,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 							if cur != "true" {
 								newVal = "true"
 							}
-							if err := persistGatewayField(m.staging, f, newVal); err != nil {
+							updatedConf, err := persistGatewayField(m.staging, f, newVal)
+							if err != nil {
 								m.setOverride(fmt.Sprintf("Gateway field %s rejected:\n%v", f.Label, err))
 								return m, m.setNotice("invalid gateway value")
 							}
+							m.applyGatewayConfSnapshot(updatedConf)
 							m.overrideMsg = ""
-							return m, tea.Batch(m.setNotice(fmt.Sprintf("%s → %s", f.Label, newVal)), m.triggerGatewayRefresh(true, true))
+							return m, tea.Batch(m.setNotice(fmt.Sprintf("%s → %s", f.Label, newVal)), m.triggerGatewayRefresh(false, true))
 						case gwKindEnum:
 							choices := append([]string{}, f.Choices...)
 							m.infoSelectMode = true
@@ -2880,10 +2907,12 @@ func (m Model) submitInput() (tea.Model, tea.Cmd) {
 		}
 		if m.staging != nil {
 			if f := gatewayFieldByKey("bypass_countries"); f != nil {
-				if perr := persistGatewayField(m.staging, f, strings.Join(codes, ", ")); perr != nil {
+				updatedConf, perr := persistGatewayField(m.staging, f, strings.Join(codes, ", "))
+				if perr != nil {
 					m.inputValidationError = perr.Error()
 					return m, nil
 				}
+				m.applyGatewayConfSnapshot(updatedConf)
 			} else {
 				m.staging.Gateway.BypassCountries = codes
 				m.staging.SaveEx(true)
@@ -2892,7 +2921,7 @@ func (m Model) submitInput() (tea.Model, tea.Cmd) {
 		m.inputMode = inputNone
 		m.inputValidationError = ""
 		m.overrideMsg = ""
-		return m, m.triggerGatewayRefresh(true, true)
+		return m, m.triggerGatewayRefresh(false, true)
 
 	case inputGatewayField:
 		f := gatewayFieldByKey(m.gwInputKey)
@@ -2900,14 +2929,16 @@ func (m Model) submitInput() (tea.Model, tea.Cmd) {
 			m.inputMode = inputNone
 			return m, nil
 		}
-		if err := persistGatewayField(m.staging, f, val); err != nil {
+		updatedConf, err := persistGatewayField(m.staging, f, val)
+		if err != nil {
 			m.inputValidationError = err.Error()
 			return m, nil
 		}
+		m.applyGatewayConfSnapshot(updatedConf)
 		m.inputMode = inputNone
 		m.inputValidationError = ""
 		m.overrideMsg = ""
-		return m, tea.Batch(m.setNotice(fmt.Sprintf("%s → %s", f.Label, val)), m.triggerGatewayRefresh(true, true))
+		return m, tea.Batch(m.setNotice(fmt.Sprintf("%s → %s", f.Label, val)), m.triggerGatewayRefresh(false, true))
 
 	default:
 		m.inputMode = inputNone
@@ -2927,11 +2958,13 @@ func (m Model) confirmInfoSelect() (tea.Model, tea.Cmd) {
 			f := gatewayFieldByKey(strings.TrimPrefix(target, "gw-field:"))
 			val := strings.Join(names, ",")
 			if f != nil {
-				if err := persistGatewayField(m.staging, f, val); err != nil {
+				updatedConf, err := persistGatewayField(m.staging, f, val)
+				if err != nil {
 					m.setOverride(fmt.Sprintf("Gateway field %s rejected:\n%v", f.Label, err))
 					return m, m.setNotice("invalid gateway value")
 				}
-				return m, tea.Batch(m.setNotice(fmt.Sprintf("%s → %s", f.Label, val)), m.triggerGatewayRefresh(true, true))
+				m.applyGatewayConfSnapshot(updatedConf)
+				return m, tea.Batch(m.setNotice(fmt.Sprintf("%s → %s", f.Label, val)), m.triggerGatewayRefresh(false, true))
 			}
 		}
 		if target == "gw-iface" && m.staging != nil {
@@ -3033,15 +3066,17 @@ func (m Model) confirmInfoSelect() (tea.Model, tea.Cmd) {
 		if strings.HasPrefix(m.infoSelectTarget, "gw-field:") && m.staging != nil {
 			f := gatewayFieldByKey(strings.TrimPrefix(m.infoSelectTarget, "gw-field:"))
 			if f != nil {
-				if err := persistGatewayField(m.staging, f, choice); err != nil {
+				updatedConf, err := persistGatewayField(m.staging, f, choice)
+				if err != nil {
 					m.setOverride(fmt.Sprintf("Gateway field %s rejected:\n%v", f.Label, err))
 					m.infoSelectMode = false
 					return m, m.setNotice("invalid gateway value")
 				}
+				m.applyGatewayConfSnapshot(updatedConf)
 				noticeText = fmt.Sprintf("%s → %s", f.Label, choice)
 				m.infoSelectMode = false
 				m.overrideMsg = ""
-				return m, tea.Batch(m.setNotice(noticeText), m.triggerGatewayRefresh(true, true))
+				return m, tea.Batch(m.setNotice(noticeText), m.triggerGatewayRefresh(false, true))
 			}
 		}
 	}
@@ -3944,9 +3979,9 @@ func (m Model) renderFooter() string {
 			badges = []string{"[Enter] Confirm", "[Esc] Cancel"}
 		} else {
 			if m.gwRuleFixed {
-				badges = []string{"[↑/↓] Select", "[Enter] Edit/View", "[N] New", "[X] Delete", "[Esc] Back"}
+				badges = []string{"[↑/↓] Select", "[Enter] Edit/View", "[N] New", "[X] Remove", "[Esc] Back"}
 			} else {
-				badges = []string{"[Tab] Collection", "[↑/↓] Select", "[Enter] Edit", "[N] New", "[X] Delete", "[Esc] Back"}
+				badges = []string{"[←/→] Category", "[↑/↓] Select", "[Enter] Edit", "[N] New", "[X] Remove", "[Esc] Back"}
 			}
 		}
 	} else if m.infoSelectMode {
@@ -3979,13 +4014,17 @@ func (m Model) renderFooter() string {
 			} else if m.cursor == gwRowRules {
 				badges = append(badges, "[Space] Toggle Rules", "[/] Search")
 			} else if f := gatewayFieldAt(m.cursor); f != nil {
-				switch f.Kind {
-				case gwKindBool:
-					badges = append(badges, "[Space] Toggle", "[/] Search")
-				case gwKindRoute:
-					badges = append(badges, "[Enter] View/Edit Routes", "[/] Search")
-				default:
-					badges = append(badges, "[Enter] Edit", "[/] Search")
+				if m.gwSnapshot.isFieldReadOnly(f.Key) {
+					badges = append(badges, "[/] Search")
+				} else {
+					switch f.Kind {
+					case gwKindBool:
+						badges = append(badges, "[Space] Toggle", "[/] Search")
+					case gwKindRoute:
+						badges = append(badges, "[Enter] View/Edit Routes", "[/] Search")
+					default:
+						badges = append(badges, "[Enter] Edit", "[/] Search")
+					}
 				}
 				if f.Key == "local" || f.Key == "lan" {
 					badges = append(badges, "[T] Test Route")
@@ -4131,7 +4170,7 @@ func (m Model) performApply() tea.Cmd {
 	readConf := gwReadStagingConfFn
 	return func() tea.Msg {
 		if checkConflicts {
-			if conflicts := gatewayconf.DetectConflicts(readConf()); len(conflicts) > 0 {
+			if _, _, _, conflicts := parseGatewayConfOwnership(readConf()); len(conflicts) > 0 {
 				return applyResultMsg{conflicts: conflicts}
 			}
 		}

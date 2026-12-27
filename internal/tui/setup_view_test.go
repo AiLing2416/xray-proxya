@@ -260,3 +260,57 @@ func TestSetupFailedAllowsRetryAndBackToRole(t *testing.T) {
 		t.Fatalf("expected Esc to return to setupStageRole, got %v", m.setupStage)
 	}
 }
+
+func TestSetupGatewayRoleDelegatesToInitOps(t *testing.T) {
+	origRunInit := runInitFn
+	t.Cleanup(func() { runInitFn = origRunInit })
+
+	var captured initops.Options
+	runInitFn = func(opts initops.Options) (*initops.Result, error) {
+		captured = opts
+		return &initops.Result{
+			Config: &config.UserConfig{
+				Role: config.RoleGateway,
+				Gateway: config.GatewayConfig{
+					State:        "proxy",
+					DNSMode:      config.DNSModeLocal,
+					NATDisabled:  true,
+					LocalEnabled: true,
+					LANEnabled:   true,
+				},
+			},
+		}, nil
+	}
+
+	m := Model{
+		width:        80,
+		height:       24,
+		setupStage:   setupStageRole,
+		setupRoleIdx: 1, // Gateway
+		setupPreflight: initops.PreflightInfo{
+			IsRoot:      true,
+			UserName:    "root",
+			InitType:    service.InitSystemd,
+			ConfigDir:   t.TempDir(),
+			XrayPresent: true,
+		},
+		flash: NewFlashManager(),
+	}
+	assertFrameFits80x24(t, m.View(), 80, 24)
+
+	nm, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = nm.(Model)
+	if m.setupStage != setupStageRunning {
+		t.Fatalf("expected setupStageRunning, got %v", m.setupStage)
+	}
+	if cmd == nil {
+		t.Fatal("expected async init stream cmd")
+	}
+	msg := cmd().(setupStreamEventMsg)
+	if !msg.done || msg.err != nil {
+		t.Fatalf("expected clean init completion, got done=%v err=%v", msg.done, msg.err)
+	}
+	if captured.Role != config.RoleGateway || captured.Force {
+		t.Fatalf("unexpected initops.Options: role=%q force=%v", captured.Role, captured.Force)
+	}
+}

@@ -8,6 +8,8 @@ import (
 
 	"xray-proxya/internal/config"
 	"xray-proxya/internal/gatewayconf"
+
+	"github.com/charmbracelet/bubbles/textinput"
 )
 
 // seedGatewayRuleEnv writes a fictional gateway config + gateway.conf into a
@@ -291,4 +293,164 @@ func TestParseGatewayRuleLine_RejectsExpansionForms(t *testing.T) {
 	if _, _, _, err := parseGatewayRuleLine(cfg, gwRuleClient, "mac 52:54:00:83:00:19 -> hk-relay"); err != nil {
 		t.Errorf("valid client line rejected: %v", err)
 	}
+}
+
+func TestGatewayRulesInfoPaneRedesign_TitleOnlyActiveCategoryAndSimpleEmptyState(t *testing.T) {
+	trapAllGatewayCollectors(t)
+
+	active := newTestGatewayConfig()
+	staging := newTestGatewayConfig()
+	staging.Gateway.Rules = nil
+	staging.Gateway.DomainRules = nil
+	staging.Gateway.DestRules = nil
+
+	m := Model{
+		active:        active,
+		staging:       staging,
+		currentTab:    tabGateway,
+		cursor:        gatewayRulesRow(),
+		width:         80,
+		height:        24,
+		flash:         NewFlashManager(),
+		relayViewMode: make(map[string]string),
+		relayResults:  make(map[string]relayTestMsg),
+		relayTestMap:  make(map[string]string),
+		relayInfoMap:  make(map[string]string),
+		relaySpeedMap: make(map[string]string),
+	}
+
+	// Idle report on Rules row: pure data only, simple (no rules), no "Press Enter" hint.
+	idleReport := BuildGatewayReport(active, staging, gatewayRulesRow(), false, false, false, false, "", "", GatewaySnapshot{})
+	if !strings.Contains(idleReport, "(no rules)") {
+		t.Fatalf("idle Rules report should contain (no rules):\n%s", idleReport)
+	}
+	if strings.Contains(strings.ToLower(idleReport), "press enter") || strings.Contains(idleReport, "Manage:") {
+		t.Fatalf("idle Rules report must not contain keybinding hint:\n%s", idleReport)
+	}
+
+	// Open Rules Info Pane.
+	m.enterGatewayRules()
+
+	checkCategoryPane := func(wantActive string, hidden []string) {
+		t.Helper()
+		pane := m.renderDetailPane("", 6)
+		lines := strings.Split(pane, "\n")
+		header := lines[0]
+		body := strings.Join(lines[1:], "\n")
+
+		wantTitle := "Rules · " + wantActive + " ([←/→] switch)"
+		if !strings.Contains(header, wantTitle) {
+			t.Errorf("header missing %q:\n%s", wantTitle, header)
+		}
+		for _, inactive := range hidden {
+			if strings.Contains(pane, inactive) {
+				t.Errorf("inactive category %q must be hidden from Rules Info Pane:\n%s", inactive, pane)
+			}
+		}
+		if !strings.Contains(body, "(no rules)") {
+			t.Errorf("empty Rules body missing (no rules):\n%s", body)
+		}
+		lowerBody := strings.ToLower(body)
+		for _, forbidden := range []string{"press n", "add a", "mac 52:54", "domain full:", "dest tcp:", "[client", "[domain", "[dest"} {
+			if strings.Contains(lowerBody, forbidden) {
+				t.Errorf("empty Rules body must not contain %q:\n%s", forbidden, body)
+			}
+		}
+		// Full 80x24 View() must fit bounds.
+		assertFrameFits80x24(t, m.View(), 80, 24)
+	}
+
+	// Default active category: Client.
+	checkCategoryPane("Client", []string{"Domain", "Dest"})
+
+	// Switch with Right arrow -> Domain.
+	mm, _ := m.Update(keyMsg("right"))
+	m = asModel(mm)
+	checkCategoryPane("Domain", []string{"Client", "Dest"})
+
+	// Switch with Right arrow -> Dest.
+	mm, _ = m.Update(keyMsg("right"))
+	m = asModel(mm)
+	checkCategoryPane("Dest", []string{"Client", "Domain"})
+
+	// Switch with Left arrow -> back to Domain.
+	mm, _ = m.Update(keyMsg("left"))
+	m = asModel(mm)
+	checkCategoryPane("Domain", []string{"Client", "Dest"})
+
+	// Switch with Shift+Tab -> back to Client.
+	mm, _ = m.Update(keyMsg("shift+tab"))
+	m = asModel(mm)
+	checkCategoryPane("Client", []string{"Domain", "Dest"})
+}
+
+func TestGatewayRulesInfoPaneRedesign_EditModeHasNoRulePreviewOrTabs(t *testing.T) {
+	trapAllGatewayCollectors(t)
+
+	active := newTestGatewayConfig()
+	staging := newTestGatewayConfig()
+	staging.Gateway.Rules = []config.GatewayRule{
+		{MAC: "52:54:00:83:00:11", Target: "direct"},
+	}
+
+	m := Model{
+		active:        active,
+		staging:       staging,
+		currentTab:    tabGateway,
+		cursor:        gatewayRulesRow(),
+		width:         80,
+		height:        24,
+		textInput:     textinput.New(),
+		flash:         NewFlashManager(),
+		relayViewMode: make(map[string]string),
+		relayResults:  make(map[string]relayTestMsg),
+		relayTestMap:  make(map[string]string),
+		relayInfoMap:  make(map[string]string),
+		relaySpeedMap: make(map[string]string),
+	}
+	m.enterGatewayRules()
+
+	// List mode displays the rule without any category tab bar line in the body.
+	listLines := m.renderGatewayRuleLines(78, 4)
+	if len(listLines) != 1 || !strings.Contains(listLines[0], "mac 52:54:00:83:00:11 -> direct") {
+		t.Fatalf("expected 1 rule line in body (no tab bar), got %d: %v", len(listLines), listLines)
+	}
+
+	// Press Enter to edit: body must render ONLY the single textInput line
+	// (no placeholder/example rule line, no separate preview of currently-edited rule, no tabs).
+	mm, _ := m.Update(keyMsg("enter"))
+	m = asModel(mm)
+	if !m.gwRuleEdit {
+		t.Fatal("expected edit mode open after Enter")
+	}
+	editLines := m.renderGatewayRuleLines(78, 4)
+	if len(editLines) != 1 {
+		t.Fatalf("edit body must have exactly 1 line (text input only), got %d: %v", len(editLines), editLines)
+	}
+	pane := m.renderDetailPane("", 5)
+	header := strings.Split(pane, "\n")[0]
+	if !strings.Contains(header, "Rules · Client › Edit") {
+		t.Fatalf("unexpected edit header: %q", header)
+	}
+	for _, hidden := range []string{"Domain", "Dest", "hk-relay tcp=direct"} {
+		if strings.Contains(pane, hidden) {
+			t.Fatalf("edit Info Pane must not contain %q:\n%s", hidden, pane)
+		}
+	}
+	assertFrameFits80x24(t, m.View(), 80, 24)
+
+	// Press Esc then N (new rule): body must still have ONLY the single textInput line.
+	mm, _ = m.Update(keyMsg("esc"))
+	m = asModel(mm)
+	mm, _ = m.Update(keyMsg("n"))
+	m = asModel(mm)
+	newLines := m.renderGatewayRuleLines(78, 4)
+	if len(newLines) != 1 {
+		t.Fatalf("new-rule body must have exactly 1 line (text input only), got %d: %v", len(newLines), newLines)
+	}
+	newPane := m.renderDetailPane("", 5)
+	if strings.Contains(newPane, "hk-relay") || strings.Contains(newPane, "Domain") || strings.Contains(newPane, "Dest") {
+		t.Fatalf("new-rule Info Pane must not show placeholder example or inactive categories:\n%s", newPane)
+	}
+	assertFrameFits80x24(t, m.View(), 80, 24)
 }

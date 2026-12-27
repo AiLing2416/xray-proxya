@@ -1,7 +1,9 @@
 package tui
 
 import (
+	"fmt"
 	"net"
+	"sort"
 	"strings"
 
 	"xray-proxya/internal/config"
@@ -17,9 +19,12 @@ import (
 // netlink queries, or file reads.
 type GatewaySnapshot struct {
 	// Parsed from staging (or active fallback) gateway.conf.
-	Conflicts  []string
-	RouteLines []gatewayconf.RouteLine
-	ConfLoaded bool
+	Conflicts    []string
+	ConflictKeys map[string]bool // canonical keys defined both inside and outside AUTO-CONFIG
+	ReadOnlyKeys map[string]bool // canonical keys defined ONLY outside AUTO-CONFIG
+	OutsideLines map[string]int  // canonical key -> 1-based line number outside AUTO-CONFIG
+	RouteLines   []gatewayconf.RouteLine
+	ConfLoaded   bool
 
 	// Runtime and host interface inspection results.
 	DefaultWAN     string
@@ -60,25 +65,188 @@ func canonicalGatewayFieldKey(k string) string {
 	case "dns_bootstrap":
 		return "bootstrap_dns"
 	default:
-		return k
+		return strings.ToLower(strings.TrimSpace(k))
 	}
 }
 
+func parseConflictMessageKey(msg string) string {
+	idx := strings.Index(msg, "set ")
+	if idx < 0 {
+		return ""
+	}
+	rest := msg[idx+4:]
+	if sp := strings.IndexAny(rest, " \t:;,()"); sp >= 0 {
+		return canonicalGatewayFieldKey(rest[:sp])
+	}
+	return canonicalGatewayFieldKey(rest)
+}
+
+// locateAutoConfigSpan returns the 0-based inclusive line indices [begin, end]
+// of the AUTO-CONFIG managed block, or (-1, -1) if absent.
+func locateAutoConfigSpan(lines []string) (int, int) {
+	begin, end := -1, -1
+	for i, line := range lines {
+		t := strings.TrimSpace(line)
+		if strings.HasPrefix(t, gatewayconf.AutoConfigBegin) && begin < 0 {
+			begin = i
+			continue
+		}
+		if strings.HasPrefix(t, gatewayconf.AutoConfigEnd) && begin >= 0 && end < 0 {
+			end = i
+		}
+	}
+	if begin < 0 {
+		return -1, -1
+	}
+	if end < 0 {
+		end = len(lines) - 1
+	}
+	return begin, end
+}
+
+func isLineInsideAutoConfig(lines []string, i, begin, end int) bool {
+	if begin < 0 || i <= begin || i > end {
+		return false
+	}
+	if i == end && strings.HasPrefix(strings.TrimSpace(lines[end]), gatewayconf.AutoConfigEnd) {
+		return false
+	}
+	return true
+}
+
+func parseSetDirectiveKey(line string) (rawKey string, ok bool) {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+		return "", false
+	}
+	fields := strings.Fields(trimmed)
+	if len(fields) < 2 || !strings.EqualFold(fields[0], "set") {
+		return "", false
+	}
+	raw := strings.ToLower(strings.TrimSpace(fields[1]))
+	if eq := strings.IndexByte(raw, '='); eq > 0 {
+		raw = strings.TrimSpace(raw[:eq])
+	}
+	return raw, raw != ""
+}
+
+// parseGatewayConfOwnership scans gateway.conf content to classify every
+// TUI-managed `set` key (including aliases and `wan`/`lan_interfaces`) into:
+//   - readOnlyKeys: defined ONLY outside AUTO-CONFIG (not duplicated inside)
+//   - conflictKeys: defined BOTH inside AND outside AUTO-CONFIG
+//   - conflicts: user-facing conflict messages (outside-only lines are NOT conflicts)
+func parseGatewayConfOwnership(content string) (readOnlyKeys map[string]bool, outsideLines map[string]int, conflictKeys map[string]bool, conflicts []string) {
+	var lines []string
+	if content != "" {
+		lines = strings.Split(content, "\n")
+	}
+	begin, end := locateAutoConfigSpan(lines)
+
+	inside := make(map[string]bool)
+	outsideLine := make(map[string]int)
+	outsideRaw := make(map[string]string)
+
+	for i, line := range lines {
+		rawKey, ok := parseSetDirectiveKey(line)
+		if !ok {
+			continue
+		}
+		canon := canonicalGatewayFieldKey(rawKey)
+		if gatewayFieldByKey(canon) == nil {
+			continue
+		}
+		if isLineInsideAutoConfig(lines, i, begin, end) {
+			inside[canon] = true
+		} else if _, exists := outsideLine[canon]; !exists {
+			outsideLine[canon] = i + 1
+			outsideRaw[canon] = rawKey
+		}
+	}
+
+	for canon, lineNo := range outsideLine {
+		if inside[canon] {
+			if conflictKeys == nil {
+				conflictKeys = make(map[string]bool)
+			}
+			conflictKeys[canon] = true
+		} else {
+			if readOnlyKeys == nil {
+				readOnlyKeys = make(map[string]bool)
+			}
+			if outsideLines == nil {
+				outsideLines = make(map[string]int)
+			}
+			readOnlyKeys[canon] = true
+			outsideLines[canon] = lineNo
+		}
+	}
+
+	reportedKeys := make(map[string]bool)
+	for _, msg := range gatewayconf.DetectConflicts(content) {
+		k := parseConflictMessageKey(msg)
+		if k != "" && readOnlyKeys[k] && !conflictKeys[k] {
+			// Outside-only key is user-owned READ ONLY, not a duplicate conflict.
+			continue
+		}
+		conflicts = append(conflicts, msg)
+		if k != "" {
+			reportedKeys[k] = true
+		}
+	}
+
+	if len(conflictKeys) > 0 {
+		type missingConflict struct {
+			line int
+			msg  string
+		}
+		var extra []missingConflict
+		for canon := range conflictKeys {
+			if reportedKeys[canon] {
+				continue
+			}
+			lineNo := outsideLine[canon]
+			rawKey := outsideRaw[canon]
+			var msg string
+			if rawKey != "" && rawKey != canon {
+				msg = fmt.Sprintf("line %d: set %s (via %s) conflicts with AUTO-CONFIG block", lineNo, canon, rawKey)
+			} else {
+				msg = fmt.Sprintf("line %d: set %s conflicts with AUTO-CONFIG block", lineNo, canon)
+			}
+			extra = append(extra, missingConflict{line: lineNo, msg: msg})
+		}
+		sort.Slice(extra, func(i, j int) bool { return extra[i].line < extra[j].line })
+		for _, item := range extra {
+			conflicts = append(conflicts, item.msg)
+		}
+	}
+
+	return readOnlyKeys, outsideLines, conflictKeys, conflicts
+}
+
 func (s GatewaySnapshot) conflictKeys() map[string]bool {
-	if len(s.Conflicts) == 0 {
+	if len(s.Conflicts) == 0 && len(s.ConflictKeys) == 0 {
 		return nil
 	}
-	keys := make(map[string]bool, len(s.Conflicts))
+	keys := make(map[string]bool, len(s.Conflicts)+len(s.ConflictKeys))
+	for k, v := range s.ConflictKeys {
+		if v {
+			keys[canonicalGatewayFieldKey(k)] = true
+		}
+	}
 	for _, c := range s.Conflicts {
-		// Messages look like: "line 4: set relay outside AUTO-CONFIG block"
-		if idx := strings.Index(c, "set "); idx >= 0 {
-			rest := c[idx+4:]
-			if sp := strings.Index(rest, " "); sp >= 0 {
-				keys[canonicalGatewayFieldKey(rest[:sp])] = true
-			}
+		if k := parseConflictMessageKey(c); k != "" {
+			keys[k] = true
 		}
 	}
 	return keys
+}
+
+func (s GatewaySnapshot) isFieldReadOnly(key string) bool {
+	canon := canonicalGatewayFieldKey(key)
+	if s.conflictKeys()[canon] {
+		return false
+	}
+	return s.ReadOnlyKeys[canon]
 }
 
 func (s GatewaySnapshot) routeLinesFor(kind gwRuleKind) []gatewayconf.RouteLine {
@@ -103,7 +271,11 @@ func (s GatewaySnapshot) hasInterface(name string) bool {
 }
 
 func (s *GatewaySnapshot) applyConfContent(content string) {
-	s.Conflicts = gatewayconf.DetectConflicts(content)
+	readOnlyKeys, outsideLines, conflictKeys, conflicts := parseGatewayConfOwnership(content)
+	s.ReadOnlyKeys = readOnlyKeys
+	s.OutsideLines = outsideLines
+	s.ConflictKeys = conflictKeys
+	s.Conflicts = conflicts
 	s.RouteLines = gatewayconf.ListRouteLines(content)
 	s.ConfLoaded = true
 }
@@ -135,9 +307,12 @@ func listHostInterfaces() (host map[string]bool, local []string) {
 }
 
 type gatewayConfRefreshMsg struct {
-	seq        uint64
-	conflicts  []string
-	routeLines []gatewayconf.RouteLine
+	seq          uint64
+	conflicts    []string
+	conflictKeys map[string]bool
+	readOnlyKeys map[string]bool
+	outsideLines map[string]int
+	routeLines   []gatewayconf.RouteLine
 }
 
 type gatewayRuntimeRefreshMsg struct {
@@ -156,10 +331,14 @@ func refreshGatewayConfCmd(seq uint64) tea.Cmd {
 	readConf := gwReadStagingConfFn
 	return func() tea.Msg {
 		content := readConf()
+		readOnlyKeys, outsideLines, conflictKeys, conflicts := parseGatewayConfOwnership(content)
 		return gatewayConfRefreshMsg{
-			seq:        seq,
-			conflicts:  gatewayconf.DetectConflicts(content),
-			routeLines: gatewayconf.ListRouteLines(content),
+			seq:          seq,
+			conflicts:    conflicts,
+			conflictKeys: conflictKeys,
+			readOnlyKeys: readOnlyKeys,
+			outsideLines: outsideLines,
+			routeLines:   gatewayconf.ListRouteLines(content),
 		}
 	}
 }

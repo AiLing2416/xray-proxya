@@ -167,7 +167,7 @@ func routeRowDetail(key string, snap GatewaySnapshot) string {
 	var b strings.Builder
 	lines := snap.routeLinesFor(routeKindForKey(key))
 	if len(lines) == 0 {
-		b.WriteString("Rules:       (none; traffic follows the default relay)\n")
+		b.WriteString("Rules:       (no rules)\n")
 	}
 	for _, r := range lines {
 		tag := "managed"
@@ -176,7 +176,6 @@ func routeRowDetail(key string, snap GatewaySnapshot) string {
 		}
 		b.WriteString(fmt.Sprintf("  %s   [%s]\n", r.Text, tag))
 	}
-	b.WriteString("Manage:      Press Enter to view/edit (lines inside AUTO-CONFIG are editable; hand-written lines are view-only)\n")
 	return b.String()
 }
 

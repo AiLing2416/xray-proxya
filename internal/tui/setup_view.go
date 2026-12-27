@@ -467,7 +467,7 @@ func RenderSetupWindow(
 			b.WriteString(sectionStyle.Render("Role Preview: Gateway"))
 			b.WriteString("\n")
 			b.WriteString("  - Enables Local & LAN transparent gateway (TProxy / TUN) defaults\n")
-			b.WriteString("  - Creates declarative gateway.conf; all inbound presets disabled\n")
+			b.WriteString("  - Creates environment-aware gateway.conf (AUTO-CONFIG); presets disabled\n")
 			if len(preflight.MissingGatewayBin) > 0 {
 				b.WriteString("  " + warnGlyph + " Install nftables and iproute2 before initializing Gateway\n")
 			} else if !preflight.IsRoot {

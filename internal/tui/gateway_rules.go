@@ -50,20 +50,16 @@ func (k gwRuleKind) label() string {
 	}
 }
 
-func (k gwRuleKind) placeholder() string {
+func (k gwRuleKind) categoryLabel() string {
 	switch k {
 	case gwRuleClient:
-		return "mac 52:54:00:83:00:11 -> hk-relay tcp=direct udp=block quic=udp fallback=direct"
+		return "Client"
 	case gwRuleDomain:
-		return "domain full:example.com -> hk-relay fallback=direct"
+		return "Domain"
 	case gwRuleDest:
-		return "dest tcp:203.0.113.10:443 -> hk-relay fallback=direct"
-	case gwRuleLocal:
-		return "local -> hk-relay tcp=direct udp=block quic=udp fallback=direct"
-	case gwRuleZone:
-		return "zone lan -> hk-relay tcp=direct udp=block quic=udp fallback=direct"
+		return "Dest"
 	default:
-		return ""
+		return k.label()
 	}
 }
 
@@ -389,13 +385,22 @@ func (m *Model) cycleGwRuleKind(dir int) {
 }
 
 func (m Model) gwRuleEditTitle() string {
+	if m.gwRuleFixed {
+		if m.gwRuleEdit {
+			if m.gwRuleIsNew {
+				return m.gwRuleKind.label() + " › New"
+			}
+			return m.gwRuleKind.label() + " › Edit"
+		}
+		return m.gwRuleKind.label()
+	}
 	if m.gwRuleEdit {
 		if m.gwRuleIsNew {
-			return "New " + m.gwRuleKind.label()
+			return fmt.Sprintf("Rules · %s › New", m.gwRuleKind.categoryLabel())
 		}
-		return "Edit " + m.gwRuleKind.label()
+		return fmt.Sprintf("Rules · %s › Edit", m.gwRuleKind.categoryLabel())
 	}
-	return m.gwRuleKind.label()
+	return fmt.Sprintf("Rules · %s ([←/→] switch)", m.gwRuleKind.categoryLabel())
 }
 
 // handleGatewayRuleKey processes keys while the rule editor is open. Edit
@@ -428,12 +433,11 @@ func (m *Model) handleGatewayRuleKey(msg tea.Msg, s string) (tea.Model, tea.Cmd)
 	case "esc":
 		m.exitGatewayRules()
 		return m, nil
-	case "tab", "shift+tab":
-		if s == "shift+tab" {
-			m.cycleGwRuleKind(-1)
-		} else {
-			m.cycleGwRuleKind(1)
-		}
+	case "tab", "right", "l":
+		m.cycleGwRuleKind(1)
+		return m, nil
+	case "shift+tab", "left", "h":
+		m.cycleGwRuleKind(-1)
 		return m, nil
 	case "up", "k":
 		if m.gwRuleIdx > 0 {
@@ -467,7 +471,7 @@ func (m *Model) handleGatewayRuleKey(msg tea.Msg, s string) (tea.Model, tea.Cmd)
 	case "enter", "e", "E":
 		line := m.gwRuleCurrentLine()
 		if line == "" {
-			return m, m.setNotice("no rule selected; press N to add one")
+			return m, m.setNotice("no rule selected")
 		}
 		if m.gwRuleSelectedReadOnly() {
 			m.setOverride("Hand-written outside the AUTO-CONFIG block (read-only here):\n" + line + "\nEdit gateway.conf, or move the line into the AUTO-CONFIG block, to change it.")
@@ -477,6 +481,7 @@ func (m *Model) handleGatewayRuleKey(msg tea.Msg, s string) (tea.Model, tea.Cmd)
 		m.gwRuleOldLine = line
 		m.gwRuleEdit = true
 		m.gwRuleValidationError = ""
+		m.textInput.Placeholder = ""
 		m.textInput.SetValue(line)
 		m.textInput.Focus()
 		return m, nil
@@ -488,6 +493,7 @@ func (m *Model) handleGatewayRuleKey(msg tea.Msg, s string) (tea.Model, tea.Cmd)
 		m.gwRuleOldLine = ""
 		m.gwRuleEdit = true
 		m.gwRuleValidationError = ""
+		m.textInput.Placeholder = ""
 		m.textInput.SetValue(m.gwRuleKind.newPrefill())
 		m.textInput.Focus()
 		return m, nil
@@ -524,43 +530,23 @@ func (m *Model) confirmGatewayRuleEdit() (tea.Model, tea.Cmd) {
 	return m, tea.Batch(m.setNotice("rule saved: "+val), m.triggerGatewayRefresh(false, true))
 }
 
-// renderGatewayRuleLines renders the editor body: collection tabs, the
-// windowed rule list (or the text input while editing), and usage hints.
+// renderGatewayRuleLines renders the editor body: either the inline text input
+// while editing, the windowed rule list, or the simple `(no rules)` placeholder.
+// Category switching lives in the Info Pane title (active category only).
 func (m Model) renderGatewayRuleLines(lineWidth, maxBodyLines int) []string {
-	var out []string
-	// Collection tabs.
-	var tabs []string
-	kinds := []gwRuleKind{gwRuleClient, gwRuleDomain, gwRuleDest}
-	if m.gwRuleFixed {
-		kinds = []gwRuleKind{m.gwRuleKind}
-	}
-	for _, k := range kinds {
-		label := k.label()
-		if k == m.gwRuleKind {
-			label = "[" + label + "]"
-		}
-		tabs = append(tabs, label)
-	}
-	out = append(out, wrapVisual("  "+strings.Join(tabs, "  "), lineWidth)...)
 	if m.gwRuleEdit {
-		out = append(out, wrapVisual("  "+m.gwRuleKind.placeholder(), lineWidth)...)
-		out = append(out, "  "+m.textInput.View())
-		return out
+		return []string{"  " + m.textInput.View()}
 	}
 	if m.staging == nil {
-		out = append(out, wrapVisual("  no configuration loaded", lineWidth)...)
-		return out
+		return []string{faintStyle.Render("  No configuration loaded.")}
 	}
 	lines := m.gwRuleDisplayLines()
 	if len(lines) == 0 {
-		out = append(out, wrapVisual("  (no rules) - press N to add a "+strings.ToLower(m.gwRuleKind.label())+" line:", lineWidth)...)
-		out = append(out, wrapVisual("  "+m.gwRuleKind.placeholder(), lineWidth)...)
-		return out
+		return []string{faintStyle.Render("  (no rules)")}
 	}
-	avail := maxBodyLines - 1
+	avail := maxBodyLines
 	if avail < 1 {
 		avail = 1
 	}
-	out = append(out, RenderVerticalChoiceListWidth(lines, m.gwRuleIdx, avail, lineWidth)...)
-	return out
+	return RenderVerticalChoiceListWidth(lines, m.gwRuleIdx, avail, lineWidth)
 }

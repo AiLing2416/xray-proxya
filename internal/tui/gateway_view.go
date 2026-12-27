@@ -50,6 +50,8 @@ func RenderGatewayWindow(active *config.UserConfig, staging *config.UserConfig, 
 		status := gatewayFieldStatus(f, staging, snap)
 		if conflictKeys[f.Key] {
 			status = "CONFLICT"
+		} else if snap.isFieldReadOnly(f.Key) {
+			status = "READ ONLY"
 		}
 		testIP := ""
 		if f.Key == "local" {
@@ -227,16 +229,19 @@ func BuildGatewayReport(active, staging *config.UserConfig, cursor int, nft, tpr
 	} else if cursor == gatewayRulesRow() {
 		b.WriteString(fmt.Sprintf("Option:      Rules (%d client, %d domain, %d dest)\n",
 			len(gw.Rules), len(gw.DomainRules), len(gw.DestRules)))
-		for i, r := range gw.Rules {
-			b.WriteString(fmt.Sprintf("  client [%d] %s\n", i, formatClientRuleLine(r)))
+		if len(gw.Rules)+len(gw.DomainRules)+len(gw.DestRules) == 0 {
+			b.WriteString("  (no rules)\n")
+		} else {
+			for i, r := range gw.Rules {
+				b.WriteString(fmt.Sprintf("  client [%d] %s\n", i, formatClientRuleLine(r)))
+			}
+			for i, r := range gw.DomainRules {
+				b.WriteString(fmt.Sprintf("  domain [%d] %s\n", i, formatDomainRuleLine(r)))
+			}
+			for i, r := range gw.DestRules {
+				b.WriteString(fmt.Sprintf("  dest   [%d] %s\n", i, formatDestRuleLine(r)))
+			}
 		}
-		for i, r := range gw.DomainRules {
-			b.WriteString(fmt.Sprintf("  domain [%d] %s\n", i, formatDomainRuleLine(r)))
-		}
-		for i, r := range gw.DestRules {
-			b.WriteString(fmt.Sprintf("  dest   [%d] %s\n", i, formatDestRuleLine(r)))
-		}
-		b.WriteString("Manage:      Press Enter to open the rule editor (add/edit/delete in staging)\n")
 	} else if f := gatewayFieldAt(cursor); f != nil {
 		info := gatewayFieldInfoText(f, &gw, snap)
 		b.WriteString(fmt.Sprintf("Option:      %s (%s)\n", f.Label, info))
@@ -323,6 +328,13 @@ func BuildGatewayReport(active, staging *config.UserConfig, cursor int, nft, tpr
 		}
 		if err := config.ValidateGatewayDNS(staging); err != nil && f.Group == gwGroupDNS {
 			b.WriteString(fmt.Sprintf("Warning:     %v\n", err))
+		}
+		if snap.isFieldReadOnly(f.Key) {
+			if lineNo := snap.OutsideLines[f.Key]; lineNo > 0 {
+				b.WriteString(fmt.Sprintf("Read-Only:   Defined outside AUTO-CONFIG in gateway.conf (line %d); edit gateway.conf directly\n", lineNo))
+			} else {
+				b.WriteString("Read-Only:   Defined outside AUTO-CONFIG in gateway.conf; edit gateway.conf directly\n")
+			}
 		}
 		if active != nil && gatewayFieldStaged(f, &active.Gateway, &gw) {
 			b.WriteString(fmt.Sprintf("Staged:      Pending apply (Active: %s => Staging: %s)\n", f.Get(&active.Gateway), f.Get(&gw)))

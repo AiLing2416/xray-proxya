@@ -556,18 +556,204 @@ func validateGatewayFieldCandidate(cfg *config.UserConfig, f *gwField, v string)
 	return cand, nil
 }
 
-// applyGatewayFieldValue validates then commits one field edit into staging
-// and syncs gateway.conf.staging through the AUTO-CONFIG block.
-func persistGatewayField(staging *config.UserConfig, f *gwField, v string) error {
+// autoConfigValueForField returns the canonical `set <key> <value>` RHS to
+// store inside the AUTO-CONFIG block for f, or "" when the key should be
+// omitted/deleted from AUTO-CONFIG.
+func autoConfigValueForField(f *gwField, gw *config.GatewayConfig) string {
+	if f == nil || gw == nil {
+		return ""
+	}
+	switch f.Key {
+	case "state":
+		return strings.TrimSpace(gw.State)
+	case "mode":
+		return gw.EffectiveMode()
+	case "tproxy_port":
+		if gw.TProxyPort > 0 {
+			return strconv.Itoa(gw.TProxyPort)
+		}
+		return ""
+	case "reload_drain":
+		if gw.ReloadDrain > 0 {
+			return strconv.Itoa(gw.ReloadDrain)
+		}
+		return ""
+	case "local":
+		return boolStr(gw.LocalEnabled)
+	case "lan":
+		return boolStr(gw.LANEnabled)
+	case "nat":
+		return boolStr(!gw.NATDisabled)
+	case "fail_open":
+		return boolStr(gw.FailOpen)
+	case "tun":
+		return boolStr(gw.EffectiveTUNEnabled())
+	case "relay":
+		return strings.TrimSpace(gw.RelayAlias)
+	case "tcp_relay":
+		return strings.TrimSpace(gw.TCPRelay)
+	case "udp_relay":
+		return strings.TrimSpace(gw.UDPRelay)
+	case "quic":
+		return strings.TrimSpace(gw.QUICPolicy)
+	case "relay_fallback":
+		return strings.TrimSpace(gw.RelayFallback)
+	case "failover":
+		return gw.EffectiveFailoverMode()
+	case "failover_probe_url":
+		return strings.TrimSpace(gw.FailoverProbeURL)
+	case "dns_mode":
+		return gw.EffectiveDNSMode()
+	case "dns_listen":
+		return strings.TrimSpace(gw.DNSListen)
+	case "dns_strategy":
+		return strings.TrimSpace(gw.DNSStrategy)
+	case "dns_servers":
+		return strings.Join(gw.DNSServers, ", ")
+	case "bootstrap_dns":
+		return strings.TrimSpace(gw.BootstrapDNS)
+	case "bypass_dns":
+		return strings.Join(gw.BypassDNS, ",")
+	case "bypass_countries":
+		return strings.Join(gw.BypassCountries, ",")
+	default:
+		if f.Get != nil {
+			return strings.TrimSpace(f.Get(gw))
+		}
+		return ""
+	}
+}
+
+// upsertAutoConfigKey updates or inserts a single `set <key> <value>` directive
+// strictly inside the AUTO-CONFIG managed block (or deletes it strictly inside
+// the block when value == ""). If no AUTO-CONFIG block exists and value != "",
+// a minimal block containing ONLY this key is appended at EOF. Lines outside
+// AUTO-CONFIG are never modified, removed, or moved.
+func upsertAutoConfigKey(content, key, value string) string {
+	canon := canonicalGatewayFieldKey(key)
+	val := strings.TrimSpace(value)
+	var lines []string
+	if content != "" {
+		lines = strings.Split(strings.TrimRight(content, "\n"), "\n")
+	}
+	begin, end := locateAutoConfigSpan(lines)
+
+	if begin < 0 {
+		if val == "" {
+			return content
+		}
+		for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
+			lines = lines[:len(lines)-1]
+		}
+		if len(lines) > 0 {
+			lines = append(lines, "")
+		}
+		lines = append(lines,
+			gatewayconf.AutoConfigBegin+" (managed by xray-proxya: set lines in this block are rewritten by CLI/TUI)",
+			fmt.Sprintf("set %s %s", canon, val),
+			gatewayconf.AutoConfigEnd,
+		)
+		return strings.Join(lines, "\n") + "\n"
+	}
+
+	hasEndMarker := end >= begin && end < len(lines) && strings.HasPrefix(strings.TrimSpace(lines[end]), gatewayconf.AutoConfigEnd)
+	rendered := fmt.Sprintf("set %s %s", canon, val)
+
+	var out []string
+	placed := false
+	for i, line := range lines {
+		if isLineInsideAutoConfig(lines, i, begin, end) {
+			if rawKey, ok := parseSetDirectiveKey(line); ok && canonicalGatewayFieldKey(rawKey) == canon {
+				if val != "" && !placed {
+					out = append(out, rendered)
+					placed = true
+				}
+				continue
+			}
+		}
+		if hasEndMarker && i == end {
+			if val != "" && !placed {
+				out = append(out, rendered)
+				placed = true
+			}
+			out = append(out, line)
+			continue
+		}
+		out = append(out, line)
+	}
+	if !hasEndMarker {
+		if val != "" && !placed {
+			out = append(out, rendered)
+		}
+		out = append(out, gatewayconf.AutoConfigEnd)
+	}
+	return strings.Join(out, "\n") + "\n"
+}
+
+func upsertAutoConfigField(content string, f *gwField, cand *config.GatewayConfig) string {
+	val := autoConfigValueForField(f, cand)
+	content = upsertAutoConfigKey(content, f.Key, val)
+	// Toggling tun=false clears legacy mode=tun when mode is managed inside AUTO-CONFIG.
+	if f.Key == "tun" && !cand.EffectiveTUNEnabled() {
+		lines := strings.Split(strings.TrimRight(content, "\n"), "\n")
+		begin, end := locateAutoConfigSpan(lines)
+		for i, line := range lines {
+			if !isLineInsideAutoConfig(lines, i, begin, end) {
+				continue
+			}
+			if rawKey, ok := parseSetDirectiveKey(line); ok && canonicalGatewayFieldKey(rawKey) == "mode" {
+				fields := strings.Fields(strings.TrimSpace(line))
+				if len(fields) >= 3 && strings.EqualFold(fields[2], "tun") {
+					content = upsertAutoConfigKey(content, "mode", "tproxy")
+				}
+				break
+			}
+		}
+	}
+	return content
+}
+
+// persistGatewayField validates then commits one field edit into staging
+// (config.json.staging + gateway.conf.staging) and returns the updated
+// gateway.conf content. Outside-AUTO-CONFIG keys are refused without writing;
+// unset/managed scalar keys are written into AUTO-CONFIG without touching or
+// moving any lines outside the block.
+func persistGatewayField(staging *config.UserConfig, f *gwField, v string) (string, error) {
 	cand, err := validateGatewayFieldCandidate(staging, f, v)
 	if err != nil {
-		return err
+		return "", err
 	}
+	existing := readStagingGatewayConf()
+	readOnlyKeys, _, _, _ := parseGatewayConfOwnership(existing)
+	if readOnlyKeys[canonicalGatewayFieldKey(f.Key)] {
+		return "", fmt.Errorf("%s is read-only (defined outside AUTO-CONFIG in gateway.conf)", f.Label)
+	}
+
 	staging.Gateway = cand
-	if err := staging.SaveEx(true); err != nil {
-		return err
+	if err := staging.SaveJSON(true); err != nil {
+		return "", err
 	}
-	return gatewayconf.AdoptAutoConfigFile(&staging.Gateway)
+
+	var updatedContent string
+	writeErr := gatewayconf.ModifyGatewayConf(func(content string) string {
+		if strings.TrimSpace(content) == "" {
+			content = gatewayconf.SyncAutoConfig("", &cand)
+			content = gatewayconf.UpsertZoneInterfaces(content, &cand)
+		} else {
+			switch f.Key {
+			case "wan", "lan_interfaces", "isolated_interfaces":
+				content = gatewayconf.UpsertZoneInterfaces(content, &cand)
+			default:
+				content = upsertAutoConfigField(content, f, &cand)
+			}
+		}
+		updatedContent = content
+		return content
+	})
+	if writeErr != nil {
+		return "", writeErr
+	}
+	return updatedContent, nil
 }
 
 // refreshGatewaySearch recomputes field candidates for the current query.
