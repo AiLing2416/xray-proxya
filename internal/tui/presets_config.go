@@ -551,7 +551,7 @@ func (m Model) togglePresetMLDSA65() (tea.Model, tea.Cmd) {
 			m.presetValidationError = err.Error()
 			return m, nil
 		}
-		_ = m.staging.SaveEx(true)
+		_ = m.saveStagingConfig()
 		m.presetValidationError = ""
 		m.presetProps = loadPresetProperties(m.staging, m.presetConfigIdx)
 		return m, m.setNotice("ML-DSA-65 → OFF")

@@ -17,12 +17,27 @@ type svcSetupStage int
 
 const (
 	svcSetupNone svcSetupStage = iota
+	svcSetupLoading
 	svcSetupMenu
 	svcSetupInstallConfirm
 	svcSetupUninstallConfirm
 	svcSetupRunning
 	svcSetupLingerPrompt
 )
+
+type svcInspectMode int
+
+const (
+	svcInspectOpen svcInspectMode = iota
+	svcInspectReinstall
+	svcInspectUninstall
+)
+
+type svcSetupPlanMsg struct {
+	seq  uint64
+	mode svcInspectMode
+	plan service.InstallPlan
+}
 
 type svcSetupMenuItem struct {
 	Key   string
@@ -35,6 +50,10 @@ type svcSetupOpMsg struct {
 	promptLinger bool
 	lingerUser   string
 	state        xray.ServiceState
+	managed      []ManagedServiceItem
+	hasManaged   bool
+	plan         service.InstallPlan
+	hasPlan      bool
 }
 
 func anyManagedServiceInstalled(services []ManagedServiceItem) bool {
@@ -46,15 +65,26 @@ func anyManagedServiceInstalled(services []ManagedServiceItem) bool {
 	return false
 }
 
-func (m *Model) openServiceSetup() {
+func inspectServiceSetupCmd(cfg *config.UserConfig, seq uint64, mode svcInspectMode) tea.Cmd {
+	return func() tea.Msg {
+		plan := inspectInstallPlanFn(cfg)
+		return svcSetupPlanMsg{
+			seq:  seq,
+			mode: mode,
+			plan: plan,
+		}
+	}
+}
+
+func (m *Model) openServiceSetup() tea.Cmd {
 	cfg := m.active
 	if cfg == nil {
 		cfg = m.staging
 	}
-	plan := inspectInstallPlanFn(cfg)
-	m.svcSetupPlan = plan
+	m.svcSetupSeq++
+	m.svcSetupStage = svcSetupLoading
 	m.svcSetupErr = ""
-	m.svcSetupOpLabel = ""
+	m.svcSetupOpLabel = "Inspecting managed service units..."
 	m.svcSetupMenuIdx = 0
 	m.svcSetupLingerIdx = 0
 	m.svcSetupLingerUser = ""
@@ -63,14 +93,34 @@ func (m *Model) openServiceSetup() {
 	m.transientMsg = ""
 	m.transientUntil = time.Time{}
 	m.overrideMsg = ""
+	return inspectServiceSetupCmd(cloneUserConfig(cfg), m.svcSetupSeq, svcInspectOpen)
+}
 
-	if plan.AnyInstalled {
-		m.svcSetupFromMenu = true
-		m.svcSetupStage = svcSetupMenu
-	} else {
-		m.svcSetupFromMenu = false
-		m.svcSetupStage = svcSetupInstallConfirm
+func (m Model) handleSvcSetupPlan(msg svcSetupPlanMsg) (tea.Model, tea.Cmd) {
+	if msg.seq != m.svcSetupSeq || m.svcSetupStage != svcSetupLoading {
+		return m, nil
 	}
+	m.svcSetupPlan = msg.plan
+	m.svcSetupErr = ""
+	m.svcSetupOpLabel = ""
+
+	switch msg.mode {
+	case svcInspectReinstall:
+		m.svcSetupFromMenu = true
+		m.svcSetupStage = svcSetupInstallConfirm
+	case svcInspectUninstall:
+		m.svcSetupFromMenu = true
+		m.svcSetupStage = svcSetupUninstallConfirm
+	default:
+		if msg.plan.AnyInstalled {
+			m.svcSetupFromMenu = true
+			m.svcSetupStage = svcSetupMenu
+		} else {
+			m.svcSetupFromMenu = false
+			m.svcSetupStage = svcSetupInstallConfirm
+		}
+	}
+	return m, nil
 }
 
 func (m Model) buildSvcSetupMenuItems() []svcSetupMenuItem {
@@ -99,10 +149,22 @@ func (m Model) buildSvcSetupMenuItems() []svcSetupMenuItem {
 }
 
 func runSvcSetupInstallCmd(cfg *config.UserConfig) tea.Cmd {
+	snap := cloneUserConfig(cfg)
 	return func() tea.Msg {
-		err := installServicesFn(cfg)
+		err := installServicesFn(snap)
+		state := getServiceStateFn()
+		managed := queryManagedServicesFn(snap)
+		plan := inspectInstallPlanFn(snap)
 		if err != nil {
-			return svcSetupOpMsg{op: "install", err: err, state: xray.GetServiceState()}
+			return svcSetupOpMsg{
+				op:         "install",
+				err:        err,
+				state:      state,
+				managed:    managed,
+				hasManaged: true,
+				plan:       plan,
+				hasPlan:    true,
+			}
 		}
 		needLinger, user := shouldPromptLingerFn()
 		return svcSetupOpMsg{
@@ -110,26 +172,49 @@ func runSvcSetupInstallCmd(cfg *config.UserConfig) tea.Cmd {
 			err:          nil,
 			promptLinger: needLinger,
 			lingerUser:   user,
-			state:        xray.GetServiceState(),
+			state:        state,
+			managed:      managed,
+			hasManaged:   true,
+			plan:         plan,
+			hasPlan:      true,
 		}
 	}
 }
 
-func runSvcSetupUninstallCmd() tea.Cmd {
+func runSvcSetupUninstallCmd(cfg *config.UserConfig) tea.Cmd {
+	snap := cloneUserConfig(cfg)
 	return func() tea.Msg {
 		err := uninstallServicesFn()
-		return svcSetupOpMsg{op: "uninstall", err: err, state: xray.GetServiceState()}
+		return svcSetupOpMsg{
+			op:         "uninstall",
+			err:        err,
+			state:      getServiceStateFn(),
+			managed:    queryManagedServicesFn(snap),
+			hasManaged: true,
+			plan:       inspectInstallPlanFn(snap),
+			hasPlan:    true,
+		}
 	}
 }
 
-func runSvcSetupLingerCmd(username string, enable bool) tea.Cmd {
+func runSvcSetupLingerCmd(cfg *config.UserConfig, username string, enable bool) tea.Cmd {
 	op := "linger-enable"
 	if !enable {
 		op = "linger-disable"
 	}
+	snap := cloneUserConfig(cfg)
 	return func() tea.Msg {
 		err := setLingerFn(username, enable)
-		return svcSetupOpMsg{op: op, err: err, lingerUser: username, state: xray.GetServiceState()}
+		return svcSetupOpMsg{
+			op:         op,
+			err:        err,
+			lingerUser: username,
+			state:      getServiceStateFn(),
+			managed:    queryManagedServicesFn(snap),
+			hasManaged: true,
+			plan:       inspectInstallPlanFn(snap),
+			hasPlan:    true,
+		}
 	}
 }
 
@@ -147,6 +232,16 @@ func (m Model) handleSvcSetupKey(s string) (tea.Model, tea.Cmd) {
 	}
 
 	switch m.svcSetupStage {
+	case svcSetupLoading:
+		if s == "esc" {
+			m.svcSetupSeq++
+			m.svcSetupStage = svcSetupNone
+			m.svcSetupErr = ""
+			m.svcSetupOpLabel = ""
+			return m, nil
+		}
+		return m, nil
+
 	case svcSetupMenu:
 		items := m.buildSvcSetupMenuItems()
 		switch s {
@@ -174,17 +269,18 @@ func (m Model) handleSvcSetupKey(s string) (tea.Model, tea.Cmd) {
 			if cfg == nil {
 				cfg = m.staging
 			}
-			m.svcSetupPlan = inspectInstallPlanFn(cfg)
 			m.svcSetupErr = ""
 			switch items[m.svcSetupMenuIdx].Key {
 			case "reinstall":
-				m.svcSetupFromMenu = true
-				m.svcSetupStage = svcSetupInstallConfirm
-				return m, nil
+				m.svcSetupSeq++
+				m.svcSetupStage = svcSetupLoading
+				m.svcSetupOpLabel = "Inspecting managed service units..."
+				return m, inspectServiceSetupCmd(cloneUserConfig(cfg), m.svcSetupSeq, svcInspectReinstall)
 			case "uninstall":
-				m.svcSetupFromMenu = true
-				m.svcSetupStage = svcSetupUninstallConfirm
-				return m, nil
+				m.svcSetupSeq++
+				m.svcSetupStage = svcSetupLoading
+				m.svcSetupOpLabel = "Inspecting managed service units..."
+				return m, inspectServiceSetupCmd(cloneUserConfig(cfg), m.svcSetupSeq, svcInspectUninstall)
 			case "linger-enable":
 				user := m.svcSetupPlan.LingerUser
 				if user == "" {
@@ -192,7 +288,7 @@ func (m Model) handleSvcSetupKey(s string) (tea.Model, tea.Cmd) {
 				}
 				m.svcSetupStage = svcSetupRunning
 				m.svcSetupOpLabel = fmt.Sprintf("Enabling user lingering for %s...", user)
-				return m, runSvcSetupLingerCmd(user, true)
+				return m, runSvcSetupLingerCmd(cfg, user, true)
 			case "linger-disable":
 				user := m.svcSetupPlan.LingerUser
 				if user == "" {
@@ -200,7 +296,7 @@ func (m Model) handleSvcSetupKey(s string) (tea.Model, tea.Cmd) {
 				}
 				m.svcSetupStage = svcSetupRunning
 				m.svcSetupOpLabel = fmt.Sprintf("Disabling user lingering for %s...", user)
-				return m, runSvcSetupLingerCmd(user, false)
+				return m, runSvcSetupLingerCmd(cfg, user, false)
 			}
 		}
 
@@ -242,10 +338,14 @@ func (m Model) handleSvcSetupKey(s string) (tea.Model, tea.Cmd) {
 			if len(m.svcSetupPlan.ActiveUnits) > 0 {
 				return m, nil
 			}
+			cfg := m.active
+			if cfg == nil {
+				cfg = m.staging
+			}
 			m.svcSetupStage = svcSetupRunning
 			m.svcSetupErr = ""
 			m.svcSetupOpLabel = fmt.Sprintf("Removing managed %s unit files...", m.svcSetupPlan.InitType)
-			return m, runSvcSetupUninstallCmd()
+			return m, runSvcSetupUninstallCmd(cfg)
 		}
 
 	case svcSetupRunning:
@@ -273,10 +373,14 @@ func (m Model) handleSvcSetupKey(s string) (tea.Model, tea.Cmd) {
 				if user == "" {
 					user = service.CurrentLingerUser()
 				}
+				cfg := m.active
+				if cfg == nil {
+					cfg = m.staging
+				}
 				m.svcSetupStage = svcSetupRunning
 				m.svcSetupErr = ""
 				m.svcSetupOpLabel = fmt.Sprintf("Enabling user lingering for %s...", user)
-				return m, runSvcSetupLingerCmd(user, true)
+				return m, runSvcSetupLingerCmd(cfg, user, true)
 			}
 			m.svcSetupStage = svcSetupNone
 			m.svcSetupErr = ""
@@ -289,12 +393,14 @@ func (m Model) handleSvcSetupKey(s string) (tea.Model, tea.Cmd) {
 
 func (m Model) handleSvcSetupOpResult(msg svcSetupOpMsg) (tea.Model, tea.Cmd) {
 	m.serviceState = msg.state
-	m.managedServices = QueryManagedServices(m.active)
-	cfg := m.active
-	if cfg == nil {
-		cfg = m.staging
+	if msg.hasManaged {
+		m.managedServices = msg.managed
+		m.serviceStatusLoading = false
+		m.serviceStatusLoaded = true
 	}
-	m.svcSetupPlan = inspectInstallPlanFn(cfg)
+	if msg.hasPlan {
+		m.svcSetupPlan = msg.plan
+	}
 
 	switch msg.op {
 	case "install":
@@ -357,6 +463,9 @@ func (m Model) handleSvcSetupOpResult(msg svcSetupOpMsg) (tea.Model, tea.Cmd) {
 func (m Model) svcSetupTitleAndState() (title string, isPrompt bool, isError bool) {
 	scope := m.svcSetupPlan.FormatScopeLabel()
 	switch m.svcSetupStage {
+	case svcSetupLoading:
+		return " Service Setup › Inspecting ", true, false
+
 	case svcSetupMenu:
 		if m.svcSetupErr != "" {
 			return " [" + m.svcSetupErr + "] Service Setup (" + scope + ") ", false, true
@@ -402,6 +511,13 @@ func (m Model) renderSvcSetupBody(lineWidth, maxBodyLines int) []string {
 	warnGlyph := lipgloss.NewStyle().Foreground(lipgloss.Color("3")).Render("▲")
 
 	switch m.svcSetupStage {
+	case svcSetupLoading:
+		label := m.svcSetupOpLabel
+		if label == "" {
+			label = "Inspecting managed service units..."
+		}
+		return wrapVisual("  "+label, lineWidth)
+
 	case svcSetupMenu:
 		items := m.buildSvcSetupMenuItems()
 		labels := make([]string, len(items))
@@ -466,6 +582,9 @@ func (m Model) renderSvcSetupBody(lineWidth, maxBodyLines int) []string {
 
 func (m Model) renderSvcSetupFooterBadges() []string {
 	switch m.svcSetupStage {
+	case svcSetupLoading:
+		return []string{"[Esc] Cancel"}
+
 	case svcSetupMenu:
 		return []string{"[↑/↓] Select", "[Enter] Open", "[Esc] Back"}
 	case svcSetupInstallConfirm:

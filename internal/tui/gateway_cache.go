@@ -433,6 +433,7 @@ func (m *Model) applyGatewayConfSnapshot(content string) {
 	m.gwSnapshot.applyConfContent(content)
 	m.gwConfSeq++
 	m.gwConfInFlight = false
+	m.hasStaging = true
 }
 
 func cloneStringMap(in map[string]string) map[string]string {
@@ -446,13 +447,68 @@ func cloneStringMap(in map[string]string) map[string]string {
 	return out
 }
 
-// cloneUserConfigForVerify snapshots the fields inspected by gateway.Verify so
-// background goroutines never race with UI mutations to m.staging / m.active.
-func cloneUserConfigForVerify(cfg *config.UserConfig) *config.UserConfig {
+func cloneInterfaceValue(v interface{}) interface{} {
+	switch tv := v.(type) {
+	case map[string]interface{}:
+		return cloneInterfaceMap(tv)
+	case []interface{}:
+		out := make([]interface{}, len(tv))
+		for i, item := range tv {
+			out[i] = cloneInterfaceValue(item)
+		}
+		return out
+	case []string:
+		return append([]string(nil), tv...)
+	default:
+		return v
+	}
+}
+
+func cloneInterfaceMap(in map[string]interface{}) map[string]interface{} {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]interface{}, len(in))
+	for k, v := range in {
+		out[k] = cloneInterfaceValue(v)
+	}
+	return out
+}
+
+// cloneUserConfig deep-copies UserConfig so staging edits never mutate active
+// and background goroutines never race with UI mutations.
+func cloneUserConfig(cfg *config.UserConfig) *config.UserConfig {
 	if cfg == nil {
 		return nil
 	}
 	cp := *cfg
+	if cfg.Presets != nil {
+		cp.Presets = append([]config.ModeInfo(nil), cfg.Presets...)
+	}
+	if cfg.CustomOutbounds != nil {
+		cp.CustomOutbounds = make([]config.CustomOutbound, len(cfg.CustomOutbounds))
+		for i, co := range cfg.CustomOutbounds {
+			coCopy := co
+			coCopy.DNSServers = append([]string(nil), co.DNSServers...)
+			if co.Path != nil {
+				p := *co.Path
+				coCopy.Path = &p
+			}
+			coCopy.Config = cloneInterfaceMap(co.Config)
+			cp.CustomOutbounds[i] = coCopy
+		}
+	}
+	cp.RelaySubs = cloneStringMap(cfg.RelaySubs)
+	if cfg.Guests != nil {
+		cp.Guests = make([]config.GuestConfig, len(cfg.Guests))
+		for i, g := range cfg.Guests {
+			gCopy := g
+			gCopy.NotifyTrigger = append([]string(nil), g.NotifyTrigger...)
+			gCopy.AlertedTriggers = append([]string(nil), g.AlertedTriggers...)
+			gCopy.OutboundConf = cloneInterfaceMap(g.OutboundConf)
+			cp.Guests[i] = gCopy
+		}
+	}
 	gw := cfg.Gateway
 	gw.LANInterfaces = append([]string(nil), cfg.Gateway.LANInterfaces...)
 	gw.BypassDNS = append([]string(nil), cfg.Gateway.BypassDNS...)
@@ -475,6 +531,35 @@ func cloneUserConfigForVerify(cfg *config.UserConfig) *config.UserConfig {
 		}
 	}
 	cp.Gateway = gw
-	cp.CustomOutbounds = append([]config.CustomOutbound(nil), cfg.CustomOutbounds...)
+	if len(cfg.SubscriptionInstances) > 0 {
+		cp.SubscriptionInstances = make(map[string]config.AdminSubConfig, len(cfg.SubscriptionInstances))
+		for k, v := range cfg.SubscriptionInstances {
+			cp.SubscriptionInstances[k] = v
+		}
+	}
+	if len(cfg.IPv6Rotations) > 0 {
+		cp.IPv6Rotations = make(map[string]config.IPv6Config, len(cfg.IPv6Rotations))
+		for k, v := range cfg.IPv6Rotations {
+			cp.IPv6Rotations[k] = v
+		}
+	}
+	if cfg.Subscriptions != nil {
+		cp.Subscriptions = append([]config.Subscription(nil), cfg.Subscriptions...)
+	}
+	if len(cfg.Endpoints) > 0 {
+		cp.Endpoints = make(map[string]config.EndpointConfig, len(cfg.Endpoints))
+		for k, v := range cfg.Endpoints {
+			cp.Endpoints[k] = v
+		}
+	}
+	if cfg.Certs != nil {
+		cp.Certs = append([]config.ManagedCert(nil), cfg.Certs...)
+	}
 	return &cp
+}
+
+// cloneUserConfigForVerify snapshots the fields inspected by gateway.Verify so
+// background goroutines never race with UI mutations to m.staging / m.active.
+func cloneUserConfigForVerify(cfg *config.UserConfig) *config.UserConfig {
+	return cloneUserConfig(cfg)
 }

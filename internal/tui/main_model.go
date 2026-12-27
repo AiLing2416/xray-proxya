@@ -108,17 +108,40 @@ type statsMsg struct {
 	service  xray.ServiceState
 }
 
+// Overridable hooks for deterministic unit tests and async helpers.
+var (
+	getServiceStateFn      = xray.GetServiceState
+	queryManagedServicesFn = QueryManagedServices
+	loadActiveConfigFn     = config.LoadConfig
+	loadConfigExFn         = config.LoadConfigEx
+	stagingExistsFn        = config.StagingExists
+)
+
+type serviceStatusLoadedMsg struct {
+	seq     uint64
+	state   xray.ServiceState
+	managed []ManagedServiceItem
+}
+
 type applyResultMsg struct {
-	lines     []string
-	conflicts []string
-	err       error
+	lines        []string
+	conflicts    []string
+	err          error
+	loaded       bool
+	active       *config.UserConfig
+	staging      *config.UserConfig
+	hasStaging   bool
+	serviceState xray.ServiceState
+	managed      []ManagedServiceItem
 }
 
 type serviceActionMsg struct {
-	action string
-	output string
-	err    error
-	state  xray.ServiceState
+	action     string
+	output     string
+	err        error
+	state      xray.ServiceState
+	managed    []ManagedServiceItem
+	hasManaged bool
 }
 
 type serviceFollowTickMsg struct{}
@@ -180,9 +203,13 @@ type Model struct {
 	cachedIP        string
 	localIP         string
 	useLocalIP      bool
-	serviceState    xray.ServiceState
-	managedServices []ManagedServiceItem
-	serviceFollow   bool
+	serviceState         xray.ServiceState
+	managedServices      []ManagedServiceItem
+	serviceStatusLoading bool
+	serviceStatusLoaded  bool
+	serviceStatusSeq     uint64
+	hasStaging           bool
+	serviceFollow        bool
 	serviceLogs     string
 	relayAlias      string
 
@@ -293,9 +320,12 @@ type Model struct {
 	setupLogs        []string
 	setupErr         string
 	setupScroll      int
+	setupCancel      context.CancelFunc
+	setupRunSeq      uint64
 
 	// Service tab in-bar install / setup / uninstall / linger flow
 	svcSetupStage      svcSetupStage
+	svcSetupSeq        uint64
 	svcSetupPlan       service.InstallPlan
 	svcSetupMenuIdx    int
 	svcSetupLingerIdx  int
@@ -317,9 +347,31 @@ func (m *Model) setOverride(msg string) {
 	m.overrideMsg = msg
 }
 
+func (m *Model) saveStagingConfig() error {
+	if m.staging == nil {
+		return nil
+	}
+	err := m.staging.SaveEx(true)
+	if err == nil {
+		m.hasStaging = true
+	}
+	return err
+}
+
+func refreshServiceStatusCmd(active *config.UserConfig, seq uint64) tea.Cmd {
+	snap := cloneUserConfig(active)
+	return func() tea.Msg {
+		return serviceStatusLoadedMsg{
+			seq:     seq,
+			state:   getServiceStateFn(),
+			managed: queryManagedServicesFn(snap),
+		}
+	}
+}
+
 func tickStats(apiPort int) tea.Cmd {
 	return tea.Tick(2*time.Second, func(t time.Time) tea.Msg {
-		service := xray.GetServiceState()
+		service := getServiceStateFn()
 		active, pid := service.Active, service.PID
 		allStats, _ := xray.GetXrayStats(apiPort)
 		summary := trafficstats.Summarize(allStats)
@@ -519,10 +571,14 @@ func updateRelaySubsCmd() tea.Cmd {
 }
 
 func InitialModel() Model {
-	active, _ := config.LoadConfig()
-	staging, _ := config.LoadConfigEx(true)
+	hasStaging := stagingExistsFn()
+	active, _ := loadActiveConfigFn()
+	var staging *config.UserConfig
+	if hasStaging {
+		staging, _ = loadConfigExFn(true)
+	}
 	if staging == nil {
-		staging = active
+		staging = cloneUserConfig(active)
 	}
 
 	ti := textinput.New()
@@ -532,6 +588,7 @@ func InitialModel() Model {
 	m := Model{
 		active:        active,
 		staging:       staging,
+		hasStaging:    hasStaging,
 		currentTab:    tabStatus,
 		cursor:        0,
 		relayResults:  make(map[string]relayTestMsg),
@@ -552,8 +609,8 @@ func InitialModel() Model {
 		return m
 	}
 
-	m.serviceState = xray.GetServiceState()
-	m.managedServices = QueryManagedServices(active)
+	m.serviceStatusLoading = true
+	m.serviceStatusSeq = 1
 	return m
 }
 
@@ -573,6 +630,7 @@ func (m Model) Init() tea.Cmd {
 		apiPort = m.staging.APIInbound
 	}
 	cmds := []tea.Cmd{
+		refreshServiceStatusCmd(m.active, m.serviceStatusSeq),
 		tickStats(apiPort),
 		fetchPublicIP(),
 	}
@@ -668,7 +726,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if m.staging != nil {
-			_ = m.staging.SaveEx(true)
+			_ = m.saveStagingConfig()
 		}
 		m.presetPropEdit = false
 		m.presetSkinPending = ""
@@ -720,8 +778,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.setOverride(fmt.Sprintf("Subscription Update Error:\n%v", msg.err))
 			return m, m.setNotice("sub update failed")
 		}
-		if st, err := config.LoadConfigEx(true); err == nil && st != nil {
+		if st, err := loadConfigExFn(true); err == nil && st != nil {
 			m.staging = st
+			m.hasStaging = stagingExistsFn()
 		}
 		if m.staging != nil && m.cursor >= len(m.staging.CustomOutbounds) {
 			m.cursor = max(0, len(m.staging.CustomOutbounds)-1)
@@ -745,14 +804,31 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case serviceStatusLoadedMsg:
+		if msg.seq != m.serviceStatusSeq {
+			return m, nil
+		}
+		m.serviceState = msg.state
+		m.managedServices = msg.managed
+		m.serviceStatusLoading = false
+		m.serviceStatusLoaded = true
+		return m, nil
+
+	case svcSetupPlanMsg:
+		return m.handleSvcSetupPlan(msg)
+
 	case setupStreamEventMsg:
+		if msg.seq != m.setupRunSeq || m.setupStage != setupStageRunning {
+			return m, nil
+		}
 		if !msg.done {
 			m.applySetupProgress(msg.event)
 			if msg.ch != nil {
-				return m, waitForSetupStream(msg.ch)
+				return m, waitForSetupStream(msg.ctx, msg.seq, msg.ch)
 			}
 			return m, nil
 		}
+		m.cancelSetupInit()
 		if msg.err != nil {
 			m.setupStage = setupStageFailed
 			m.setupErr = msg.err.Error()
@@ -763,9 +839,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if cfg == nil && msg.res != nil {
 			cfg = msg.res.Config
 			m.active = cfg
-			m.staging = cfg
+			m.staging = cloneUserConfig(cfg)
 		}
-		m.setupInstallPlan = inspectInstallPlanFn(cfg)
+		if msg.hasInstallPlan {
+			m.setupInstallPlan = msg.installPlan
+		} else {
+			m.setupInstallPlan = inspectInstallPlanFn(cfg)
+		}
 		m.setupStage = setupStagePostInstall
 		m.setupActionIdx = 0
 		m.setupErr = ""
@@ -773,7 +853,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case setupInstallResultMsg:
 		m.reloadAfterSetup()
-		m.setupInstallPlan = inspectInstallPlanFn(m.active)
+		if msg.hasPlan {
+			m.setupInstallPlan = msg.plan
+		} else {
+			m.setupInstallPlan = inspectInstallPlanFn(m.active)
+		}
 		if msg.err != nil {
 			m.setupStage = setupStagePostInstall
 			m.setupErr = msg.err.Error()
@@ -805,20 +889,27 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case serviceActionMsg:
 		m.serviceState = msg.state
-		m.managedServices = QueryManagedServices(m.active)
-		var cmd tea.Cmd
+		var cmds []tea.Cmd
+		if msg.hasManaged {
+			m.managedServices = msg.managed
+			m.serviceStatusLoading = false
+			m.serviceStatusLoaded = true
+		} else {
+			m.serviceStatusSeq++
+			cmds = append(cmds, refreshServiceStatusCmd(m.active, m.serviceStatusSeq))
+		}
 		if msg.err != nil {
 			errMsg := fmt.Sprintf("Service Error (exit != 0):\n%v", msg.err)
 			if msg.output != "" {
 				errMsg += "\n" + msg.output
 			}
 			m.setOverride(errMsg)
-			cmd = m.setNotice(fmt.Sprintf("%s failed", msg.action))
+			cmds = append(cmds, m.setNotice(fmt.Sprintf("%s failed", msg.action)))
 		} else {
 			m.overrideMsg = ""
-			cmd = m.setNotice(fmt.Sprintf("%s completed", msg.action))
+			cmds = append(cmds, m.setNotice(fmt.Sprintf("%s completed", msg.action)))
 		}
-		return m, cmd
+		return m, tea.Batch(cmds...)
 
 	case applyResultMsg:
 		if len(msg.conflicts) > 0 {
@@ -842,15 +933,21 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			m.overrideMsg = ""
 			cmd = m.setNotice(summarizeActionResult(msg.lines, msg.err))
-			m.active, _ = config.LoadConfig()
-			m.staging, _ = config.LoadConfigEx(true)
-			if m.staging == nil {
-				m.staging = m.active
-			}
-			m.serviceState = xray.GetServiceState()
-			m.managedServices = QueryManagedServices(m.active)
 			flashCmd := m.getFlash().Trigger("apply", FlashSuccess, 1*time.Second)
 			cmds := []tea.Cmd{cmd, flashCmd}
+			if msg.loaded {
+				m.active = msg.active
+				m.staging = msg.staging
+				m.hasStaging = msg.hasStaging
+				m.serviceState = msg.serviceState
+				m.managedServices = msg.managed
+				m.serviceStatusLoading = false
+				m.serviceStatusLoaded = true
+			} else {
+				m.hasStaging = stagingExistsFn()
+				m.serviceStatusSeq++
+				cmds = append(cmds, refreshServiceStatusCmd(m.active, m.serviceStatusSeq))
+			}
 			if gwCmd := m.triggerGatewayRefresh(true, true); gwCmd != nil {
 				cmds = append(cmds, gwCmd)
 			}
@@ -1076,7 +1173,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 							m.serviceValidationError = err.Error()
 							return m, nil
 						}
-						_ = m.staging.SaveEx(true)
+						_ = m.saveStagingConfig()
 						m.servicePropEdit = false
 						m.serviceValidationError = ""
 						m.textInput.Blur()
@@ -1125,7 +1222,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 								m.serviceValidationError = err.Error()
 								return m, nil
 							}
-							_ = m.staging.SaveEx(true)
+							_ = m.saveStagingConfig()
 							m.servicePropEdit = false
 							m.serviceValidationError = ""
 							m.serviceProps = loadServiceProperties(m.staging, m.serviceConfigItem)
@@ -1181,7 +1278,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					if prop.Type == PropBool {
 						newBool := !prop.BoolVal
 						_ = validateAndApplyServiceProp(m.staging, m.serviceConfigItem, prop, boolToString(newBool))
-						_ = m.staging.SaveEx(true)
+						_ = m.saveStagingConfig()
 						m.serviceProps = loadServiceProperties(m.staging, m.serviceConfigItem)
 						return m, nil
 					}
@@ -1193,7 +1290,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					if prop.Type == PropBool {
 						newBool := !prop.BoolVal
 						_ = validateAndApplyServiceProp(m.staging, m.serviceConfigItem, prop, boolToString(newBool))
-						_ = m.staging.SaveEx(true)
+						_ = m.saveStagingConfig()
 						m.serviceProps = loadServiceProperties(m.staging, m.serviceConfigItem)
 						return m, nil
 					}
@@ -1288,7 +1385,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 								return m, nil
 							}
 							if m.staging != nil {
-								_ = m.staging.SaveEx(true)
+								_ = m.saveStagingConfig()
 							}
 							m.presetPropEdit = false
 							m.presetSkinPending = ""
@@ -1326,7 +1423,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 							return m, nil
 						}
 						if m.staging != nil {
-							_ = m.staging.SaveEx(true)
+							_ = m.saveStagingConfig()
 						}
 						appliedDomain := m.staging.Presets[m.presetConfigIdx].SkinDomain
 						m.presetPropEdit = false
@@ -1360,7 +1457,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 							return m, nil
 						}
 						if m.staging != nil {
-							_ = m.staging.SaveEx(true)
+							_ = m.saveStagingConfig()
 						}
 						m.presetPropEdit = false
 						m.presetValidationError = ""
@@ -1375,7 +1472,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 							return m, nil
 						}
 						if m.staging != nil {
-							_ = m.staging.SaveEx(true)
+							_ = m.saveStagingConfig()
 						}
 						m.presetPropEdit = false
 						m.presetValidationError = ""
@@ -1563,7 +1660,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						return m, nil
 					}
 					if m.staging != nil {
-						_ = m.staging.SaveEx(true)
+						_ = m.saveStagingConfig()
 					}
 					m.relayPropEdit = false
 					m.relayValidationError = ""
@@ -1753,11 +1850,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			}
 			_ = applyops.ClearPending()
-			m.active, _ = config.LoadConfig()
-			m.staging, _ = config.LoadConfigEx(true)
-			if m.staging == nil {
-				m.staging = m.active
+			m.active, _ = loadActiveConfigFn()
+			hasStaging := stagingExistsFn()
+			var staging *config.UserConfig
+			if hasStaging {
+				staging, _ = loadConfigExFn(true)
 			}
+			if staging == nil {
+				staging = cloneUserConfig(m.active)
+			}
+			m.staging = staging
+			m.hasStaging = hasStaging
 			m.relayResults = make(map[string]relayTestMsg)
 			m.overrideMsg = ""
 			m.clampCurrentTabCursor()
@@ -1823,6 +1926,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 
 			case "s", "S":
+				if m.serviceStatusLoading {
+					return m, m.setNotice("loading service status...")
+				}
 				if !m.serviceState.Active && !m.serviceState.UnitInstalled {
 					return m, m.setNotice("core service not installed; switch to SERVICE tab to install")
 				}
@@ -1831,14 +1937,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					action = "stop"
 				}
 				noticeCmd := m.setNotice(fmt.Sprintf("%sing main service...", action))
-				return m, tea.Batch(runMainServiceAction(action), noticeCmd)
+				return m, tea.Batch(runMainServiceAction(action, m.active), noticeCmd)
 
 			case "r", "R":
+				if m.serviceStatusLoading {
+					return m, m.setNotice("loading service status...")
+				}
 				if !m.serviceState.Active && !m.serviceState.UnitInstalled {
 					return m, m.setNotice("core service not installed; switch to SERVICE tab to install")
 				}
 				noticeCmd := m.setNotice("restarting main service...")
-				return m, tea.Batch(runMainServiceAction("restart"), noticeCmd)
+				return m, tea.Batch(runMainServiceAction("restart", m.active), noticeCmd)
 
 			case "l", "L":
 				m.infoShowLogs = true
@@ -1910,8 +2019,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 
 			case "i", "I":
-				m.openServiceSetup()
-				return m, nil
+				return m, m.openServiceSetup()
 
 			case " ", "s", "S":
 				if m.cursor >= 0 && m.cursor < len(m.managedServices) {
@@ -1930,7 +2038,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						action = "stop"
 					}
 					noticeCmd := m.setNotice(fmt.Sprintf("%sing %s...", action, item.DisplayName))
-					return m, tea.Batch(runUnitServiceAction(action, item.UnitName), noticeCmd)
+					return m, tea.Batch(runUnitServiceAction(action, item.UnitName, m.active), noticeCmd)
 				}
 
 			case "e", "E":
@@ -1943,7 +2051,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						return m, m.setNotice("service units not installed: press [I] to install")
 					}
 					noticeCmd := m.setNotice(fmt.Sprintf("enabling %s...", item.DisplayName))
-					return m, tea.Batch(runUnitServiceAction("enable", item.UnitName), noticeCmd)
+					return m, tea.Batch(runUnitServiceAction("enable", item.UnitName, m.active), noticeCmd)
 				}
 
 			case "d", "D":
@@ -1956,7 +2064,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						return m, m.setNotice("service units not installed: press [I] to install")
 					}
 					noticeCmd := m.setNotice(fmt.Sprintf("disabling %s...", item.DisplayName))
-					return m, tea.Batch(runUnitServiceAction("disable", item.UnitName), noticeCmd)
+					return m, tea.Batch(runUnitServiceAction("disable", item.UnitName, m.active), noticeCmd)
 				}
 
 			case "r", "R":
@@ -1972,7 +2080,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						return m, m.setNotice("pending changes: press [A] to apply first")
 					}
 					noticeCmd := m.setNotice(fmt.Sprintf("restarting %s...", item.DisplayName))
-					return m, tea.Batch(runUnitServiceAction("restart", item.UnitName), noticeCmd)
+					return m, tea.Batch(runUnitServiceAction("restart", item.UnitName, m.active), noticeCmd)
 				}
 
 			case "l", "L":
@@ -2058,7 +2166,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case " ":
 				if m.staging != nil && m.cursor < len(m.staging.Presets) {
 					m.staging.Presets[m.cursor].Enabled = !m.staging.Presets[m.cursor].Enabled
-					m.staging.SaveEx(true)
+					m.saveStagingConfig()
 					m.overrideMsg = ""
 					return m, m.setNotice(fmt.Sprintf("preset %s toggled", m.staging.Presets[m.cursor].Mode))
 				}
@@ -2067,7 +2175,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "r", "R":
 				if m.staging != nil && m.cursor < len(m.staging.Presets) {
 					m.staging.Presets[m.cursor].RegenFlag = !m.staging.Presets[m.cursor].RegenFlag
-					m.staging.SaveEx(true)
+					m.saveStagingConfig()
 					m.overrideMsg = ""
 					return m, m.setNotice(fmt.Sprintf("regen flag toggled for %s", m.staging.Presets[m.cursor].Mode))
 				}
@@ -2171,7 +2279,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if m.staging != nil && m.cursor < len(m.staging.CustomOutbounds) {
 					co := &m.staging.CustomOutbounds[m.cursor]
 					co.AllowPrivateTargets = !co.AllowPrivateTargets
-					m.staging.SaveEx(true)
+					m.saveStagingConfig()
 					m.overrideMsg = ""
 					status := "BLOCKED"
 					if co.AllowPrivateTargets {
@@ -2191,7 +2299,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					deleted := m.staging.CustomOutbounds[m.cursor].Alias
 					idx := m.cursor
 					m.staging.CustomOutbounds = append(m.staging.CustomOutbounds[:idx], m.staging.CustomOutbounds[idx+1:]...)
-					m.staging.SaveEx(true)
+					m.saveStagingConfig()
 					if m.cursor >= len(m.staging.CustomOutbounds) {
 						m.cursor = len(m.staging.CustomOutbounds) - 1
 					}
@@ -2257,7 +2365,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						g.DisabledReason = ""
 						actionName = "resumed"
 					}
-					m.staging.SaveEx(true)
+					m.saveStagingConfig()
 					m.overrideMsg = ""
 					return m, m.setNotice(fmt.Sprintf("guest %s %s", g.Alias, actionName))
 				}
@@ -2272,7 +2380,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					deleted := m.staging.Guests[m.cursor].Alias
 					idx := m.cursor
 					m.staging.Guests = append(m.staging.Guests[:idx], m.staging.Guests[idx+1:]...)
-					m.staging.SaveEx(true)
+					m.saveStagingConfig()
 					if m.cursor >= len(m.staging.Guests) {
 						m.cursor = len(m.staging.Guests) - 1
 					}
@@ -2749,7 +2857,7 @@ func (m Model) submitInput() (tea.Model, tea.Cmd) {
 				Config:  outboundConfig,
 			}
 			m.staging.CustomOutbounds = append(m.staging.CustomOutbounds, co)
-			m.staging.SaveEx(true)
+			m.saveStagingConfig()
 			m.inputMode = inputNone
 			m.overrideMsg = ""
 			return m, m.setNotice(fmt.Sprintf("added relay %s", alias))
@@ -2783,7 +2891,7 @@ func (m Model) submitInput() (tea.Model, tea.Cmd) {
 				UsedBytes:  0,
 			}
 			m.staging.Guests = append(m.staging.Guests, g)
-			m.staging.SaveEx(true)
+			m.saveStagingConfig()
 			m.inputMode = inputNone
 			m.overrideMsg = ""
 			return m, m.setNotice(fmt.Sprintf("added guest %s", cleanVal))
@@ -2813,7 +2921,7 @@ func (m Model) submitInput() (tea.Model, tea.Cmd) {
 					m.staging.Guests[m.cursor].DisabledReason = config.GuestDisabledNone
 				}
 			}
-			m.staging.SaveEx(true)
+			m.saveStagingConfig()
 			m.inputMode = inputNone
 			m.overrideMsg = ""
 			return m, m.setNotice(fmt.Sprintf("quota => %s", config.FormatByteSize(byteVal)))
@@ -2824,7 +2932,7 @@ func (m Model) submitInput() (tea.Model, tea.Cmd) {
 		if m.cursor < len(m.staging.Guests) {
 			if val == "0" {
 				m.staging.Guests[m.cursor].UsedBytes = 0
-				m.staging.SaveEx(true)
+				m.saveStagingConfig()
 				m.inputMode = inputNone
 				m.overrideMsg = ""
 				return m, m.setNotice(fmt.Sprintf("guest %s traffic cleared (Used: 0 GB)", m.staging.Guests[m.cursor].Alias))
@@ -2836,7 +2944,7 @@ func (m Model) submitInput() (tea.Model, tea.Cmd) {
 				return m, m.setNotice("invalid reset day")
 			}
 			m.staging.Guests[m.cursor].ResetDay = day
-			m.staging.SaveEx(true)
+			m.saveStagingConfig()
 			m.inputMode = inputNone
 			m.overrideMsg = ""
 			return m, m.setNotice(fmt.Sprintf("guest %s reset day set to %d", m.staging.Guests[m.cursor].Alias, day))
@@ -2848,7 +2956,7 @@ func (m Model) submitInput() (tea.Model, tea.Cmd) {
 			if val == "" || strings.EqualFold(val, "direct") {
 				m.staging.Guests[m.cursor].OutboundLink = ""
 				m.staging.Guests[m.cursor].OutboundConf = nil
-				m.staging.SaveEx(true)
+				m.saveStagingConfig()
 				m.inputMode = inputNone
 				m.overrideMsg = ""
 				return m, m.setNotice(fmt.Sprintf("guest %s relay set to Direct", m.staging.Guests[m.cursor].Alias))
@@ -2865,7 +2973,7 @@ func (m Model) submitInput() (tea.Model, tea.Cmd) {
 			if matchedRelay != nil {
 				m.staging.Guests[m.cursor].OutboundLink = matchedRelay.Alias
 				m.staging.Guests[m.cursor].OutboundConf = matchedRelay.Config
-				m.staging.SaveEx(true)
+				m.saveStagingConfig()
 				m.inputMode = inputNone
 				m.overrideMsg = ""
 				return m, m.setNotice(fmt.Sprintf("guest %s relay bound to %s", m.staging.Guests[m.cursor].Alias, matchedRelay.Alias))
@@ -2878,7 +2986,7 @@ func (m Model) submitInput() (tea.Model, tea.Cmd) {
 			}
 			m.staging.Guests[m.cursor].OutboundLink = val
 			m.staging.Guests[m.cursor].OutboundConf = outboundConfig
-			m.staging.SaveEx(true)
+			m.saveStagingConfig()
 			m.inputMode = inputNone
 			m.overrideMsg = ""
 			return m, m.setNotice(fmt.Sprintf("guest %s relay updated via link", m.staging.Guests[m.cursor].Alias))
@@ -2892,7 +3000,7 @@ func (m Model) submitInput() (tea.Model, tea.Cmd) {
 				val = "default"
 			}
 			m.staging.Guests[m.cursor].Endpoint = val
-			m.staging.SaveEx(true)
+			m.saveStagingConfig()
 			m.inputMode = inputNone
 			m.overrideMsg = ""
 			return m, m.setNotice(fmt.Sprintf("guest %s endpoint => %s", m.staging.Guests[m.cursor].Alias, val))
@@ -2915,7 +3023,7 @@ func (m Model) submitInput() (tea.Model, tea.Cmd) {
 				m.applyGatewayConfSnapshot(updatedConf)
 			} else {
 				m.staging.Gateway.BypassCountries = codes
-				m.staging.SaveEx(true)
+				m.saveStagingConfig()
 			}
 		}
 		m.inputMode = inputNone
@@ -2970,7 +3078,7 @@ func (m Model) confirmInfoSelect() (tea.Model, tea.Cmd) {
 		if target == "gw-iface" && m.staging != nil {
 			m.staging.Gateway.LANInterface = strings.Join(names, ",")
 			m.staging.Gateway.LANInterfaces = append([]string(nil), names...)
-			m.staging.SaveEx(true)
+			m.saveStagingConfig()
 			return m, m.triggerGatewayRefresh(true, true)
 		}
 		return m, nil
@@ -2995,7 +3103,7 @@ func (m Model) confirmInfoSelect() (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			m.staging.Guests[m.cursor].Endpoint = choice
-			m.staging.SaveEx(true)
+			m.saveStagingConfig()
 			return m, m.setNotice(fmt.Sprintf("guest %s endpoint => %s", m.staging.Guests[m.cursor].Alias, choice))
 		}
 
@@ -3009,7 +3117,7 @@ func (m Model) confirmInfoSelect() (tea.Model, tea.Cmd) {
 			if choice == "Direct" {
 				m.staging.Guests[m.cursor].OutboundLink = ""
 				m.staging.Guests[m.cursor].OutboundConf = nil
-				m.staging.SaveEx(true)
+				m.saveStagingConfig()
 				return m, m.setNotice(fmt.Sprintf("guest %s relay set to Direct", m.staging.Guests[m.cursor].Alias))
 			}
 			m.staging.Guests[m.cursor].OutboundLink = choice
@@ -3020,13 +3128,13 @@ func (m Model) confirmInfoSelect() (tea.Model, tea.Cmd) {
 					break
 				}
 			}
-			m.staging.SaveEx(true)
+			m.saveStagingConfig()
 			return m, m.setNotice(fmt.Sprintf("guest %s relay bound to %s", m.staging.Guests[m.cursor].Alias, choice))
 		}
 	case "gw-state":
 		if m.staging != nil {
 			m.staging.Gateway.State = choice
-			m.staging.SaveEx(true)
+			m.saveStagingConfig()
 			m.infoSelectMode = false
 			m.overrideMsg = ""
 			return m, m.triggerGatewayRefresh(true, true)
@@ -3034,7 +3142,7 @@ func (m Model) confirmInfoSelect() (tea.Model, tea.Cmd) {
 	case "gw-dns-mode":
 		if m.staging != nil {
 			m.staging.Gateway.DNSMode = choice
-			m.staging.SaveEx(true)
+			m.saveStagingConfig()
 			m.infoSelectMode = false
 			m.overrideMsg = ""
 			return m, m.triggerGatewayRefresh(true, true)
@@ -3046,7 +3154,7 @@ func (m Model) confirmInfoSelect() (tea.Model, tea.Cmd) {
 				choice = ""
 			}
 			m.staging.Gateway.WANInterface = choice
-			m.staging.SaveEx(true)
+			m.saveStagingConfig()
 			m.infoSelectMode = false
 			m.overrideMsg = ""
 			return m, m.triggerGatewayRefresh(true, true)
@@ -3057,7 +3165,7 @@ func (m Model) confirmInfoSelect() (tea.Model, tea.Cmd) {
 				choice = ""
 			}
 			m.staging.Gateway.RelayAlias = choice
-			m.staging.SaveEx(true)
+			m.saveStagingConfig()
 			m.infoSelectMode = false
 			m.overrideMsg = ""
 			return m, m.triggerGatewayRefresh(true, true)
@@ -3282,7 +3390,7 @@ func (m *Model) clampCurrentTabCursor() {
 func (m Model) statusMaxScroll() int {
 	cWidth := m.contentWidth()
 	mainHeight := m.mainPaneHeight()
-	full := RenderStatusWindow(m.active, m.serviceState, m.lastStats, cWidth, 0, 0)
+	full := renderStatusWindowWithState(m.active, m.serviceState, m.lastStats, cWidth, 0, 0, m.serviceStatusLoading, m.hasStaging)
 	totalLines := len(strings.Split(strings.TrimSuffix(full, "\n"), "\n"))
 	visible := mainHeight
 	if totalLines > mainHeight && mainHeight >= 2 {
@@ -3356,9 +3464,9 @@ func (m Model) View() string {
 	var content string
 	switch m.currentTab {
 	case tabStatus:
-		content = RenderStatusWindow(m.active, m.serviceState, m.lastStats, cWidth, mainHeight, m.statusScroll)
+		content = renderStatusWindowWithState(m.active, m.serviceState, m.lastStats, cWidth, mainHeight, m.statusScroll, m.serviceStatusLoading, m.hasStaging)
 	case tabService:
-		content = RenderServiceListWindow(m.active, m.staging, m.managedServices, m.cursor, cWidth, mainHeight, m.listScroll)
+		content = renderServiceListWindowWithState(m.active, m.staging, m.managedServices, m.cursor, cWidth, mainHeight, m.listScroll, m.serviceStatusLoading)
 	case tabPresets:
 		content = RenderPresetsWindow(m.active, m.staging, m.cursor, cWidth, mainHeight, m.listScroll)
 	case tabRelays:
@@ -3411,7 +3519,7 @@ func (m Model) resolveTargetNodes(cfg *config.UserConfig, epSpec string) []xray.
 func (m Model) getSelectedCopyContent() string {
 	switch m.currentTab {
 	case tabStatus:
-		return BuildStatusReport(m.active, m.serviceState, m.lastStats)
+		return buildStatusReportWithState(m.active, m.serviceState, m.lastStats, m.serviceStatusLoading, m.hasStaging)
 	case tabService:
 		if m.cursor >= 0 && m.cursor < len(m.managedServices) {
 			return BuildServiceReport(m.managedServices[m.cursor], effectiveServiceRole(m.active, m.staging))
@@ -3684,7 +3792,7 @@ func (m Model) renderDetailPane(detailContent string, height int) string {
 	var rightBadges []string
 	showShortcuts := m.svcSetupStage == svcSetupNone && !m.servicePropEdit && !m.servicePropMode && !m.presetProbing && !m.presetPropEdit && !m.presetPropMode && !m.relayPropEdit && !m.relayPropMode && !m.relayMenuMode && m.inputMode == inputNone && !m.infoSelectMode && !m.gwRuleMode
 	if showShortcuts {
-		hasStaged := config.StagingExists() ||
+		hasStaged := m.hasStaging ||
 			(m.currentTab == tabService && hasAnyServiceStagedChanges(m.active, m.staging, m.managedServices)) ||
 			(m.currentTab == tabGateway && HasGatewayStagedChanges(m.active, m.staging))
 
@@ -3997,7 +4105,9 @@ func (m Model) renderFooter() string {
 		case tabStatus:
 			badges = append(badges, "[S] Toggle", "[R] Restart", "[L] Logs", "[F] Follow", "[PgUp/PgDn] Scroll")
 		case tabService:
-			if !anyManagedServiceInstalled(m.managedServices) {
+			if m.serviceStatusLoading && len(m.managedServices) == 0 {
+				badges = append(badges, "[I] Setup", "[L] Logs", "[F] Follow")
+			} else if !anyManagedServiceInstalled(m.managedServices) {
 				badges = append(badges, "[I] Install", "[Enter] Config", "[L] Logs", "[F] Follow")
 			} else {
 				badges = append(badges, "[Enter] Config", "[Space/S] Toggle", "[R] Restart", "[E] Enable", "[D] Disable", "[I] Setup", "[L] Logs", "[F] Follow")
@@ -4146,22 +4256,38 @@ func formatOSC8Hyperlink(url, label string) string {
 }
 
 func Start() error {
+	// Ensure dark background is fixed defensively even if called outside cmd/xray-proxya.
+	lipgloss.SetHasDarkBackground(true)
 	p := tea.NewProgram(InitialModel(), tea.WithAltScreen())
 	_, err := p.Run()
 	return err
 }
 
-func runMainServiceAction(action string) tea.Cmd {
+func runMainServiceAction(action string, active *config.UserConfig) tea.Cmd {
+	snap := cloneUserConfig(active)
 	return func() tea.Msg {
 		err := service.DefaultManager.ExecuteAction(action, service.MainUnit, false)
-		return serviceActionMsg{action: action, err: err, state: xray.GetServiceState()}
+		return serviceActionMsg{
+			action:     action,
+			err:        err,
+			state:      getServiceStateFn(),
+			managed:    queryManagedServicesFn(snap),
+			hasManaged: true,
+		}
 	}
 }
 
-func runUnitServiceAction(action, unit string) tea.Cmd {
+func runUnitServiceAction(action, unit string, active *config.UserConfig) tea.Cmd {
+	snap := cloneUserConfig(active)
 	return func() tea.Msg {
 		err := service.DefaultManager.ExecuteAction(action, unit, false)
-		return serviceActionMsg{action: fmt.Sprintf("%s %s", action, unit), err: err, state: xray.GetServiceState()}
+		return serviceActionMsg{
+			action:     fmt.Sprintf("%s %s", action, unit),
+			err:        err,
+			state:      getServiceStateFn(),
+			managed:    queryManagedServicesFn(snap),
+			hasManaged: true,
+		}
 	}
 }
 
@@ -4182,7 +4308,27 @@ func (m Model) performApply() tea.Cmd {
 		cmd := exec.Command(exe, args...)
 		out, err := cmd.CombinedOutput()
 		lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-		return applyResultMsg{lines: lines, err: err}
+		if err != nil {
+			return applyResultMsg{lines: lines, err: err}
+		}
+		active, _ := loadActiveConfigFn()
+		hasStaging := stagingExistsFn()
+		var staging *config.UserConfig
+		if hasStaging {
+			staging, _ = loadConfigExFn(true)
+		}
+		if staging == nil {
+			staging = cloneUserConfig(active)
+		}
+		return applyResultMsg{
+			lines:        lines,
+			loaded:       true,
+			active:       active,
+			staging:      staging,
+			hasStaging:   hasStaging,
+			serviceState: getServiceStateFn(),
+			managed:      queryManagedServicesFn(active),
+		}
 	}
 }
 

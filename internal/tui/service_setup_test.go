@@ -150,8 +150,14 @@ func TestServiceTabNotInstalledDisplayAndInstallLingerFlow(t *testing.T) {
 		t.Fatalf("expected Space on Not Installed to guide user to [I], got %q", m.transientMsg)
 	}
 
-	// Press 'i' -> opens direct install confirm pane
-	nm, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'i'}})
+	// Press 'i' -> enters svcSetupLoading and returns async inspect cmd
+	nm, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'i'}})
+	m = nm.(Model)
+	if m.svcSetupStage != svcSetupLoading || cmd == nil {
+		t.Fatalf("expected svcSetupLoading with async cmd, got stage=%v cmd=%v", m.svcSetupStage, cmd != nil)
+	}
+	assertFrameFits80x24(t, m.View(), 80, 24)
+	nm, _ = m.Update(cmd())
 	m = nm.(Model)
 	if m.svcSetupStage != svcSetupInstallConfirm {
 		t.Fatalf("expected svcSetupInstallConfirm, got %v", m.svcSetupStage)
@@ -159,7 +165,7 @@ func TestServiceTabNotInstalledDisplayAndInstallLingerFlow(t *testing.T) {
 	assertFrameFits80x24(t, m.View(), 80, 24)
 
 	// Press Enter -> executes install (without starting!)
-	nm, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	nm, cmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	m = nm.(Model)
 	if m.svcSetupStage != svcSetupRunning || cmd == nil {
 		t.Fatalf("expected svcSetupRunning with async cmd, got stage=%v", m.svcSetupStage)
@@ -241,18 +247,28 @@ func TestServiceTabInstalledMenuAndUninstallGuard(t *testing.T) {
 		t.Fatalf("expected [I] Setup badge when installed, got:\n%s", m.renderFooter())
 	}
 
-	// Press 'i' -> opens setup menu
-	nm, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'i'}})
+	// Press 'i' -> enters svcSetupLoading -> resolves to setup menu
+	nm, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'i'}})
+	m = nm.(Model)
+	if m.svcSetupStage != svcSetupLoading || cmd == nil {
+		t.Fatalf("expected svcSetupLoading with async cmd, got stage=%v cmd=%v", m.svcSetupStage, cmd != nil)
+	}
+	nm, _ = m.Update(cmd())
 	m = nm.(Model)
 	if m.svcSetupStage != svcSetupMenu {
 		t.Fatalf("expected svcSetupMenu, got %v", m.svcSetupStage)
 	}
 	assertFrameFits80x24(t, m.View(), 80, 24)
 
-	// Select Uninstall (index 1) -> Enter -> blocked while Core is active
+	// Select Uninstall (index 1) -> Enter -> async inspect -> blocked while Core is active
 	nm, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
 	m = nm.(Model)
-	nm, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	nm, cmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = nm.(Model)
+	if m.svcSetupStage != svcSetupLoading || cmd == nil {
+		t.Fatalf("expected svcSetupLoading before uninstall confirm, got stage=%v", m.svcSetupStage)
+	}
+	nm, _ = m.Update(cmd())
 	m = nm.(Model)
 	if m.svcSetupStage != svcSetupUninstallConfirm {
 		t.Fatalf("expected svcSetupUninstallConfirm, got %v", m.svcSetupStage)
@@ -264,7 +280,7 @@ func TestServiceTabInstalledMenuAndUninstallGuard(t *testing.T) {
 	}
 
 	// Pressing Enter while blocked must NOT call uninstall
-	nm, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	nm, cmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	m = nm.(Model)
 	if cmd != nil || uninstallCalls != 0 {
 		t.Fatalf("uninstall should be blocked while services are active")
@@ -278,7 +294,12 @@ func TestServiceTabInstalledMenuAndUninstallGuard(t *testing.T) {
 	}
 
 	activeUnits = nil
-	nm, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	nm, cmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = nm.(Model)
+	if m.svcSetupStage != svcSetupLoading || cmd == nil {
+		t.Fatalf("expected svcSetupLoading on retry uninstall, got stage=%v", m.svcSetupStage)
+	}
+	nm, _ = m.Update(cmd())
 	m = nm.(Model)
 	nm, cmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	m = nm.(Model)

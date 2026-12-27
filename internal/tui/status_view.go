@@ -78,18 +78,32 @@ func formatStatusControlMode(state xray.ServiceState) string {
 
 // RenderStatusWindow renders the STATUS home view constrained to width/maxHeight with scrollOffset.
 func RenderStatusWindow(cfg *config.UserConfig, state xray.ServiceState, allStats map[string]int64, width int, maxHeight int, scrollOffset int) string {
-	statusStr := "Inactive (Stopped)"
-	statusStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("9"))
-	if state.Active {
-		if state.PID > 0 {
-			statusStr = fmt.Sprintf("Active (PID: %d)", state.PID)
-		} else {
-			statusStr = "Active"
+	return renderStatusWindowWithState(cfg, state, allStats, width, maxHeight, scrollOffset, false, config.StagingExists())
+}
+
+func renderStatusWindowWithState(cfg *config.UserConfig, state xray.ServiceState, allStats map[string]int64, width int, maxHeight int, scrollOffset int, serviceLoading bool, hasStaging bool) string {
+	var statusStr string
+	var statusStyle lipgloss.Style
+	var controlMode string
+	if serviceLoading {
+		statusStr = "Loading..."
+		statusStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("240"))
+		controlMode = lipgloss.NewStyle().Foreground(lipgloss.Color("240")).Render("—")
+	} else {
+		statusStr = "Inactive (Stopped)"
+		statusStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("9"))
+		if state.Active {
+			if state.PID > 0 {
+				statusStr = fmt.Sprintf("Active (PID: %d)", state.PID)
+			} else {
+				statusStr = "Active"
+			}
+			statusStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("2"))
+		} else if !state.UnitInstalled {
+			statusStr = "Not Installed"
+			statusStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("3"))
 		}
-		statusStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("2"))
-	} else if !state.UnitInstalled {
-		statusStr = "Not Installed"
-		statusStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("3"))
+		controlMode = formatStatusControlMode(state)
 	}
 
 	summary := trafficstats.Summarize(allStats)
@@ -105,10 +119,8 @@ func RenderStatusWindow(cfg *config.UserConfig, state xray.ServiceState, allStat
 		roleName = "Gateway"
 	}
 
-	controlMode := formatStatusControlMode(state)
-
 	stagingStatus := lipgloss.NewStyle().Foreground(lipgloss.Color("2")).Render("Clean (In sync)")
-	if config.StagingExists() {
+	if hasStaging {
 		stagingStatus = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("3")).Render("▲ Pending changes [A to apply]")
 	}
 
@@ -175,19 +187,30 @@ func RenderStatusWindow(cfg *config.UserConfig, state xray.ServiceState, allStat
 
 // BuildStatusReport generates a clean plain-text status report for clipboard copying.
 func BuildStatusReport(cfg *config.UserConfig, state xray.ServiceState, allStats map[string]int64) string {
+	return buildStatusReportWithState(cfg, state, allStats, false, config.StagingExists())
+}
+
+func buildStatusReportWithState(cfg *config.UserConfig, state xray.ServiceState, allStats map[string]int64, serviceLoading bool, hasStaging bool) string {
 	statusStr := "Inactive (Stopped)"
-	if state.Active {
-		if state.PID > 0 {
-			statusStr = fmt.Sprintf("Active (PID: %d)", state.PID)
-		} else {
-			statusStr = "Active"
+	controlMode := ""
+	if serviceLoading {
+		statusStr = "Loading..."
+		controlMode = "—"
+	} else {
+		if state.Active {
+			if state.PID > 0 {
+				statusStr = fmt.Sprintf("Active (PID: %d)", state.PID)
+			} else {
+				statusStr = "Active"
+			}
+		} else if !state.UnitInstalled {
+			statusStr = "Not Installed"
 		}
-	} else if !state.UnitInstalled {
-		statusStr = "Not Installed"
+		controlMode = formatStatusControlMode(state)
 	}
 
 	stagingStatusPlain := "Clean (In sync with active)"
-	if config.StagingExists() {
+	if hasStaging {
 		stagingStatusPlain = "Pending changes in STAGING (Run 'apply' to commit)"
 	}
 
@@ -196,7 +219,7 @@ func BuildStatusReport(cfg *config.UserConfig, state xray.ServiceState, allStats
 	b.WriteString(fmt.Sprintf("Xray-Proxya v%s Status Report\n", buildinfo.Version))
 	b.WriteString("=====================================\n")
 	b.WriteString(fmt.Sprintf("Main Service:     %s\n", statusStr))
-	b.WriteString(fmt.Sprintf("Control Mode:     %s\n", formatStatusControlMode(state)))
+	b.WriteString(fmt.Sprintf("Control Mode:     %s\n", controlMode))
 	if cfg != nil {
 		b.WriteString(fmt.Sprintf("Role:             %s\n", cfg.Role))
 		if cfg.Role != config.RoleGateway {

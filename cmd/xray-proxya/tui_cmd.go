@@ -1,6 +1,9 @@
 package main
 
 import (
+	// Blank-import a.local/darkbg (< "github.com/...") so its init() calls
+	// lipgloss.SetHasDarkBackground(true) before bubbletea v1.3.10's tea_init.go.
+	_ "a.local/darkbg"
 	"xray-proxya/internal/tui"
 
 	"github.com/spf13/cobra"

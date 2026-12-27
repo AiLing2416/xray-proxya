@@ -5,6 +5,8 @@ import (
 	"strings"
 	"xray-proxya/internal/config"
 	"xray-proxya/internal/service"
+
+	"github.com/charmbracelet/lipgloss"
 )
 
 // ManagedServiceItem represents a simplified service unit entry for the list-based SERVICE view.
@@ -70,7 +72,14 @@ func isGatewayPathdItem(role config.AppRole, item ManagedServiceItem) bool {
 
 // RenderServiceListWindow renders the list table of managed services constrained to maxHeight and scrollOffset.
 func RenderServiceListWindow(active *config.UserConfig, staging *config.UserConfig, services []ManagedServiceItem, selectedIdx int, width int, maxHeight int, scrollOffset int) string {
+	return renderServiceListWindowWithState(active, staging, services, selectedIdx, width, maxHeight, scrollOffset, false)
+}
+
+func renderServiceListWindowWithState(active *config.UserConfig, staging *config.UserConfig, services []ManagedServiceItem, selectedIdx int, width int, maxHeight int, scrollOffset int, serviceLoading bool) string {
 	if len(services) == 0 {
+		if serviceLoading {
+			return lipgloss.NewStyle().Padding(2, 5).Foreground(lipgloss.Color("240")).Render("Loading services...")
+		}
 		return "No managed services found."
 	}
 

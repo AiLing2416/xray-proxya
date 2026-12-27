@@ -3,6 +3,7 @@ module xray-proxya
 go 1.25.0
 
 require (
+	a.local/darkbg v0.0.0
 	github.com/atotto/clipboard v0.1.4
 	github.com/charmbracelet/bubbles v1.0.0
 	github.com/charmbracelet/bubbletea v1.3.10
@@ -48,3 +49,5 @@ require (
 	golang.org/x/text v0.35.0 // indirect
 	golang.org/x/tools v0.42.0 // indirect
 )
+
+replace a.local/darkbg => ./internal/darkbg

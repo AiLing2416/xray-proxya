@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"time"
@@ -8,7 +9,6 @@ import (
 	"xray-proxya/internal/config"
 	"xray-proxya/internal/initops"
 	"xray-proxya/internal/service"
-	"xray-proxya/internal/xray"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -46,17 +46,23 @@ type setupStepItem struct {
 }
 
 type setupStreamEventMsg struct {
-	event initops.ProgressEvent
-	done  bool
-	res   *initops.Result
-	err   error
-	ch    <-chan setupStreamEventMsg
+	seq            uint64
+	ctx            context.Context
+	event          initops.ProgressEvent
+	done           bool
+	res            *initops.Result
+	err            error
+	installPlan    service.InstallPlan
+	hasInstallPlan bool
+	ch             <-chan setupStreamEventMsg
 }
 
 type setupInstallResultMsg struct {
 	err          error
 	promptLinger bool
 	lingerUser   string
+	plan         service.InstallPlan
+	hasPlan      bool
 }
 
 type setupLingerResultMsg struct {
@@ -104,43 +110,100 @@ func (m Model) selectedSetupRole() config.AppRole {
 	return config.RoleServer
 }
 
-func startSetupInitCmd(role config.AppRole) tea.Cmd {
+func startSetupInitCmd(ctx context.Context, role config.AppRole, seq uint64) tea.Cmd {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	ch := make(chan setupStreamEventMsg, 32)
 	go func() {
+		defer close(ch)
+		send := func(msg setupStreamEventMsg) bool {
+			select {
+			case ch <- msg:
+				return true
+			case <-ctx.Done():
+				return false
+			}
+		}
 		res, err := runInitFn(initops.Options{
-			Role:  role,
-			Force: false,
+			Context: ctx,
+			Role:    role,
+			Force:   false,
 			OnProgress: func(ev initops.ProgressEvent) {
-				ch <- setupStreamEventMsg{event: ev, ch: ch}
+				if ctx.Err() != nil {
+					return
+				}
+				send(setupStreamEventMsg{seq: seq, ctx: ctx, event: ev, ch: ch})
 			},
 		})
-		ch <- setupStreamEventMsg{done: true, res: res, err: err, ch: ch}
-		close(ch)
+		if ctx.Err() != nil {
+			return
+		}
+		var plan service.InstallPlan
+		hasPlan := false
+		if err == nil {
+			var cfg *config.UserConfig
+			if res != nil {
+				cfg = res.Config
+			}
+			if cfg == nil {
+				cfg, _ = loadActiveConfigFn()
+			}
+			plan = inspectInstallPlanFn(cfg)
+			hasPlan = true
+		}
+		send(setupStreamEventMsg{
+			seq:            seq,
+			ctx:            ctx,
+			done:           true,
+			res:            res,
+			err:            err,
+			installPlan:    plan,
+			hasInstallPlan: hasPlan,
+			ch:             ch,
+		})
 	}()
-	return waitForSetupStream(ch)
+	return waitForSetupStream(ctx, seq, ch)
 }
 
-func waitForSetupStream(ch <-chan setupStreamEventMsg) tea.Cmd {
+func waitForSetupStream(ctx context.Context, seq uint64, ch <-chan setupStreamEventMsg) tea.Cmd {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	return func() tea.Msg {
-		msg, ok := <-ch
-		if !ok {
-			return setupStreamEventMsg{done: true}
+		select {
+		case <-ctx.Done():
+			return setupStreamEventMsg{seq: seq, ctx: ctx, done: true, err: ctx.Err()}
+		case msg, ok := <-ch:
+			if !ok {
+				return setupStreamEventMsg{seq: seq, ctx: ctx, done: true}
+			}
+			if msg.seq == 0 {
+				msg.seq = seq
+			}
+			if msg.ctx == nil {
+				msg.ctx = ctx
+			}
+			return msg
 		}
-		return msg
 	}
 }
 
 func runSetupInstallServicesCmd(cfg *config.UserConfig) tea.Cmd {
+	snap := cloneUserConfig(cfg)
 	return func() tea.Msg {
-		err := installServicesFn(cfg)
+		err := installServicesFn(snap)
+		plan := inspectInstallPlanFn(snap)
 		if err != nil {
-			return setupInstallResultMsg{err: err}
+			return setupInstallResultMsg{err: err, plan: plan, hasPlan: true}
 		}
 		needLinger, user := shouldPromptLingerFn()
 		return setupInstallResultMsg{
 			err:          nil,
 			promptLinger: needLinger,
 			lingerUser:   user,
+			plan:         plan,
+			hasPlan:      true,
 		}
 	}
 }
@@ -178,17 +241,33 @@ func (m *Model) applySetupProgress(ev initops.ProgressEvent) {
 	}
 }
 
-func (m *Model) reloadAfterSetup() {
-	m.active, _ = config.LoadConfig()
-	m.staging, _ = config.LoadConfigEx(true)
-	if m.staging == nil {
-		m.staging = m.active
+func (m *Model) cancelSetupInit() {
+	if m.setupCancel != nil {
+		m.setupCancel()
+		m.setupCancel = nil
 	}
-	m.serviceState = xray.GetServiceState()
-	m.managedServices = QueryManagedServices(m.active)
+}
+
+func (m *Model) reloadAfterSetup() {
+	active, _ := loadActiveConfigFn()
+	hasStaging := stagingExistsFn()
+	var staging *config.UserConfig
+	if hasStaging {
+		staging, _ = loadConfigExFn(true)
+	}
+	if staging == nil {
+		staging = cloneUserConfig(active)
+	}
+	m.active = active
+	m.staging = staging
+	m.hasStaging = hasStaging
+	m.serviceStatusLoading = true
+	m.serviceStatusLoaded = false
+	m.serviceStatusSeq++
 }
 
 func (m *Model) finishSetup(notice string) tea.Cmd {
+	m.cancelSetupInit()
 	m.setupStage = setupStageNone
 	m.setupErr = ""
 	m.setupLogs = nil
@@ -204,6 +283,7 @@ func (m *Model) finishSetup(notice string) tea.Cmd {
 		apiPort = m.staging.APIInbound
 	}
 	cmds := []tea.Cmd{
+		refreshServiceStatusCmd(m.active, m.serviceStatusSeq),
 		tickStats(apiPort),
 		fetchPublicIP(),
 	}
@@ -218,6 +298,7 @@ func (m *Model) finishSetup(notice string) tea.Cmd {
 
 func (m Model) handleSetupKey(s string) (tea.Model, tea.Cmd) {
 	if s == "ctrl+c" {
+		m.cancelSetupInit()
 		return m, tea.Quit
 	}
 	switch s {
@@ -260,14 +341,30 @@ func (m Model) handleSetupKey(s string) (tea.Model, tea.Cmd) {
 				m.setupErr = fmt.Sprintf("missing required gateway tools: %s", strings.Join(m.setupPreflight.MissingGatewayBin, ", "))
 				return m, nil
 			}
+			m.cancelSetupInit()
+			m.setupRunSeq++
+			ctx, cancel := context.WithCancel(context.Background())
+			m.setupCancel = cancel
 			m.setupStage = setupStageRunning
 			m.setupErr = ""
 			m.setupLogs = []string{fmt.Sprintf("Starting initialization as %s...", role)}
 			m.setupSteps = defaultSetupSteps(role)
-			return m, startSetupInitCmd(role)
+			return m, startSetupInitCmd(ctx, role, m.setupRunSeq)
 		}
 
-	case setupStageRunning, setupStageInstalling, setupStageSettingLinger:
+	case setupStageRunning:
+		if s == "esc" {
+			m.cancelSetupInit()
+			m.setupRunSeq++
+			m.setupStage = setupStageRole
+			m.setupSteps = nil
+			m.setupLogs = nil
+			m.setupErr = ""
+			return m, m.setNotice("initialization cancelled")
+		}
+		return m, nil
+
+	case setupStageInstalling, setupStageSettingLinger:
 		// Wait for in-flight async step (Ctrl+C handled above).
 		return m, nil
 
@@ -278,15 +375,21 @@ func (m Model) handleSetupKey(s string) (tea.Model, tea.Cmd) {
 		case "esc":
 			m.setupStage = setupStageRole
 			m.setupErr = ""
-			m.setupPreflight = inspectPreflightFn()
+			if m.setupPreflight.UserName == "" && m.setupPreflight.ConfigDir == "" {
+				m.setupPreflight = inspectPreflightFn()
+			}
 			return m, nil
 		case "r", "R", "enter":
 			role := m.selectedSetupRole()
+			m.cancelSetupInit()
+			m.setupRunSeq++
+			ctx, cancel := context.WithCancel(context.Background())
+			m.setupCancel = cancel
 			m.setupStage = setupStageRunning
 			m.setupErr = ""
 			m.setupLogs = []string{fmt.Sprintf("Retrying initialization as %s...", role)}
 			m.setupSteps = defaultSetupSteps(role)
-			return m, startSetupInitCmd(role)
+			return m, startSetupInitCmd(ctx, role, m.setupRunSeq)
 		}
 
 	case setupStagePostInstall:
@@ -611,6 +714,8 @@ func (m Model) renderSetupDetailPane(height int) string {
 			title = " [" + m.setupErr + "] Setup › Select Role "
 			isErrorTitle = true
 			isPromptTitle = false
+		} else if time.Now().Before(m.transientUntil) && m.transientMsg != "" {
+			title = " Setup › Select Role (" + m.transientMsg + ") "
 		} else {
 			title = " Setup › Select Role "
 		}
@@ -705,7 +810,7 @@ func (m Model) renderSetupFooterBadges() []string {
 	case setupStageRole:
 		return []string{"[↑/↓] Select", "[Enter] Initialize", "[Q] Quit"}
 	case setupStageRunning:
-		return []string{"Initializing... (Ctrl+C to abort)"}
+		return []string{"Initializing...", "[Esc] Cancel"}
 	case setupStageFailed:
 		return []string{"[R] Retry", "[Esc] Change Role", "[Q] Quit"}
 	case setupStagePostInstall:

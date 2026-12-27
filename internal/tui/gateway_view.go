@@ -232,15 +232,9 @@ func BuildGatewayReport(active, staging *config.UserConfig, cursor int, nft, tpr
 		if len(gw.Rules)+len(gw.DomainRules)+len(gw.DestRules) == 0 {
 			b.WriteString("  (no rules)\n")
 		} else {
-			for i, r := range gw.Rules {
-				b.WriteString(fmt.Sprintf("  client [%d] %s\n", i, formatClientRuleLine(r)))
-			}
-			for i, r := range gw.DomainRules {
-				b.WriteString(fmt.Sprintf("  domain [%d] %s\n", i, formatDomainRuleLine(r)))
-			}
-			for i, r := range gw.DestRules {
-				b.WriteString(fmt.Sprintf("  dest   [%d] %s\n", i, formatDestRuleLine(r)))
-			}
+			appendCappedRulePreview(&b, "client", gw.Rules, formatClientRuleLine)
+			appendCappedRulePreview(&b, "domain", gw.DomainRules, formatDomainRuleLine)
+			appendCappedRulePreview(&b, "dest  ", gw.DestRules, formatDestRuleLine)
 		}
 	} else if f := gatewayFieldAt(cursor); f != nil {
 		info := gatewayFieldInfoText(f, &gw, snap)
@@ -372,6 +366,21 @@ func validateCountryCodes(input string) ([]string, error) {
 		codes = append(codes, t)
 	}
 	return codes, nil
+}
+
+const maxGatewayReportRulePreview = 50
+
+func appendCappedRulePreview[T any](b *strings.Builder, label string, items []T, format func(T) string) {
+	limit := len(items)
+	if limit > maxGatewayReportRulePreview {
+		limit = maxGatewayReportRulePreview
+	}
+	for i := 0; i < limit; i++ {
+		b.WriteString(fmt.Sprintf("  %s [%d] %s\n", label, i, format(items[i])))
+	}
+	if rem := len(items) - limit; rem > 0 {
+		b.WriteString(faintStyle.Render(fmt.Sprintf("  ... and %d more", rem)) + "\n")
+	}
 }
 
 func isAlpha(s string) bool {
