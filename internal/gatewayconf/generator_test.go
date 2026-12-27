@@ -31,14 +31,20 @@ func TestGenerate_Basic(t *testing.T) {
 
 	// Verify key lines exist in output
 	expectedSubstrings := []string{
+		"# Xray-Proxya Gateway Configuration (gateway.conf)",
+		"# >>> AUTO-CONFIG",
+		"# <<< AUTO-CONFIG",
 		"def zone wan eth0",
 		"def zone lan eth1, eth2",
+		"set mode tproxy",
+		"set local true",
+		"set lan true",
+		"set relay relay-hk",
 		"local -> relay-hk",
 		"zone lan -> relay-hk",
 		"mac 52:54:00:84:00:11 -> direct",
 		"interface eth2 -> block",
 		"mac 52:54:00:84:00:22 -> relay-us interface=eth1",
-		"# Port Forwarding Rules",
 		"forward 8080 -> 192.168.1.100:80 proto=tcp",
 		"forward 5353 -> 192.168.1.53:53 proto=tcp,udp",
 	}
@@ -47,6 +53,102 @@ func TestGenerate_Basic(t *testing.T) {
 		if !strings.Contains(text, s) {
 			t.Errorf("generated output missing expected line %q:\n%s", s, text)
 		}
+	}
+
+	// Verify old scattered per-section comment subdivisions are removed.
+	for _, forbidden := range []string{
+		"# ------",
+		"# Zone Definitions",
+		"# Global Parameters",
+		"# Outbound Routing Rules",
+		"# Client & Interface Specific Rules",
+		"# Port Forwarding Rules",
+	} {
+		if strings.Contains(text, forbidden) {
+			t.Errorf("generated output should not contain legacy section banner %q:\n%s", forbidden, text)
+		}
+	}
+
+	// All set directives must live strictly inside AUTO-CONFIG (zero outside/read-only, zero conflicts).
+	if outside := OutsideSetKeys(text); len(outside) != 0 {
+		t.Errorf("expected no set keys outside AUTO-CONFIG in freshly generated conf, got %v\n%s", outside, text)
+	}
+	if conflicts := DetectConflicts(text); len(conflicts) != 0 {
+		t.Errorf("expected no conflicts in freshly generated conf, got %v", conflicts)
+	}
+	for _, r := range ListRouteLines(text) {
+		if !r.Managed {
+			t.Errorf("generated route line %q should be inside AUTO-CONFIG (managed)", r.Text)
+		}
+	}
+}
+
+func TestGenerate_AllTUIKeysInsideAutoConfigAndRoundTrips(t *testing.T) {
+	gw := &config.GatewayConfig{
+		State:            "proxy",
+		Mode:             "tproxy",
+		TProxyPort:       54321,
+		ReloadDrain:      30,
+		LocalEnabled:     true,
+		LANEnabled:       true,
+		FailOpen:         true,
+		NATDisabled:      true,
+		WANInterface:     "eth0",
+		LANInterfaces:    []string{"br-lan"},
+		RelayAlias:       "hk",
+		TCPRelay:         "hk",
+		UDPRelay:         "jp",
+		QUICPolicy:       "block",
+		RelayFallback:    "order:jp,direct",
+		FailoverMode:     config.FailoverModeOff,
+		FailoverProbeURL: "https://example.com/204",
+		BypassCountries:  []string{"CN"},
+		BypassDNS:        []string{"223.5.5.5"},
+		DNSMode:          config.DNSModeLocal,
+		DNSStrategy:      "UseIPv4",
+		DNSServers:       []string{"1.1.1.1"},
+		BootstrapDNS:     "223.5.5.5",
+		DNSRecords:       map[string][]string{"router.lan": {"192.168.1.1"}},
+		Rules:            []config.GatewayRule{{MAC: "52:54:00:11:22:33", Target: "direct"}},
+		DomainRules:      []config.GatewayDomainRule{{Domain: "openai.com", Target: "hk"}},
+		DestRules:        []config.GatewayDestRule{{Addr: "1.1.1.1/32", Target: "direct"}},
+	}
+
+	text := Generate(gw)
+	if !HasAutoConfig(text) {
+		t.Fatalf("expected AUTO-CONFIG block:\n%s", text)
+	}
+	if outside := OutsideSetKeys(text); len(outside) != 0 {
+		t.Fatalf("expected zero set keys outside AUTO-CONFIG, got %v\n%s", outside, text)
+	}
+	inside := InsideSetKeys(text)
+	for _, wantKey := range []string{
+		"state", "mode", "tproxy_port", "reload_drain", "local", "lan",
+		"fail_open", "nat", "relay", "tcp_relay", "udp_relay", "quic",
+		"relay_fallback", "failover", "failover_probe_url", "bypass_countries",
+		"bypass_dns", "dns_mode", "dns_strategy", "dns_servers", "bootstrap_dns",
+	} {
+		if _, ok := inside[wantKey]; !ok {
+			t.Errorf("expected managed key %q inside AUTO-CONFIG, got %v\n%s", wantKey, inside, text)
+		}
+	}
+	if c := DetectConflicts(text); len(c) != 0 {
+		t.Fatalf("expected zero conflicts, got %v", c)
+	}
+	ast, err := Parse(text)
+	if err != nil {
+		t.Fatalf("Parse failed: %v\n%s", err, text)
+	}
+	recompiled, err := Compile(ast)
+	if err != nil {
+		t.Fatalf("Compile failed: %v\n%s", err, text)
+	}
+	if recompiled.State != gw.State || recompiled.DNSMode != gw.DNSMode || !recompiled.NATDisabled || recompiled.TProxyPort != gw.TProxyPort || recompiled.ReloadDrain != gw.ReloadDrain {
+		t.Fatalf("round-trip mismatch: got %+v", recompiled)
+	}
+	// SyncAutoConfig on freshly generated output must be strictly idempotent.
+	if synced := SyncAutoConfig(text, recompiled); synced != text {
+		t.Fatalf("SyncAutoConfig not idempotent on generated output:\n--- orig ---\n%s\n--- synced ---\n%s", text, synced)
 	}
 }
 

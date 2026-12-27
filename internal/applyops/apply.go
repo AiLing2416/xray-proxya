@@ -65,10 +65,11 @@ func applyPendingLocked(opts Options) ([]string, error) {
 				if err != nil {
 					return nil, fmt.Errorf("failed to read %s: %w", confPath, err)
 				}
-				// Stage 3: AUTO-CONFIG conflicts block apply before parse/
-				// compile (CLI and TUI alike, incl. --force/--dry-run): a
-				// managed `set` outside the block makes the effective value
-				// file-order dependent. Unadopted files never conflict.
+				// AUTO-CONFIG conflicts (same canonical `set` key defined both
+				// inside and outside AUTO-CONFIG) block apply before parse/
+				// compile (CLI and TUI alike, incl. --force/--dry-run). A `set`
+				// key present ONLY outside AUTO-CONFIG is user-owned READ ONLY
+				// and allowed.
 				if conflicts := gatewayconf.DetectConflicts(string(data)); len(conflicts) > 0 {
 					return nil, fmt.Errorf("AUTO-CONFIG conflicts in %s:\n%s\nMove the line into the AUTO-CONFIG block or delete it, then retry.", confPath, strings.Join(conflicts, "\n"))
 				}

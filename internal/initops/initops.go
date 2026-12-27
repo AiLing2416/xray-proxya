@@ -67,6 +67,7 @@ type Hooks struct {
 	LookPath              func(string) (string, error)
 	EnsureXrayBinary      func(onLog func(string)) error
 	RealityTargetSelector func(onLog func(string)) (sni string, dest string, err error)
+	GatewayEnvProbe       *GatewayEnvProbe
 }
 
 // Options configures an initialization run.
@@ -317,11 +318,33 @@ func Run(opts Options) (*Result, error) {
 		cfg.Gateway.LANEnabled = true
 		cfg.Gateway.Mode = "tproxy"
 		cfg.Gateway.TProxyPort = config.AllocateTProxyBasePort()
-		if iface, err := gateway.DetectDefaultInterface(); err == nil {
-			cfg.Gateway.LANInterface = iface
+		if opts.Force || !config.GatewayConfExists() {
+			envProbe := opts.Hooks.GatewayEnvProbe
+			if envProbe == nil && opts.Hooks.LookPath != nil {
+				envProbe = &GatewayEnvProbe{LookPath: opts.Hooks.LookPath}
+			}
+			env := ApplyGatewayEnvDefaults(&cfg.Gateway, envProbe)
+			var envNotes []string
+			if env.DNSMode != "" {
+				envNotes = append(envNotes, "dns_mode="+env.DNSMode)
+			}
+			if env.NATDisabled {
+				envNotes = append(envNotes, "nat=false")
+			}
+			if len(envNotes) > 0 {
+				report(StepGenerate, StatusRunning, "Generating keys, certificates & presets...",
+					fmt.Sprintf("Gateway (Local & LAN) enabled by default (%s).", strings.Join(envNotes, ", ")))
+			} else {
+				report(StepGenerate, StatusRunning, "Generating keys, certificates & presets...",
+					"Gateway (Local & LAN) enabled by default.")
+			}
+		} else {
+			if iface, err := gateway.DetectDefaultInterface(); err == nil {
+				cfg.Gateway.LANInterface = iface
+			}
+			report(StepGenerate, StatusRunning, "Generating keys, certificates & presets...",
+				"Gateway (Local & LAN) enabled by default.")
 		}
-		report(StepGenerate, StatusRunning, "Generating keys, certificates & presets...",
-			"Gateway (Local & LAN) enabled by default.")
 	}
 
 	pk, pub, _ := xray.GenerateX25519()
@@ -446,9 +469,11 @@ func Run(opts Options) (*Result, error) {
 	}
 	report(StepGenerate, StatusDone, "Generated keys, certs & 6 presets", "")
 
-	// Step 5: Save & commit initial config
+	// Step 5: Save & commit initial config (SaveJSON leaves any existing
+	// gateway.conf untouched so fresh gateway.conf is only written below when
+	// absent or --force is set).
 	report(StepCommit, StatusRunning, "Committing initial active configuration...", "")
-	if err := cfg.SaveEx(true); err != nil {
+	if err := cfg.SaveJSON(true); err != nil {
 		report(StepCommit, StatusFailed, "Failed to save configuration", err.Error())
 		return nil, err
 	}
@@ -462,11 +487,13 @@ func Run(opts Options) (*Result, error) {
 		confPath := config.GetGatewayConfPath()
 		if opts.Force || !config.GatewayConfExists() {
 			content := gatewayconf.GenerateFromUserConfig(cfg)
-			if err := os.WriteFile(confPath, []byte(content), 0600); err == nil {
-				gwConfPath = confPath
-				report(StepCommit, StatusRunning, "Committing initial active configuration...",
-					fmt.Sprintf("Created declarative gateway configuration at: %s", confPath))
+			if err := os.WriteFile(confPath, []byte(content), 0600); err != nil {
+				report(StepCommit, StatusFailed, "Failed to write gateway.conf", err.Error())
+				return nil, err
 			}
+			gwConfPath = confPath
+			report(StepCommit, StatusRunning, "Committing initial active configuration...",
+				fmt.Sprintf("Created declarative gateway configuration at: %s", confPath))
 		}
 	}
 

@@ -114,6 +114,12 @@ func UpdateSet(content string, key string, value string) string {
 	begin, end := autoConfigSpan(lines)
 	if begin >= 0 && IsManagedSetKey(targetKey) {
 		canon := canonicalManagedKey(targetKey)
+		// Never emit a key inside AUTO-CONFIG if it already exists outside
+		// AUTO-CONFIG (outside keys are user-owned READ ONLY; emitting inside
+		// would create duplicate `set` directives).
+		if _, isOutside := OutsideSetKeys(content)[canon]; isOutside {
+			return content
+		}
 		writeVal := adaptSetValue(targetKey, canon, targetVal)
 		rendered := fmt.Sprintf("set %s %s", canon, writeVal)
 		var out []string

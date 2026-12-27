@@ -194,11 +194,18 @@ func UpsertManagedRoute(content string, gw *config.GatewayConfig, want RouteKind
 	}
 
 	content = closeDanglingBlock(content)
-	if !HasAutoConfig(content) {
-		content = SyncAutoConfig(content, gw)
-	}
 	lines := splitLines(content)
 	begin, end := autoConfigSpan(lines)
+	if begin < 0 {
+		for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
+			lines = lines[:len(lines)-1]
+		}
+		if len(lines) > 0 {
+			lines = append(lines, "")
+		}
+		lines = append(lines, AutoConfigHeader, newLine, AutoConfigEnd)
+		return joinLines(lines), nil
+	}
 	isTarget := func(line string) bool {
 		k, z, ok := RouteSubject(line)
 		if !ok {

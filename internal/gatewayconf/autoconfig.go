@@ -8,28 +8,31 @@ import (
 	"xray-proxya/internal/config"
 )
 
-// AUTO-CONFIG managed-block contract (stage 1):
+// AUTO-CONFIG managed-block contract:
 //
 //   - The block between the begin/end markers contains ONLY `set <key> <value>`
 //     lines plus managed `local -> ...` / `zone <name> -> ...` route lines
 //     (routes.go) owned by CLI/TUI. Programs may rewrite any line inside it.
-//     Route lines written outside the block are hand-written and read-only.
-//   - Everywhere else (comments, def directives, rules, dns/hosts/forward lines
-//     and any hand-written `set` outside the block) is user content and is
-//     preserved verbatim.
-//   - A `set` for a managed key outside the block is a CONFLICT: the block
-//     winner would depend on file order. DetectConflicts reports it and
-//     apply must be blocked until the user resolves it (move it into the
-//     block or delete the line).
-//   - `wan` and `lan_interfaces` are intentionally NOT managed here: the
-//     generator renders them as `def zone wan` / `def zone lan`, and the
-//     compiler processes zones before sets. Their `set` aliases only exist
-//     as read-compat shims. Editing them rewrites the zone lines instead
-//     (see UpsertZoneInterfaces).
+//   - Everywhere else (comments, def directives, rules, dns/hosts/forward lines,
+//     and any hand-written `set` or route lines outside the block) is user
+//     content: it is preserved verbatim and treated as READ ONLY in the TUI.
+//   - A `set` key present ONLY outside the AUTO-CONFIG block (and NOT inside
+//     the block) is user-owned READ ONLY and does NOT conflict with apply.
+//   - A CONFLICT occurs only when the same canonical `set` key is defined BOTH
+//     inside AND outside the AUTO-CONFIG block. DetectConflicts reports it and
+//     apply is blocked until the user resolves it.
+//   - Writing missing/unset keys into AUTO-CONFIG appends a minimal block when
+//     none exists yet, never kidnaps/deletes outside user `set` lines, and
+//     skips/refuses emitting inside AUTO-CONFIG any key already defined outside.
+//   - `wan` and `lan_interfaces` are rendered as `def zone wan` / `def zone lan`
+//     outside AUTO-CONFIG and updated via UpsertZoneInterfaces. If a user
+//     explicitly writes `set wan` or `set lan_interfaces` outside AUTO-CONFIG,
+//     OutsideSetKeys / ReadOnlySetKeys report them so TUI treats them as READ ONLY.
 
 const (
-	AutoConfigBegin = "# >>> AUTO-CONFIG"
-	AutoConfigEnd   = "# <<< AUTO-CONFIG"
+	AutoConfigBegin  = "# >>> AUTO-CONFIG"
+	AutoConfigEnd    = "# <<< AUTO-CONFIG"
+	AutoConfigHeader = AutoConfigBegin + " (managed by xray-proxya: set lines in this block are rewritten by CLI/TUI)"
 )
 
 // ManagedSetKeys is the canonical, ordered list of `set` keys owned by the
@@ -226,32 +229,113 @@ func parseSetLine(line string) (key, value string, ok bool) {
 	return key, rest, true
 }
 
-// DetectConflicts returns one message per managed `set` key that appears
-// OUTSIDE the AUTO-CONFIG block. Only meaningful once the block exists:
-// before adoption there is no second writer, so pre-block files report no
-// conflicts and SyncAutoConfig adopts them by moving managed lines in.
+// OutsideSetKeys returns a map from canonical `set` key (normalized across all
+// aliases, including `nat_disabled`->"nat", `wan_interface`->"wan",
+// `lan_interface`->"lan_interfaces", etc.) to the 1-based line number of its
+// first occurrence strictly OUTSIDE the AUTO-CONFIG block. When no AUTO-CONFIG
+// block exists, all active `set` lines in content are considered outside.
+func OutsideSetKeys(content string) map[string]int {
+	lines := splitLines(content)
+	begin, end := autoConfigSpan(lines)
+	out := make(map[string]int)
+	for i, line := range lines {
+		if isInsideAutoConfig(lines, i, begin, end) {
+			continue
+		}
+		key, _, ok := parseSetLine(line)
+		if !ok {
+			continue
+		}
+		canon := canonicalSetKey(key)
+		if _, exists := out[canon]; !exists {
+			out[canon] = i + 1
+		}
+	}
+	return out
+}
+
+// InsideSetKeys returns a map from canonical `set` key (normalized across all
+// aliases) to the 1-based line number of its first occurrence strictly INSIDE
+// the AUTO-CONFIG block. Returns an empty map when no AUTO-CONFIG block exists.
+func InsideSetKeys(content string) map[string]int {
+	lines := splitLines(content)
+	begin, end := autoConfigSpan(lines)
+	in := make(map[string]int)
+	if begin < 0 {
+		return in
+	}
+	for i, line := range lines {
+		if !isInsideAutoConfig(lines, i, begin, end) {
+			continue
+		}
+		key, _, ok := parseSetLine(line)
+		if !ok {
+			continue
+		}
+		canon := canonicalSetKey(key)
+		if _, exists := in[canon]; !exists {
+			in[canon] = i + 1
+		}
+	}
+	return in
+}
+
+// ReadOnlySetKeys returns the set of canonical `set` keys that are configured
+// strictly OUTSIDE the AUTO-CONFIG block and NOT duplicated inside it. These
+// keys are user-owned, displayed as READ ONLY in the TUI, and do not conflict
+// with apply.
+func ReadOnlySetKeys(content string) map[string]bool {
+	outside := OutsideSetKeys(content)
+	if len(outside) == 0 {
+		return nil
+	}
+	inside := InsideSetKeys(content)
+	ro := make(map[string]bool, len(outside))
+	for k := range outside {
+		if _, dup := inside[k]; !dup {
+			ro[k] = true
+		}
+	}
+	if len(ro) == 0 {
+		return nil
+	}
+	return ro
+}
+
+// DetectConflicts returns one message per `set` key that appears BOTH inside
+// AND outside the AUTO-CONFIG block (accounting for all key aliases such as
+// `nat_disabled` -> `nat`). A `set` key present ONLY outside AUTO-CONFIG is
+// user-owned READ ONLY and is NOT reported as a conflict.
 func DetectConflicts(content string) []string {
 	lines := splitLines(content)
 	begin, end := autoConfigSpan(lines)
 	if begin < 0 {
 		return nil
 	}
+	inside := InsideSetKeys(content)
+	if len(inside) == 0 {
+		return nil
+	}
 	var out []string
 	seen := map[string]int{}
 	for i, line := range lines {
+		if isInsideAutoConfig(lines, i, begin, end) {
+			continue
+		}
 		key, _, ok := parseSetLine(line)
-		if !ok || !IsManagedSetKey(key) {
+		if !ok {
 			continue
 		}
-		if begin >= 0 && i >= begin && i <= end {
+		canon := canonicalSetKey(key)
+		inLine, both := inside[canon]
+		if !both {
 			continue
 		}
-		canon := canonicalManagedKey(key)
 		if _, dup := seen[canon]; !dup {
 			if key != canon {
-				out = append(out, fmt.Sprintf("line %d: set %s (via %s) outside AUTO-CONFIG block", i+1, canon, key))
+				out = append(out, fmt.Sprintf("line %d: set %s (via %s) outside AUTO-CONFIG block conflicts with line %d", i+1, canon, key, inLine))
 			} else {
-				out = append(out, fmt.Sprintf("line %d: set %s outside AUTO-CONFIG block", i+1, canon))
+				out = append(out, fmt.Sprintf("line %d: set %s outside AUTO-CONFIG block conflicts with line %d", i+1, canon, inLine))
 			}
 			seen[canon] = i + 1
 		}
@@ -259,47 +343,168 @@ func DetectConflicts(content string) []string {
 	return out
 }
 
-// SyncAutoConfig rewrites the AUTO-CONFIG block in content to exactly the
-// managed values for gw. Adoption: when no block exists yet, managed `set`
-// lines outside are removed (their values now live in the block) and the
-// block is appended at EOF. Once adopted, outside lines are preserved
-// verbatim (and reported by DetectConflicts). Syncing is idempotent.
+// UpsertAutoConfigSet writes, updates, or deletes a single managed `set` key
+// strictly inside the AUTO-CONFIG block.
+//   - If the key already exists outside AUTO-CONFIG, it refuses with an error
+//     and leaves content untouched (user-owned READ ONLY).
+//   - If no AUTO-CONFIG block exists yet and value is non-empty, it appends a
+//     minimal AUTO-CONFIG block containing ONLY this key without touching or
+//     kidnapping any existing outside user `set` lines.
+//   - If value is empty, the key is removed strictly inside AUTO-CONFIG.
+func UpsertAutoConfigSet(content, key, value string) (string, error) {
+	if strings.ContainsAny(key, "\r\n") || strings.ContainsAny(value, "\r\n") {
+		return content, fmt.Errorf("invalid newline in set directive")
+	}
+	targetKey := strings.ToLower(strings.TrimSpace(key))
+	if !IsManagedSetKey(targetKey) {
+		return content, fmt.Errorf("key %q is not an AUTO-CONFIG managed set key", key)
+	}
+	canon := canonicalManagedKey(targetKey)
+	if outsideLine, isOutside := OutsideSetKeys(content)[canon]; isOutside {
+		return content, fmt.Errorf("set %s is configured outside AUTO-CONFIG (line %d) and is read-only", canon, outsideLine)
+	}
+
+	targetVal := strings.TrimSpace(value)
+	if targetVal == "" {
+		if !HasAutoConfig(content) {
+			return content, nil
+		}
+		return DeleteSet(content, canon), nil
+	}
+
+	writeVal := adaptSetValue(targetKey, canon, targetVal)
+	rendered := fmt.Sprintf("set %s %s", canon, writeVal)
+
+	content = closeDanglingBlock(content)
+	lines := splitLines(content)
+	begin, end := autoConfigSpan(lines)
+	if begin < 0 {
+		for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
+			lines = lines[:len(lines)-1]
+		}
+		if len(lines) > 0 {
+			lines = append(lines, "")
+		}
+		lines = append(lines, AutoConfigHeader, rendered, AutoConfigEnd)
+		return joinLines(lines), nil
+	}
+
+	var out []string
+	found := false
+	for i, line := range lines {
+		if isInsideAutoConfig(lines, i, begin, end) {
+			if k, _, ok := parseSetLine(line); ok && matchSetKey(k, canon) {
+				if !found {
+					out = append(out, rendered)
+					found = true
+				}
+				continue
+			}
+			// Insert new set keys before managed route lines inside the block.
+			if !found {
+				if _, _, isRoute := RouteSubject(line); isRoute {
+					out = append(out, rendered)
+					found = true
+				}
+			}
+		}
+		if !found && i == end && strings.HasPrefix(strings.TrimSpace(lines[end]), AutoConfigEnd) {
+			out = append(out, rendered)
+			found = true
+		}
+		out = append(out, line)
+	}
+	if !found {
+		out = append(out, rendered)
+	}
+	return joinLines(out), nil
+}
+
+// SyncAutoConfig synchronizes the AUTO-CONFIG block in content for gw.
+// Outside user `set` lines are NEVER moved, deleted, or modified, and any key
+// that already exists outside AUTO-CONFIG is skipped so SyncAutoConfig can
+// never create duplicate `set` directives. When no AUTO-CONFIG block exists
+// yet, only newly changed/non-default keys not present outside are written in
+// a minimal appended block (if none need writing, content is returned as-is).
+// Syncing is idempotent.
 func SyncAutoConfig(content string, gw *config.GatewayConfig) string {
 	content = closeDanglingBlock(content)
 	lines := splitLines(content)
-	values := ManagedSetValues(gw)
-
-	var block []string
-	block = append(block, AutoConfigBegin+" (managed by xray-proxya: set lines in this block are rewritten by CLI/TUI)")
-	for _, kv := range values {
-		block = append(block, fmt.Sprintf("set %s %s", kv[0], kv[1]))
-	}
 	begin, end := autoConfigSpan(lines)
+	outside := OutsideSetKeys(content)
+	inside := InsideSetKeys(content)
+
+	var origMap map[string]string
+	if ast, err := Parse(content); err == nil && ast != nil {
+		if origGW, err := Compile(ast); err == nil && origGW != nil {
+			origMap = make(map[string]string)
+			for _, kv := range ManagedSetValues(origGW) {
+				origMap[kv[0]] = kv[1]
+			}
+		}
+	}
+
+	var values [][2]string
+	for _, kv := range ManagedSetValues(gw) {
+		k, v := kv[0], kv[1]
+		if _, isOutside := outside[k]; isOutside {
+			continue
+		}
+		if _, alreadyInside := inside[k]; alreadyInside {
+			values = append(values, kv)
+			continue
+		}
+		if origMap != nil {
+			if origMap[k] == v {
+				continue
+			}
+			values = append(values, kv)
+			continue
+		}
+		if (k == "mode" && v == "tproxy") || (k == "local" && v == "false") || (k == "lan" && v == "false") {
+			continue
+		}
+		values = append(values, kv)
+	}
+
+	var managedRoutes []string
 	// Managed local/zone route lines already inside the block are owned by
 	// the TUI and carried over verbatim (see routes.go).
 	if begin >= 0 {
 		for i := begin + 1; i < end; i++ {
 			if _, _, ok := RouteSubject(lines[i]); ok {
-				block = append(block, strings.TrimSpace(lines[i]))
+				managedRoutes = append(managedRoutes, strings.TrimSpace(lines[i]))
 			}
 		}
 	}
-	block = append(block, AutoConfigEnd)
+
 	if begin < 0 {
-		var out []string
-		for _, line := range lines {
-			if key, _, ok := parseSetLine(line); ok && IsManagedSetKey(key) {
-				continue
-			}
-			out = append(out, line)
+		if len(values) == 0 {
+			return content
 		}
+		out := append([]string(nil), lines...)
 		for len(out) > 0 && strings.TrimSpace(out[len(out)-1]) == "" {
 			out = out[:len(out)-1]
 		}
-		out = append(out, "")
-		out = append(out, block...)
+		if len(out) > 0 {
+			out = append(out, "")
+		}
+		out = append(out, AutoConfigHeader)
+		for _, kv := range values {
+			out = append(out, fmt.Sprintf("set %s %s", kv[0], kv[1]))
+		}
+		out = append(out, AutoConfigEnd)
 		return joinLines(out)
 	}
+
+	var block []string
+	block = append(block, AutoConfigHeader)
+	for _, kv := range values {
+		block = append(block, fmt.Sprintf("set %s %s", kv[0], kv[1]))
+	}
+	block = append(block, managedRoutes...)
+	block = append(block, AutoConfigEnd)
+
 	var out []string
 	out = append(out, lines[:begin]...)
 	out = append(out, block...)

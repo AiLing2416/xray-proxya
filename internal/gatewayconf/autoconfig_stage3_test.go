@@ -61,7 +61,11 @@ func TestUpdateSetManagedKeyWritesInsideBlock(t *testing.T) {
 
 func TestDeleteSetManagedKeyOnlyInsideBlock(t *testing.T) {
 	content := SyncAutoConfig("def zone wan eth0\n", &config.GatewayConfig{State: "proxy", Mode: "tproxy", RelayAlias: "hk-relay"})
-	conflicted := content + "\nset relay manual-relay\n" // outside-block conflict must survive delete
+	conflicted := content + "\nset relay manual-relay\n" // both inside & outside -> conflict
+
+	if c := DetectConflicts(conflicted); len(c) != 1 {
+		t.Fatalf("expected 1 conflict when relay is both inside and outside, got %v", c)
+	}
 
 	out := DeleteSet(conflicted, "relay")
 	if strings.Contains(out, "set relay hk-relay") {
@@ -70,8 +74,16 @@ func TestDeleteSetManagedKeyOnlyInsideBlock(t *testing.T) {
 	if !strings.Contains(out, "set relay manual-relay") {
 		t.Fatalf("outside line must be preserved verbatim:\n%s", out)
 	}
-	if c := DetectConflicts(out); len(c) != 1 {
-		t.Fatalf("expected remaining outside conflict, got %v", c)
+	// Once removed from inside AUTO-CONFIG, the outside line is user-owned READ ONLY (no conflict).
+	if c := DetectConflicts(out); len(c) != 0 {
+		t.Fatalf("expected zero conflicts once inside duplicate is deleted, got %v", c)
+	}
+	if !ReadOnlySetKeys(out)["relay"] {
+		t.Fatalf("expected outside relay to be read-only:\n%s", out)
+	}
+	// UpdateSet must skip/refuse emitting a key inside AUTO-CONFIG if it already exists outside.
+	if afterSkip := UpdateSet(out, "relay", "hk-relay"); afterSkip != out {
+		t.Fatalf("UpdateSet must not duplicate outside key inside AUTO-CONFIG:\n%s", afterSkip)
 	}
 	// Unmanaged key outside AUTO-CONFIG is commented out (never deleted).
 	out2 := DeleteSet("set wan eth0\nset state proxy\n", "wan")

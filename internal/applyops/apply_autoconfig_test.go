@@ -102,3 +102,43 @@ func TestApplyPendingCleanBlockApplies(t *testing.T) {
 		t.Fatalf("expected dry-run preview, got: %v", lines)
 	}
 }
+
+func TestApplyPendingAllowsOutsideOnlyReadOnlySetKeys(t *testing.T) {
+	seedGatewayApplyEnv(t)
+
+	// Hand-written `set nat false` OUTSIDE AUTO-CONFIG while `set quic block`
+	// is written INSIDE AUTO-CONFIG: outside-only keys are user-owned READ ONLY
+	// and MUST NOT block apply.
+	conf := `# hand-written gateway.conf
+def zone wan eth0
+def zone lan eth1
+set state proxy
+set nat false
+
+# >>> AUTO-CONFIG (managed by xray-proxya: set lines in this block are rewritten by CLI/TUI)
+set quic block
+# <<< AUTO-CONFIG
+`
+	if err := os.WriteFile(config.GetGatewayConfPathEx(true), []byte(conf), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if c := gatewayconf.DetectConflicts(conf); len(c) != 0 {
+		t.Fatalf("outside-only keys must not conflict, got %v", c)
+	}
+	lines, err := ApplyPending(Options{DryRun: true})
+	if err != nil {
+		t.Fatalf("apply with outside-only READ ONLY keys should succeed, got error: %v", err)
+	}
+	if !strings.Contains(strings.Join(lines, "\n"), "DRY-RUN") {
+		t.Fatalf("expected dry-run preview, got: %v", lines)
+	}
+
+	// Defining an alias BOTH inside and outside AUTO-CONFIG (nat + nat_disabled) MUST still block apply.
+	conflicted := conf + "\nset quic_policy tcp\n"
+	if err := os.WriteFile(config.GetGatewayConfPathEx(true), []byte(conflicted), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ApplyPending(Options{DryRun: true}); err == nil || !strings.Contains(err.Error(), "AUTO-CONFIG conflicts") {
+		t.Fatalf("expected conflict block for quic + quic_policy across AUTO-CONFIG boundary, got: %v", err)
+	}
+}

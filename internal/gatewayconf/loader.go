@@ -182,11 +182,10 @@ func updateGatewayContentLegacy(content string, gw *config.GatewayConfig) string
 	return content
 }
 
-// AdoptAutoConfigFile materializes the AUTO-CONFIG block in the staging
-// gateway.conf (creating it from the active file when needed) and syncs it
-// to gw. It is the TUI gateway editor's explicit adoption entry point: the
-// first field edit moves managed `set` lines into the block, after which
-// DetectConflicts guards outside lines.
+// AdoptAutoConfigFile ensures any newly changed managed keys in gw are written
+// inside the AUTO-CONFIG block of the staging gateway.conf (creating it from
+// the active file when needed) without touching, moving, or duplicating any
+// existing outside user `set` lines.
 func AdoptAutoConfigFile(gw *config.GatewayConfig) error {
 	if gw == nil {
 		return nil

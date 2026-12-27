@@ -158,29 +158,39 @@ func TestNatAndNatDisabledAliasConsistency(t *testing.T) {
 		t.Fatalf("DetectConflicts must report canonical 'set nat (via nat_disabled)' outside AUTO-CONFIG, got %v", conflicts)
 	}
 
-	// 2. SyncAutoConfig adoption moves set nat_disabled into block as canonical set nat without duplicate
+	// 2. SyncAutoConfig NEVER kidnaps outside set nat_disabled into AUTO-CONFIG and never duplicates it
 	preBlock := "# user file\ndef zone wan eth0\nset state proxy\nset nat_disabled true\n"
-	synced := SyncAutoConfig(preBlock, &config.GatewayConfig{State: "proxy", Mode: "tproxy", NATDisabled: true})
-	if strings.Contains(synced, "nat_disabled") {
-		t.Fatalf("adoption should have moved set nat_disabled into AUTO-CONFIG as set nat false:\n%s", synced)
+	synced := SyncAutoConfig(preBlock, &config.GatewayConfig{State: "proxy", Mode: "tproxy", NATDisabled: true, QUICPolicy: "block"})
+	if !strings.Contains(synced, "set nat_disabled true") || !strings.Contains(synced, "set state proxy") {
+		t.Fatalf("outside user set lines must stay verbatim:\n%s", synced)
 	}
-	if !strings.Contains(synced, "set nat false") {
-		t.Fatalf("adoption missing set nat false inside AUTO-CONFIG:\n%s", synced)
+	if strings.Contains(synced, "set nat false") {
+		t.Fatalf("SyncAutoConfig must not duplicate outside set nat_disabled as set nat inside AUTO-CONFIG:\n%s", synced)
+	}
+	if !strings.Contains(synced, "set quic block") {
+		t.Fatalf("SyncAutoConfig should write newly set unset key quic inside AUTO-CONFIG:\n%s", synced)
 	}
 	if c := DetectConflicts(synced); len(c) != 0 {
-		t.Fatalf("unexpected conflicts after adopting nat_disabled: %v\n%s", c, synced)
+		t.Fatalf("outside-only nat_disabled must not be reported as conflict: %v\n%s", c, synced)
+	}
+	if !ReadOnlySetKeys(synced)["nat"] {
+		t.Fatalf("expected nat_disabled outside AUTO-CONFIG to be marked read-only as canonical 'nat'")
+	}
+	// UpdateSet must refuse duplicating outside nat_disabled inside AUTO-CONFIG.
+	if skipped := UpdateSet(synced, "nat", "true"); skipped != synced {
+		t.Fatalf("UpdateSet(nat) must skip when nat_disabled already exists outside AUTO-CONFIG:\n%s", skipped)
 	}
 	ast, err := Parse(synced)
 	if err != nil {
-		t.Fatalf("Parse after nat_disabled adoption failed: %v", err)
+		t.Fatalf("Parse after SyncAutoConfig failed: %v", err)
 	}
 	compiled, err := Compile(ast)
-	if err != nil || !compiled.NATDisabled {
-		t.Fatalf("Compile after nat_disabled adoption failed: err=%v nat_disabled=%v", err, compiled)
+	if err != nil || !compiled.NATDisabled || compiled.QUICPolicy != "block" {
+		t.Fatalf("Compile after SyncAutoConfig failed: err=%v gw=%+v", err, compiled)
 	}
 
-	// 3. UpdateSet on adopted block handles nat_disabled with polarity inversion and no duplicates
-	u1 := UpdateSet(synced, "nat_disabled", "false")
+	// 3. UpdateSet on adopted block (when nat is inside block and NOT outside) handles nat_disabled with polarity inversion
+	u1 := UpdateSet(adopted, "nat_disabled", "false")
 	if !strings.Contains(u1, "set nat true") || strings.Contains(u1, "set nat false") || strings.Contains(u1, "nat_disabled") {
 		t.Fatalf("UpdateSet(nat_disabled=false) inside block should rewrite to set nat true:\n%s", u1)
 	}

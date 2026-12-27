@@ -7,56 +7,41 @@ import (
 	"xray-proxya/internal/config"
 )
 
-// Generate formats and exports a GatewayConfig into a human-readable, annotated gateway.conf text.
+// Generate formats and exports a GatewayConfig into an AUTO-CONFIG-based
+// gateway.conf with a concise top header explanation and all TUI-configurable
+// scalar settings and managed default routes inside `# >>> AUTO-CONFIG`.
 func Generate(gw *config.GatewayConfig) string {
+	return generateGatewayConf(gw, nil)
+}
+
+func generateGatewayConf(gw *config.GatewayConfig, outbounds []config.CustomOutbound) string {
 	if gw == nil {
 		return ""
 	}
 
 	var b strings.Builder
-	b.WriteString("# ==============================================================================\n")
 	b.WriteString("# Xray-Proxya Gateway Configuration (gateway.conf)\n")
-	b.WriteString("# ==============================================================================\n")
-	b.WriteString("# Quick Reference & Syntax Guide:\n")
 	b.WriteString("#\n")
-	b.WriteString("# 1. Zone Definitions:\n")
-	b.WriteString("#    def zone wan <interface>                                     # WAN interface (e.g. eth0)\n")
-	b.WriteString("#    def zone lan <interfaces...> [subnet=<cidr>] [isolate=true]  # LAN interfaces (e.g. eth1, vmbr0)\n")
+	b.WriteString("# Settings inside `# >>> AUTO-CONFIG` ... `# <<< AUTO-CONFIG` are managed by\n")
+	b.WriteString("# CLI/TUI and may be rewritten automatically. Directives outside the block\n")
+	b.WriteString("# (zones, devices, groups, rules, dns/hosts, forwards, or manual `set` lines)\n")
+	b.WriteString("# are user-owned, preserved verbatim, and treated as READ ONLY in the TUI.\n")
 	b.WriteString("#\n")
-	b.WriteString("# 2. Device & Group Aliases:\n")
-	b.WriteString("#    def device <name> mac=<mac> [zone=<zone>]    # Bind friendly alias to a MAC address\n")
-	b.WriteString("#    def group  <name> <item1>, <item2>...        # Group multiple devices together\n")
-	b.WriteString("#\n")
-	b.WriteString("# 3. Outbound Routing Rules:\n")
-	b.WriteString("#    local              -> <target> [tcp=<t>] [udp=<u>] [quic=<q>]   # Host machine outbound policy\n")
-	b.WriteString("#    zone <name>        -> <target> [tcp=<t>] [udp=<u>] [quic=<q>]   # Zone default outbound policy (e.g. zone lan -> hk)\n")
-	b.WriteString("#    device <name>      -> <target> [tcp=<t>] [udp=<u>] [quic=<q>]   # Specific device outbound (overrides zone default)\n")
-	b.WriteString("#    group <name>       -> <target> [tcp=<t>] [udp=<u>] [quic=<q>]   # Group outbound policy\n")
-	b.WriteString("#    mac <mac>          -> <target> [tcp=<t>] [udp=<u>] [quic=<q>]   # Single device rule by MAC\n")
-	b.WriteString("#    interface <iface>  -> <target> [tcp=<t>] [udp=<u>] [quic=<q>]   # Interface default rule\n")
-	b.WriteString("#    ip <ip/cidr>       -> <target> [tcp=<t>] [udp=<u>] [quic=<q>]   # Single IP or subnet rule\n")
-	b.WriteString("#    domain <pattern>   -> <target>                                  # Destination-domain rule (bare, full:, keyword:, regexp:)\n")
-	b.WriteString("#    * <target> can be 'direct', 'block', or an active relay alias.\n")
-	b.WriteString("#    * <q> can be 'udp', 'tcp', 'block', 'direct', or an active relay alias.\n")
-	b.WriteString("#    * Global split defaults: set tcp_relay <t>, set udp_relay <u>, set quic <udp|tcp|block>\n")
-	b.WriteString("#    * Passive failover: set failover <passive|off>, set failover_probe_url <http(s)://url|off>\n")
-	b.WriteString("#    * Graceful reload: set reload_drain <seconds> (0 = disabled, 1..86400)\n")
-	b.WriteString("#\n")
-	b.WriteString("# 4. Port Forwarding & Internal DNS / Hosts:\n")
-	b.WriteString("#    forward <wan_port> -> <target>:<port> [proto=tcp|udp]\n")
-	b.WriteString("#    forward wan:<wan_port> -> <target>:<port> [proto=tcp|udp]\n")
-	b.WriteString("#    set bootstrap_dns <server>                   # Pre-proxy DNS for resolving proxy hostnames\n")
-	b.WriteString("#    hosts <domain> <ip...> | hosts <ip> <domain...> # Internal-only hosts mapping (Xray dns.hosts)\n")
-	b.WriteString("#\n")
-	b.WriteString("# 5. Apply & Verify:\n")
-	b.WriteString("#    After editing, run 'xray-proxya apply' to compile and apply changes.\n")
-	b.WriteString("#    Run 'xray-proxya gateway check' to inspect active runtime rules.\n")
-	b.WriteString("# ==============================================================================\n\n")
+	b.WriteString("# Apply changes with `xray-proxya apply` and verify with `xray-proxya gateway check`.\n")
+	if len(outbounds) > 0 {
+		b.WriteString("#\n")
+		b.WriteString("# Available Outbound Relays:\n")
+		for _, co := range outbounds {
+			status := "enabled"
+			if !co.Enabled {
+				status = "disabled"
+			}
+			b.WriteString(fmt.Sprintf("#   - %-16s (%s)\n", co.Alias, status))
+		}
+	}
+	b.WriteString("\n")
 
-	// 1. Zone Definitions
-	b.WriteString("# ------------------------------------------------------------------------------\n")
-	b.WriteString("# Zone Definitions\n")
-	b.WriteString("# ------------------------------------------------------------------------------\n")
+	// Zone definitions stay outside AUTO-CONFIG.
 	hasZones := false
 	if gw.WANInterface != "" {
 		b.WriteString(fmt.Sprintf("def zone wan %s\n", gw.WANInterface))
@@ -90,127 +75,18 @@ func Generate(gw *config.GatewayConfig) string {
 		b.WriteString(fmt.Sprintf("def zone %s %s isolate=true\n", zoneName, strings.Join(isoLAN, ", ")))
 		hasZones = true
 	}
-	if !hasZones {
-		b.WriteString("# (no zones defined)\n")
+	if hasZones {
+		b.WriteString("\n")
 	}
-	b.WriteString("\n")
 
-	// 2. Global Parameters
-	b.WriteString("# ------------------------------------------------------------------------------\n")
-	b.WriteString("# Global Parameters\n")
-	b.WriteString("# ------------------------------------------------------------------------------\n")
-	hasGlobal := false
-	if gw.State != "" {
-		b.WriteString(fmt.Sprintf("set state %s\n", gw.State))
-		hasGlobal = true
+	// Managed AUTO-CONFIG block: all TUI-configurable scalar settings and
+	// managed default local/zone routing lines.
+	b.WriteString(AutoConfigHeader + "\n")
+	for _, kv := range ManagedSetValues(gw) {
+		b.WriteString(fmt.Sprintf("set %s %s\n", kv[0], kv[1]))
 	}
-	mode := strings.ToLower(strings.TrimSpace(gw.Mode))
-	if mode == "" {
-		mode = "tproxy"
-	}
-	b.WriteString(fmt.Sprintf("set mode %s\n", mode))
-	hasGlobal = true
-	if gw.LocalEnabled {
-		b.WriteString("set local true\n")
-		hasGlobal = true
-	} else {
-		b.WriteString("set local false\n")
-		hasGlobal = true
-	}
-	if gw.LANEnabled {
-		b.WriteString("set lan true\n")
-		hasGlobal = true
-	} else {
-		b.WriteString("set lan false\n")
-		hasGlobal = true
-	}
-	if gw.RelayAlias != "" {
-		b.WriteString(fmt.Sprintf("set relay %s\n", gw.RelayAlias))
-		hasGlobal = true
-	}
-	if gw.RelayFallback != "" {
-		b.WriteString(fmt.Sprintf("set relay_fallback %s\n", gw.RelayFallback))
-		hasGlobal = true
-	}
-	if gw.TCPRelay != "" {
-		b.WriteString(fmt.Sprintf("set tcp_relay %s\n", gw.TCPRelay))
-		hasGlobal = true
-	}
-	if gw.UDPRelay != "" {
-		b.WriteString(fmt.Sprintf("set udp_relay %s\n", gw.UDPRelay))
-		hasGlobal = true
-	}
-	if gw.QUICPolicy != "" {
-		b.WriteString(fmt.Sprintf("set quic %s\n", gw.QUICPolicy))
-		hasGlobal = true
-	}
-	if gw.EffectiveFailoverMode() != config.FailoverModePassive {
-		b.WriteString(fmt.Sprintf("set failover %s\n", gw.EffectiveFailoverMode()))
-		hasGlobal = true
-	}
-	if probeURL := strings.TrimSpace(gw.FailoverProbeURL); probeURL != "" {
-		b.WriteString(fmt.Sprintf("set failover_probe_url %s\n", probeURL))
-		hasGlobal = true
-	}
-	if gw.TUNEnabled {
-		b.WriteString("set tun true\n")
-		hasGlobal = true
-	}
-	if gw.FailOpen {
-		b.WriteString("set fail_open true\n")
-		hasGlobal = true
-	}
-	if gw.NATDisabled {
-		b.WriteString("set nat false\n")
-		hasGlobal = true
-	}
-	if gw.TProxyPort > 0 && gw.TProxyPort != config.DefaultTProxyPort {
-		b.WriteString(fmt.Sprintf("set tproxy_port %d\n", gw.TProxyPort))
-		hasGlobal = true
-	}
-	if gw.ReloadDrain > 0 {
-		b.WriteString(fmt.Sprintf("set reload_drain %d\n", gw.ReloadDrain))
-		hasGlobal = true
-	}
-	if len(gw.BypassCountries) > 0 {
-		b.WriteString(fmt.Sprintf("set bypass_countries %s\n", strings.Join(gw.BypassCountries, ",")))
-		hasGlobal = true
-	}
-	if len(gw.BypassDNS) > 0 {
-		b.WriteString(fmt.Sprintf("set bypass_dns %s\n", strings.Join(gw.BypassDNS, ",")))
-		hasGlobal = true
-	}
-	if gw.DNSMode != "" {
-		b.WriteString(fmt.Sprintf("set dns_mode %s\n", gw.DNSMode))
-		hasGlobal = true
-	}
-	if gw.DNSListen != "" {
-		b.WriteString(fmt.Sprintf("set dns_listen %s\n", gw.DNSListen))
-		hasGlobal = true
-	}
-	if gw.DNSStrategy != "" {
-		b.WriteString(fmt.Sprintf("set dns_strategy %s\n", gw.DNSStrategy))
-		hasGlobal = true
-	}
-	if len(gw.DNSServers) > 0 {
-		b.WriteString(fmt.Sprintf("set dns_servers %s\n", strings.Join(gw.DNSServers, ", ")))
-		hasGlobal = true
-	}
-	if gw.BootstrapDNS != "" {
-		b.WriteString(fmt.Sprintf("set bootstrap_dns %s\n", gw.BootstrapDNS))
-		hasGlobal = true
-	}
-	if !hasGlobal {
-		b.WriteString("# (defaults active)\n")
-	}
-	b.WriteString("\n")
 
-	// 3. Outbound Rules
-	b.WriteString("# ------------------------------------------------------------------------------\n")
-	b.WriteString("# Outbound Routing Rules\n")
-	b.WriteString("# ------------------------------------------------------------------------------\n")
-
-	// Local rule
+	// Managed local route
 	if gw.LocalEnabled {
 		if gw.HasExplicitLocalProfile() {
 			primary := config.NormalizeGatewayTarget(gw.LocalRelay)
@@ -244,7 +120,7 @@ func Generate(gw *config.GatewayConfig) string {
 		b.WriteString("local -> direct\n")
 	}
 
-	// LAN rule
+	// Managed LAN zone route
 	if len(lanIfaces) > 0 {
 		if gw.LANEnabled {
 			dp := gw.EffectiveDefaultProfile()
@@ -258,13 +134,11 @@ func Generate(gw *config.GatewayConfig) string {
 			b.WriteString("zone lan -> direct\n")
 		}
 	}
-	b.WriteString("\n")
+	b.WriteString(AutoConfigEnd + "\n")
 
-	// 4. Static DNS Records
+	// Non-managed declarative directives cleanly structured outside the block.
 	if len(gw.DNSRecords) > 0 {
-		b.WriteString("# ------------------------------------------------------------------------------\n")
-		b.WriteString("# Static DNS Records\n")
-		b.WriteString("# ------------------------------------------------------------------------------\n")
+		b.WriteString("\n")
 		keys := make([]string, 0, len(gw.DNSRecords))
 		for k := range gw.DNSRecords {
 			keys = append(keys, k)
@@ -273,16 +147,10 @@ func Generate(gw *config.GatewayConfig) string {
 		for _, k := range keys {
 			b.WriteString(fmt.Sprintf("dns %s -> %s\n", k, strings.Join(gw.DNSRecords[k], ", ")))
 		}
-		b.WriteString("\n")
 	}
 
-	// 5. Client & Interface Specific Rules
-	b.WriteString("# ------------------------------------------------------------------------------\n")
-	b.WriteString("# Client & Interface Specific Rules\n")
-	b.WriteString("# ------------------------------------------------------------------------------\n")
-	if len(gw.Rules) == 0 {
-		b.WriteString("# (no client rules configured)\n")
-	} else {
+	if len(gw.Rules) > 0 {
+		b.WriteString("\n")
 		for _, rule := range gw.Rules {
 			target := rule.Target
 			if target == "" {
@@ -308,11 +176,8 @@ func Generate(gw *config.GatewayConfig) string {
 		}
 	}
 
-	// 6. Domain Routing Rules
 	if len(gw.DomainRules) > 0 {
-		b.WriteString("\n# ------------------------------------------------------------------------------\n")
-		b.WriteString("# Domain Routing Rules\n")
-		b.WriteString("# ------------------------------------------------------------------------------\n")
+		b.WriteString("\n")
 		for _, dr := range gw.DomainRules {
 			target := dr.Target
 			if target == "" {
@@ -326,11 +191,8 @@ func Generate(gw *config.GatewayConfig) string {
 		}
 	}
 
-	// 6b. Destination-address Routing Rules
 	if len(gw.DestRules) > 0 {
-		b.WriteString("\n# ------------------------------------------------------------------------------\n")
-		b.WriteString("# Destination Routing Rules\n")
-		b.WriteString("# ------------------------------------------------------------------------------\n")
+		b.WriteString("\n")
 		for _, dr := range gw.DestRules {
 			target := dr.Target
 			if target == "" {
@@ -344,11 +206,8 @@ func Generate(gw *config.GatewayConfig) string {
 		}
 	}
 
-	// 7. Port Forwarding Rules
 	if len(gw.PortForwards) > 0 {
-		b.WriteString("\n# ------------------------------------------------------------------------------\n")
-		b.WriteString("# Port Forwarding Rules\n")
-		b.WriteString("# ------------------------------------------------------------------------------\n")
+		b.WriteString("\n")
 		for _, pf := range gw.PortForwards {
 			proto := pf.Proto
 			if proto == "" {
@@ -387,40 +246,12 @@ func formatRuleSuffix(tcpTarget, udpTarget, quicPolicy, fallback string) string 
 }
 
 // GenerateFromUserConfig exports a gateway.conf formatted string from a UserConfig,
-// including comments listing available relays.
+// including available outbound relays in the top header comment.
 func GenerateFromUserConfig(userCfg *config.UserConfig) string {
 	if userCfg == nil {
 		return ""
 	}
-
-	body := Generate(&userCfg.Gateway)
-	if len(userCfg.CustomOutbounds) == 0 {
-		return body
-	}
-
-	// Insert available outbounds list right after the quick reference header (before Zone Definitions)
-	headerEnd := strings.Index(body, "# Zone Definitions")
-	if headerEnd >= 0 {
-		sepIdx := strings.LastIndex(body[:headerEnd], "# ---------")
-		if sepIdx >= 0 {
-			var b strings.Builder
-			b.WriteString(body[:sepIdx])
-			b.WriteString("# ------------------------------------------------------------------------------\n")
-			b.WriteString("# Available Outbound Relays:\n")
-			b.WriteString("# ------------------------------------------------------------------------------\n")
-			for _, co := range userCfg.CustomOutbounds {
-				status := "enabled"
-				if !co.Enabled {
-					status = "disabled"
-				}
-				b.WriteString(fmt.Sprintf("#   - %-16s (%s)\n", co.Alias, status))
-			}
-			b.WriteString("\n")
-			b.WriteString(body[sepIdx:])
-			return b.String()
-		}
-	}
-	return body
+	return generateGatewayConf(&userCfg.Gateway, userCfg.CustomOutbounds)
 }
 
 // GenerateFromAST serializes a ConfigAST back into formatted declarative gateway.conf text.
