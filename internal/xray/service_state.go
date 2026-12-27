@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"xray-proxya/internal/config"
 )
 
@@ -193,14 +194,70 @@ func tailLogContent(content string, lines int) string {
 	return out
 }
 
+type xrayBinaryCacheKey struct {
+	path        string
+	modTimeNano int64
+	size        int64
+}
+
+type xrayBinaryCacheEntry struct {
+	key     xrayBinaryCacheKey
+	present bool
+	version string
+}
+
+var (
+	xrayBinaryCacheMu sync.RWMutex
+	xrayBinaryCache   = make(map[string]xrayBinaryCacheEntry)
+	runXrayVersionFn  = execXrayVersion
+)
+
+func execXrayVersion(path string) ([]byte, error) {
+	cmd := exec.Command(path, "version")
+	cmd.Env = append(os.Environ(), "XRAY_LOCATION_ASSET="+GetXrayAssetPath())
+	return cmd.CombinedOutput()
+}
+
 func inspectXrayBinary(path string) (bool, string) {
 	info, err := os.Stat(path)
 	if err != nil || info.IsDir() {
+		xrayBinaryCacheMu.Lock()
+		delete(xrayBinaryCache, path)
+		xrayBinaryCacheMu.Unlock()
 		return false, "missing"
 	}
-	cmd := exec.Command(path, "version")
-	cmd.Env = append(os.Environ(), "XRAY_LOCATION_ASSET="+GetXrayAssetPath())
-	out, err := cmd.CombinedOutput()
+
+	key := xrayBinaryCacheKey{
+		path:        path,
+		modTimeNano: info.ModTime().UnixNano(),
+		size:        info.Size(),
+	}
+
+	xrayBinaryCacheMu.RLock()
+	if cached, ok := xrayBinaryCache[path]; ok && cached.key == key {
+		xrayBinaryCacheMu.RUnlock()
+		return cached.present, cached.version
+	}
+	xrayBinaryCacheMu.RUnlock()
+
+	xrayBinaryCacheMu.Lock()
+	defer xrayBinaryCacheMu.Unlock()
+
+	if cached, ok := xrayBinaryCache[path]; ok && cached.key == key {
+		return cached.present, cached.version
+	}
+
+	present, version := probeXrayBinaryVersion(path)
+	xrayBinaryCache[path] = xrayBinaryCacheEntry{
+		key:     key,
+		present: present,
+		version: version,
+	}
+	return present, version
+}
+
+func probeXrayBinaryVersion(path string) (bool, string) {
+	out, err := runXrayVersionFn(path)
 	if err != nil {
 		trimmed := strings.TrimSpace(string(out))
 		if trimmed == "" {

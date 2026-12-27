@@ -11,8 +11,22 @@ import (
 	"xray-proxya/internal/xray"
 )
 
+const systemctlShowProperties = "Id,LoadState,ActiveState,SubState,UnitFileState,MainPID"
+
 // SystemdProvider implements Provider for systemd init and service manager.
-type SystemdProvider struct{}
+type SystemdProvider struct {
+	lookPath     func(string) (string, error)
+	runSystemctl func(args ...string) ([]byte, error)
+}
+
+type systemctlUnitProps struct {
+	id            string
+	loadState     string
+	activeState   string
+	subState      string
+	unitFileState string
+	mainPID       string
+}
 
 // NewSystemdProvider creates a new SystemdProvider.
 func NewSystemdProvider() *SystemdProvider {
@@ -228,6 +242,14 @@ func (p *SystemdProvider) GetStatus(unit string) (Status, error) {
 	if err != nil {
 		return Status{}, err
 	}
+	statuses, err := p.getStatuses([]string{norm})
+	if err != nil {
+		return Status{}, err
+	}
+	return statuses[0], nil
+}
+
+func (p *SystemdProvider) newBaseStatus(norm string) Status {
 	st := Status{
 		UnitName:    norm,
 		DisplayName: UnitDisplayName(norm),
@@ -245,41 +267,152 @@ func (p *SystemdProvider) GetStatus(unit string) (Status, error) {
 	default:
 		st.Description = "Managed systemd service"
 	}
-
 	st.UnitPath = p.findUnitFile(norm)
 	st.Installed = st.UnitPath != ""
+	return st
+}
 
-	if _, err := exec.LookPath("systemctl"); err != nil {
-		st.State = "Unavailable (systemctl missing)"
-		return st, nil
+func (p *SystemdProvider) hasSystemctl() bool {
+	look := exec.LookPath
+	if p != nil && p.lookPath != nil {
+		look = p.lookPath
 	}
+	_, err := look("systemctl")
+	return err == nil
+}
 
-	// Check if active
-	args := append(xray.SystemdScopeArgs(), "is-active", norm)
-	if err := exec.Command("systemctl", args...).Run(); err == nil {
+func (p *SystemdProvider) systemctlShow(units ...string) ([]byte, error) {
+	scope := xray.SystemdScopeArgs()
+	args := make([]string, 0, len(scope)+2+len(units))
+	args = append(args, scope...)
+	args = append(args, "show", "--property="+systemctlShowProperties)
+	args = append(args, units...)
+	if p != nil && p.runSystemctl != nil {
+		return p.runSystemctl(args...)
+	}
+	return exec.Command("systemctl", args...).Output()
+}
+
+func parseSystemctlShowBlocks(output string) []systemctlUnitProps {
+	normalized := strings.ReplaceAll(output, "\r\n", "\n")
+	lines := strings.Split(normalized, "\n")
+
+	var blocks []systemctlUnitProps
+	var current systemctlUnitProps
+	hasCurrent := false
+
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			if hasCurrent {
+				blocks = append(blocks, current)
+				current = systemctlUnitProps{}
+				hasCurrent = false
+			}
+			continue
+		}
+		key, val, ok := strings.Cut(trimmed, "=")
+		if !ok {
+			continue
+		}
+		hasCurrent = true
+		switch key {
+		case "Id":
+			current.id = val
+		case "LoadState":
+			current.loadState = val
+		case "ActiveState":
+			current.activeState = val
+		case "SubState":
+			current.subState = val
+		case "UnitFileState":
+			current.unitFileState = val
+		case "MainPID":
+			current.mainPID = val
+		}
+	}
+	if hasCurrent {
+		blocks = append(blocks, current)
+	}
+	return blocks
+}
+
+func applySystemctlShowProps(st *Status, props systemctlUnitProps) {
+	active := props.activeState == "active" || props.activeState == "reloading"
+	if active {
 		st.Active = true
 		st.State = "Running"
-		showPIDArgs := append(xray.SystemdScopeArgs(), "show", "-p", "MainPID", "--value", norm)
-		if out, err := exec.Command("systemctl", showPIDArgs...).Output(); err == nil {
-			st.PID, _ = strconv.Atoi(strings.TrimSpace(string(out)))
+		if pid, err := strconv.Atoi(strings.TrimSpace(props.mainPID)); err == nil && pid > 0 {
+			st.PID = pid
 		}
 	} else {
-		showArgs := append(xray.SystemdScopeArgs(), "show", "-p", "ActiveState", "-p", "LoadState", norm)
-		if out, err := exec.Command("systemctl", showArgs...).Output(); err == nil {
-			state, installed := parseUnitShowState(string(out))
-			st.State = state
-			if !installed {
-				st.Installed = false
+		st.Active = false
+		st.PID = 0
+		if props.loadState == "not-found" {
+			st.State = "Not Installed"
+			st.Installed = false
+		} else if props.activeState == "failed" {
+			st.State = "Failed"
+		} else {
+			st.State = "Stopped"
+		}
+	}
+	st.Enabled = props.unitFileState == "enabled" || props.unitFileState == "enabled-runtime"
+}
+
+func (p *SystemdProvider) getStatuses(units []string) ([]Status, error) {
+	if len(units) == 0 {
+		return []Status{}, nil
+	}
+
+	norms := make([]string, len(units))
+	statuses := make([]Status, len(units))
+	for i, unit := range units {
+		norm, err := NormalizeUnitName(unit)
+		if err != nil {
+			return nil, err
+		}
+		norms[i] = norm
+		statuses[i] = p.newBaseStatus(norm)
+	}
+
+	if !p.hasSystemctl() {
+		for i := range statuses {
+			statuses[i].State = "Unavailable (systemctl missing)"
+		}
+		return statuses, nil
+	}
+
+	out, err := p.systemctlShow(norms...)
+	blocks := parseSystemctlShowBlocks(string(out))
+	if err != nil && len(blocks) == 0 {
+		return statuses, nil
+	}
+
+	byID := make(map[string]systemctlUnitProps, len(blocks))
+	for _, b := range blocks {
+		if b.id != "" {
+			byID[b.id] = b
+		}
+	}
+
+	for i, norm := range norms {
+		if props, ok := byID[norm]; ok {
+			applySystemctlShowProps(&statuses[i], props)
+			continue
+		}
+		if i < len(blocks) && blocks[i].id == "" {
+			applySystemctlShowProps(&statuses[i], blocks[i])
+			continue
+		}
+		if err != nil && len(norms) > 1 {
+			if single, singleErr := p.GetStatus(norm); singleErr == nil {
+				statuses[i] = single
 			}
 		}
 	}
 
-	enabledArgs := append(xray.SystemdScopeArgs(), "is-enabled", norm)
-	if out, err := exec.Command("systemctl", enabledArgs...).Output(); err == nil {
-		st.Enabled = strings.TrimSpace(string(out)) == "enabled"
-	}
-
-	return st, nil
+	return statuses, nil
 }
 
 func (p *SystemdProvider) findUnitFile(unit string) string {
@@ -300,12 +433,7 @@ func (p *SystemdProvider) findUnitFile(unit string) string {
 }
 
 func (p *SystemdProvider) ListManaged(cfg *config.UserConfig) ([]Status, error) {
-	var list []Status
-	for _, u := range []string{MainUnit, PathdUnit, SubUnit} {
-		st, _ := p.GetStatus(u)
-		list = append(list, st)
-	}
-	return list, nil
+	return p.getStatuses([]string{MainUnit, PathdUnit, SubUnit})
 }
 
 func (p *SystemdProvider) IsActive(unit string) bool {

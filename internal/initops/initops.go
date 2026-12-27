@@ -1,6 +1,7 @@
 package initops
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"os"
@@ -72,6 +73,7 @@ type Hooks struct {
 
 // Options configures an initialization run.
 type Options struct {
+	Context    context.Context
 	Role       config.AppRole
 	Force      bool
 	OnProgress func(ProgressEvent)
@@ -119,6 +121,19 @@ func InspectPreflight(lookPath func(string) (string, error)) PreflightInfo {
 
 // SelectServerRealityTarget detects the cloud provider (if any) and benchmarks REALITY candidate domains.
 func SelectServerRealityTarget(onLog func(string)) (string, string, error) {
+	return SelectServerRealityTargetContext(context.Background(), onLog)
+}
+
+// SelectServerRealityTargetContext detects the cloud provider (if any) and benchmarks REALITY
+// candidate domains with context cancellation support.
+func SelectServerRealityTargetContext(ctx context.Context, onLog func(string)) (string, string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", "", err
+	}
+
 	emit := func(msg string) {
 		if onLog != nil {
 			onLog(msg)
@@ -126,17 +141,23 @@ func SelectServerRealityTarget(onLog func(string)) (string, string, error) {
 	}
 
 	emit("Auto-detecting cloud provider for server...")
-	detectedVendor := config.DetectCloudVendor()
+	detectedVendor := config.DetectCloudVendorContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return "", "", err
+	}
 	if detectedVendor != "" {
 		emit(fmt.Sprintf("Detected cloud provider: [%s]", detectedVendor))
 		domains, err := config.GetCloudVendorDomains(detectedVendor)
 		if err == nil && len(domains) > 0 {
 			emit(fmt.Sprintf("Benchmarking [%s] candidate pool (%d domains)...", detectedVendor, len(domains)))
-			bestDomain, rtt, err := config.BenchmarkDomains(domains, 5*time.Second)
+			bestDomain, rtt, err := config.BenchmarkDomainsContext(ctx, domains, 5*time.Second)
 			if err == nil {
 				dest := net.JoinHostPort(bestDomain, "443")
 				emit(fmt.Sprintf("Selected [%s] REALITY target: %s (RTT: %.1fms, TLS 1.3 OK)", detectedVendor, bestDomain, float64(rtt.Microseconds())/1000.0))
 				return bestDomain, dest, nil
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return "", "", ctxErr
 			}
 			emit(fmt.Sprintf("Candidate domains in [%s] failed qualification: %v. Falling back to generic pool.", detectedVendor, err))
 		} else {
@@ -146,14 +167,21 @@ func SelectServerRealityTarget(onLog func(string)) (string, string, error) {
 		emit("Cloud provider not recognized or non-cloud IP. Using generic global domain pool.")
 	}
 
+	if err := ctx.Err(); err != nil {
+		return "", "", err
+	}
+
 	genericDomains, err := config.GetCloudVendorDomains(config.VendorGeneric)
 	if err != nil || len(genericDomains) == 0 {
 		return "", "", fmt.Errorf("no generic candidate domains available: %w", err)
 	}
 
 	emit(fmt.Sprintf("Benchmarking generic candidate pool (%d domains)...", len(genericDomains)))
-	bestDomain, rtt, err := config.BenchmarkDomains(genericDomains, 5*time.Second)
+	bestDomain, rtt, err := config.BenchmarkDomainsContext(ctx, genericDomains, 5*time.Second)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", "", ctxErr
+		}
 		return "", "", fmt.Errorf("all candidate REALITY domains failed qualification: %w", err)
 	}
 	dest := net.JoinHostPort(bestDomain, "443")
@@ -206,6 +234,11 @@ func PrepareFreshInit(onWarn func(string)) {
 
 // Run executes the full Xray-Proxya initialization flow and emits structured progress events.
 func Run(opts Options) (*Result, error) {
+	ctx := opts.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
 	report := func(step StepID, status StepStatus, msg, detail string) {
 		if opts.OnProgress != nil {
 			opts.OnProgress(ProgressEvent{
@@ -235,10 +268,16 @@ func Run(opts Options) (*Result, error) {
 	}
 	realityFn := opts.Hooks.RealityTargetSelector
 	if realityFn == nil {
-		realityFn = SelectServerRealityTarget
+		realityFn = func(onLog func(string)) (string, string, error) {
+			return SelectServerRealityTargetContext(ctx, onLog)
+		}
 	}
 
 	// Step 1: Preflight checks
+	if err := ctx.Err(); err != nil {
+		report(StepPreflight, StatusFailed, "Initialization cancelled", err.Error())
+		return nil, err
+	}
 	report(StepPreflight, StatusRunning, "Checking prerequisites...", "")
 	configPath := config.GetConfigPath()
 	if _, err := os.Stat(configPath); err == nil && !opts.Force {
@@ -271,32 +310,63 @@ func Run(opts Options) (*Result, error) {
 	// Step 2: Server REALITY target qualification (runs before cleanup/prepare!)
 	var selectedSNI, selectedDest string
 	if opts.Role == config.RoleServer {
+		if err := ctx.Err(); err != nil {
+			report(StepReality, StatusFailed, "Initialization cancelled", err.Error())
+			return nil, err
+		}
 		report(StepReality, StatusRunning, "Detecting cloud & benchmarking REALITY...", "")
 		var err error
 		selectedSNI, selectedDest, err = realityFn(func(detail string) {
 			report(StepReality, StatusRunning, "Benchmarking REALITY target...", detail)
 		})
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				err = ctxErr
+			}
 			report(StepReality, StatusFailed, "REALITY qualification failed", err.Error())
 			return nil, err
 		}
+		if err := ctx.Err(); err != nil {
+			report(StepReality, StatusFailed, "Initialization cancelled", err.Error())
+			return nil, err
+		}
 		report(StepReality, StatusDone, fmt.Sprintf("REALITY target: %s", selectedSNI), "")
+	}
+
+	if err := ctx.Err(); err != nil {
+		report(StepBinary, StatusFailed, "Initialization cancelled", err.Error())
+		return nil, err
 	}
 
 	// Preflight succeeded; now clean stale runtime files and ensure Xray core binary exists.
 	prepareFn()
 
 	// Step 3: Ensure Xray binary
+	if err := ctx.Err(); err != nil {
+		report(StepBinary, StatusFailed, "Initialization cancelled", err.Error())
+		return nil, err
+	}
 	report(StepBinary, StatusRunning, "Ensuring Xray core binary...", "")
 	if err := ensureBinFn(func(detail string) {
 		report(StepBinary, StatusRunning, "Ensuring Xray core binary...", detail)
 	}); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			err = ctxErr
+		}
 		report(StepBinary, StatusFailed, "Xray binary check failed", err.Error())
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		report(StepBinary, StatusFailed, "Initialization cancelled", err.Error())
 		return nil, err
 	}
 	report(StepBinary, StatusDone, "Xray core ready", "")
 
 	// Step 4: Generate keys, internal ports, role defaults, and 6 presets
+	if err := ctx.Err(); err != nil {
+		report(StepGenerate, StatusFailed, "Initialization cancelled", err.Error())
+		return nil, err
+	}
 	report(StepGenerate, StatusRunning, "Generating keys, certificates & presets...", "")
 	cfg := &config.UserConfig{Role: opts.Role, UUID: uuid.New().String()}
 	cfg.APIInbound, _ = utils.GetFreePort()
@@ -472,6 +542,10 @@ func Run(opts Options) (*Result, error) {
 	// Step 5: Save & commit initial config (SaveJSON leaves any existing
 	// gateway.conf untouched so fresh gateway.conf is only written below when
 	// absent or --force is set).
+	if err := ctx.Err(); err != nil {
+		report(StepCommit, StatusFailed, "Initialization cancelled", err.Error())
+		return nil, err
+	}
 	report(StepCommit, StatusRunning, "Committing initial active configuration...", "")
 	if err := cfg.SaveJSON(true); err != nil {
 		report(StepCommit, StatusFailed, "Failed to save configuration", err.Error())

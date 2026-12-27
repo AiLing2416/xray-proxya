@@ -190,57 +190,104 @@ func GetRandomRealityDomain() string {
 	return domains[n.Int64()]
 }
 
+var defaultCloudVendorEndpoints = []string{
+	"https://ipinfo.io/json",
+	"https://api.ip.sb/geoip",
+}
+
 // DetectCloudVendor attempts to detect the current server's public cloud provider
 // by inspecting the ASN/Org of its public IP.
 func DetectCloudVendor() string {
-	client := &http.Client{Timeout: 3 * time.Second}
-	endpoints := []string{
-		"https://ipinfo.io/json",
-		"https://api.ip.sb/geoip",
+	return DetectCloudVendorContext(context.Background())
+}
+
+// DetectCloudVendorContext attempts to detect the current server's public cloud provider
+// by racing public IP metadata endpoints with a shared 3s timeout derived from ctx.
+func DetectCloudVendorContext(ctx context.Context) string {
+	return detectCloudVendorWithEndpoints(ctx, defaultCloudVendorEndpoints, nil)
+}
+
+func detectCloudVendorWithEndpoints(ctx context.Context, endpoints []string, client *http.Client) string {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil || len(endpoints) == 0 {
+		return ""
 	}
 
+	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	if client == nil {
+		client = &http.Client{Timeout: 3 * time.Second}
+	}
+
+	results := make(chan string, len(endpoints))
 	for _, ep := range endpoints {
-		req, err := http.NewRequest("GET", ep, nil)
-		if err != nil {
-			continue
-		}
-		req.Header.Set("User-Agent", "xray-proxya")
-		resp, err := client.Do(req)
-		if err != nil {
-			continue
-		}
-		body, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		resp.Body.Close()
-		if err != nil || len(body) == 0 {
-			continue
-		}
+		endpoint := ep
+		go func() {
+			results <- queryCloudVendorEndpoint(probeCtx, client, endpoint)
+		}()
+	}
 
-		var data struct {
-			Org          string `json:"org"`
-			Organization string `json:"organization"`
-			ASNOrg       string `json:"asn_organization"`
-			ASN          any    `json:"asn"`
-		}
-		if err := json.Unmarshal(body, &data); err != nil {
-			continue
-		}
-
-		combined := strings.ToLower(fmt.Sprintf("%s %s %s %v", data.Org, data.Organization, data.ASNOrg, data.ASN))
-
-		switch {
-		case strings.Contains(combined, "amazon") || strings.Contains(combined, "aws") || strings.Contains(combined, "as16509") || strings.Contains(combined, "as14618"):
-			return VendorAWS
-		case strings.Contains(combined, "google") || strings.Contains(combined, "as15169") || strings.Contains(combined, "as396982"):
-			return VendorGCP
-		case strings.Contains(combined, "microsoft") || strings.Contains(combined, "azure") || strings.Contains(combined, "as8075"):
-			return VendorAzure
-		case strings.Contains(combined, "cloudflare") || strings.Contains(combined, "as13335"):
-			return VendorCloudflare
-		case strings.Contains(combined, "oracle") || strings.Contains(combined, "as31898"):
-			return VendorOracle
+	for range endpoints {
+		select {
+		case <-probeCtx.Done():
+			return ""
+		case vendor := <-results:
+			if vendor != "" {
+				if ctx.Err() != nil {
+					return ""
+				}
+				cancel()
+				return vendor
+			}
 		}
 	}
 	return ""
+}
+
+func queryCloudVendorEndpoint(ctx context.Context, client *http.Client, endpoint string) string {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("User-Agent", "xray-proxya")
+	resp, err := client.Do(req)
+	if err != nil {
+		return ""
+	}
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	resp.Body.Close()
+	if readErr != nil || resp.StatusCode < 200 || resp.StatusCode >= 300 || len(body) == 0 {
+		return ""
+	}
+
+	var data struct {
+		Org          string `json:"org"`
+		Organization string `json:"organization"`
+		ASNOrg       string `json:"asn_organization"`
+		ASN          any    `json:"asn"`
+	}
+	if err := json.Unmarshal(body, &data); err != nil {
+		return ""
+	}
+
+	combined := strings.ToLower(fmt.Sprintf("%s %s %s %v", data.Org, data.Organization, data.ASNOrg, data.ASN))
+	switch {
+	case strings.Contains(combined, "amazon") || strings.Contains(combined, "aws") || strings.Contains(combined, "as16509") || strings.Contains(combined, "as14618"):
+		return VendorAWS
+	case strings.Contains(combined, "google") || strings.Contains(combined, "as15169") || strings.Contains(combined, "as396982"):
+		return VendorGCP
+	case strings.Contains(combined, "microsoft") || strings.Contains(combined, "azure") || strings.Contains(combined, "as8075"):
+		return VendorAzure
+	case strings.Contains(combined, "cloudflare") || strings.Contains(combined, "as13335"):
+		return VendorCloudflare
+	case strings.Contains(combined, "oracle") || strings.Contains(combined, "as31898"):
+		return VendorOracle
+	default:
+		return ""
+	}
 }
 
 // NormalizeRealityTarget parses, normalizes, and validates a REALITY destination target.
@@ -384,6 +431,16 @@ func ValidateSkinTarget(target string, timeout time.Duration) (time.Duration, er
 }
 
 func validateSkinTargetInternal(target string, timeout time.Duration, opts targetValidatorOptions) (time.Duration, error) {
+	return validateSkinTargetContext(context.Background(), target, timeout, opts)
+}
+
+func validateSkinTargetContext(parentCtx context.Context, target string, timeout time.Duration, opts targetValidatorOptions) (time.Duration, error) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	if err := parentCtx.Err(); err != nil {
+		return 0, err
+	}
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
@@ -393,7 +450,7 @@ func validateSkinTargetInternal(target string, timeout time.Duration, opts targe
 		return 0, err
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(parentCtx, timeout)
 	defer cancel()
 
 	dialFn := opts.dialContext
@@ -550,18 +607,40 @@ func validateSkinTargetInternal(target string, timeout time.Duration, opts targe
 
 // BenchmarkDomains probes candidate domains concurrently and returns the fastest valid candidate.
 func BenchmarkDomains(domains []string, timeout time.Duration) (string, time.Duration, error) {
-	return benchmarkDomainsInternal(domains, timeout, defaultTargetValidatorOpts)
+	return BenchmarkDomainsContext(context.Background(), domains, timeout)
+}
+
+// BenchmarkDomainsContext probes candidate domains concurrently with context cancellation support
+// and returns the fastest valid candidate.
+func BenchmarkDomainsContext(ctx context.Context, domains []string, timeout time.Duration) (string, time.Duration, error) {
+	return benchmarkDomainsContextInternal(ctx, domains, timeout, defaultTargetValidatorOpts)
 }
 
 // BenchmarkDomainsForMLDSA65 probes candidate domains concurrently and returns the fastest
 // valid candidate whose TLS certificate chain meets MinMLDSA65CertChainBytes.
 func BenchmarkDomainsForMLDSA65(domains []string, timeout time.Duration) (string, time.Duration, error) {
+	return BenchmarkDomainsForMLDSA65Context(context.Background(), domains, timeout)
+}
+
+// BenchmarkDomainsForMLDSA65Context probes candidate domains concurrently with context cancellation support
+// and returns the fastest valid candidate whose TLS certificate chain meets MinMLDSA65CertChainBytes.
+func BenchmarkDomainsForMLDSA65Context(ctx context.Context, domains []string, timeout time.Duration) (string, time.Duration, error) {
 	opts := defaultTargetValidatorOpts
 	opts.minCertChainBytes = MinMLDSA65CertChainBytes
-	return benchmarkDomainsInternal(domains, timeout, opts)
+	return benchmarkDomainsContextInternal(ctx, domains, timeout, opts)
 }
 
 func benchmarkDomainsInternal(domains []string, timeout time.Duration, opts targetValidatorOptions) (string, time.Duration, error) {
+	return benchmarkDomainsContextInternal(context.Background(), domains, timeout, opts)
+}
+
+func benchmarkDomainsContextInternal(ctx context.Context, domains []string, timeout time.Duration, opts targetValidatorOptions) (string, time.Duration, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", 0, err
+	}
 	if len(domains) == 0 {
 		return "", 0, fmt.Errorf("no candidate domains provided")
 	}
@@ -569,7 +648,7 @@ func benchmarkDomainsInternal(domains []string, timeout time.Duration, opts targ
 		timeout = 5 * time.Second
 	}
 
-	const maxWorkers = 8
+	maxWorkers := min(len(domains), 16)
 	sem := make(chan struct{}, maxWorkers)
 
 	type probeResult struct {
@@ -586,36 +665,52 @@ func benchmarkDomainsInternal(domains []string, timeout time.Duration, opts targ
 		wg.Add(1)
 		go func(dom string) {
 			defer wg.Done()
-			sem <- struct{}{}
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				results <- probeResult{domain: dom, err: ctx.Err()}
+				return
+			}
 			defer func() { <-sem }()
 
-			rtt, err := validateSkinTargetInternal(dom, timeout, opts)
+			rtt, err := validateSkinTargetContext(ctx, dom, timeout, opts)
 			results <- probeResult{domain: dom, rtt: rtt, err: err}
 		}(domain)
 	}
 
-	wg.Wait()
-	close(results)
+	go func() {
+		wg.Wait()
+		close(results)
+	}()
 
 	var bestDomain string
-	var bestRTT time.Duration = time.Hour
+	var bestRTT time.Duration
 	var allErrs []string
 
-	for res := range results {
-		if res.err == nil {
-			if res.rtt < bestRTT {
-				bestRTT = res.rtt
-				bestDomain = res.domain
+	for {
+		select {
+		case <-ctx.Done():
+			return "", 0, ctx.Err()
+		case res, ok := <-results:
+			if !ok {
+				if err := ctx.Err(); err != nil {
+					return "", 0, err
+				}
+				if bestDomain == "" {
+					return "", 0, fmt.Errorf("no candidate domains qualified (%s)", strings.Join(allErrs, "; "))
+				}
+				return bestDomain, bestRTT, nil
 			}
-		} else {
-			allErrs = append(allErrs, fmt.Sprintf("%s: %v", res.domain, res.err))
+			if res.err == nil {
+				if bestDomain == "" || res.rtt < bestRTT {
+					bestRTT = res.rtt
+					bestDomain = res.domain
+				}
+			} else {
+				allErrs = append(allErrs, fmt.Sprintf("%s: %v", res.domain, res.err))
+			}
 		}
 	}
-
-	if bestDomain == "" {
-		return "", 0, fmt.Errorf("no candidate domains qualified (%s)", strings.Join(allErrs, "; "))
-	}
-	return bestDomain, bestRTT, nil
 }
 
 var cloudflareCIDRs = []string{
